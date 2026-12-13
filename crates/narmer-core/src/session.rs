@@ -1,0 +1,352 @@
+//! High-level turn orchestrator implementing the §3.6 control flow.
+//!
+//! Coordinates Tier 1 (`SemanticField`) and Tier 2 (`OrbitalStore` + recall) while
+//! delegating model-specific KV rehydration to the host engine via `Rehydrator`.
+
+use std::io;
+use std::path::Path;
+
+use crate::config::{ConfigError, NarmerConfig, OperatingMode};
+use crate::field::{MaterializedFrame, SemanticField};
+use crate::orbital::{
+    FrequencySketch, OrbitalStore, RecordPayload, RehydrateJob, passes_write_gate,
+    select_for_recall, split_long_document, split_statements,
+};
+
+/// One rehydrated KV token returned by the engine's scratch-context forward pass.
+#[derive(Clone, Debug)]
+pub struct RehydratedToken {
+    /// Post-RoPE keys across all global layers & KV heads: `[num_global_layers * num_kv_heads * head_dim]`.
+    pub k_post: Vec<f32>,
+    /// Values across all global layers & KV heads: `[num_global_layers * num_kv_heads * head_dim]`.
+    pub v: Vec<f32>,
+    /// Position at which this token was rotated during scratch re-prefill.
+    pub rehydrate_pos: f32,
+}
+
+/// Engine callback trait for second-context KV rehydration (§3.4).
+///
+/// The engine pre-fills `[system_prompt][job.prev_span][job.statement]` from position 0
+/// in an ephemeral scratch slot sharing the loaded model weights and returns only the
+/// `(K_post, V)` slices corresponding to `job.statement`.
+pub trait Rehydrator {
+    fn rehydrate(&mut self, job: &RehydrateJob) -> io::Result<Vec<RehydratedToken>>;
+}
+
+/// Runtime memory and throughput telemetry snapshot.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionStats {
+    pub true_len: u64,
+    pub turns: u64,
+    pub field_resident_bytes_fp16: usize,
+    pub orbital_ram_bytes: usize,
+    pub orbital_hot_payload_bytes: usize,
+    pub orbital_disk_bytes: u64,
+    pub orbital_records: usize,
+    pub total_merges: u64,
+    pub last_recalled_records: usize,
+    pub last_recalled_tokens: usize,
+}
+
+/// Result of preparing a user turn before the engine feeds its prompt tokens.
+#[derive(Clone, Debug)]
+pub struct TurnPrep {
+    /// Selected orbital recall jobs (also rehydrated if a `Rehydrator` was supplied).
+    pub recalled_jobs: Vec<RehydrateJob>,
+    /// Number of rehydrated KV tokens injected into `[recalled pool]`.
+    pub rehydrated_tokens: usize,
+    /// Optional body/tail split if the input qualified as a long document (§3.5).
+    pub long_doc_split: Option<(String, String)>,
+}
+
+/// Complete two-tier session state for one conversation or document run.
+pub struct NarmerSession {
+    field: SemanticField,
+    orbital: OrbitalStore,
+    freq_sketch: FrequencySketch,
+    turn_id: u64,
+    last_recalled_records: usize,
+    last_recalled_tokens: usize,
+}
+
+impl NarmerSession {
+    /// Creates a new session. Pass `spill_path = Some(...)` to enable disk paging under `orbital_ram_budget_bytes`.
+    pub fn new(cfg: NarmerConfig, spill_path: Option<&Path>) -> Result<Self, SessionInitError> {
+        let ram = cfg.orbital_ram_budget_bytes;
+        let disk = cfg.orbital_disk_budget_bytes;
+        let freq_cap = cfg.freq_sketch_capacity;
+        let field = SemanticField::new(cfg)?;
+        let orbital = OrbitalStore::new(ram, disk, spill_path)?;
+        Ok(Self {
+            field,
+            orbital,
+            freq_sketch: FrequencySketch::new(freq_cap),
+            turn_id: 0,
+            last_recalled_records: 0,
+            last_recalled_tokens: 0,
+        })
+    }
+
+    pub fn config(&self) -> &NarmerConfig {
+        self.field.config()
+    }
+
+    pub fn field(&self) -> &SemanticField {
+        &self.field
+    }
+
+    pub fn field_mut(&mut self) -> &mut SemanticField {
+        &mut self.field
+    }
+
+    pub fn orbital(&self) -> &OrbitalStore {
+        &self.orbital
+    }
+
+    pub fn register_sink_tokens(&mut self, ids: &[u32]) {
+        self.field.register_sink_tokens(ids);
+    }
+
+    /// Feeds one anchor (system prompt) token across all global layers & KV heads.
+    pub fn push_anchor_token(&mut self, k_post: &[f32], v: &[f32], stored_pos: f32) {
+        self.field.push_anchor_token(k_post, v, stored_pos);
+    }
+
+    /// Feeds one prefill/decode token into the Tier 1 field.
+    pub fn push_token(&mut self, k_post: &[f32], v: &[f32], stored_pos: f32, token_id: u32) {
+        self.field.push_token(k_post, v, stored_pos, token_id);
+    }
+
+    /// Forces bridge absorption across all layers/heads.
+    pub fn flush_bridges(&mut self) {
+        self.field.flush_bridges();
+    }
+
+    /// Materializes the fixed read frame for `(layer, kv_head)`.
+    pub fn materialize_head(&self, layer: usize, kv_head: usize) -> MaterializedFrame {
+        self.field.materialize_head(layer, kv_head)
+    }
+
+    /// Materializes a dense contiguous frame whose `query_pos == frame.len` for dense-slot engines.
+    pub fn materialize_head_dense(&self, layer: usize, kv_head: usize) -> MaterializedFrame {
+        self.field.materialize_head_dense(layer, kv_head)
+    }
+
+    /// Records per-gist-slot attention weights for `(layer, kv_head)`.
+    pub fn record_attention_mass(&mut self, layer: usize, kv_head: usize, gist_weights: &[f32]) {
+        self.field
+            .record_attention_mass(layer, kv_head, gist_weights);
+    }
+
+    /// Step 1 of §3.6: Prepares a user turn before the engine pre-fills the user's text.
+    ///
+    /// - Clears the previous turn's `[recalled pool]`.
+    /// - Detects long documents (`body, tail = split(text)`).
+    /// - Runs orbital recall selection on the query/tail (unless `FieldOnly` / `StreamingBaseline`).
+    /// - Calls `rehydrator` (if provided) to rebuild K/V in original context and inject them into `[recalled pool]`.
+    pub fn begin_user_turn(
+        &mut self,
+        user_text: &str,
+        mut rehydrator: Option<&mut dyn Rehydrator>,
+    ) -> io::Result<TurnPrep> {
+        self.turn_id += 1;
+        self.field.clear_recalled();
+        self.last_recalled_records = 0;
+        self.last_recalled_tokens = 0;
+
+        let cfg = self.field.config().clone();
+        if cfg.mode != OperatingMode::FieldAndOrbital {
+            return Ok(TurnPrep {
+                recalled_jobs: Vec::new(),
+                rehydrated_tokens: 0,
+                long_doc_split: None,
+            });
+        }
+
+        let long_doc_split = split_long_document(user_text, cfg.long_doc_min_tokens)
+            .map(|(b, t)| (b.to_string(), t.to_string()));
+        let query_text = long_doc_split
+            .as_ref()
+            .map(|(_, t)| t.as_str())
+            .unwrap_or(user_text);
+
+        let live_span = (cfg.window_cap + cfg.bridge_cap) as u64;
+        let q_sig = self.field.pooled_signature(32);
+        let q_sig_opt = q_sig.iter().any(|&x| x != 0.0).then_some(q_sig.as_slice());
+
+        let jobs = select_for_recall(
+            &mut self.orbital,
+            query_text,
+            q_sig_opt,
+            self.field.true_len(),
+            live_span,
+            self.turn_id,
+            &cfg,
+        )?;
+
+        let mut injected = 0usize;
+        if let Some(ref mut reh) = rehydrator {
+            for job in &jobs {
+                let toks = reh.rehydrate(job)?;
+                for tok in toks {
+                    if injected >= cfg.recalled_cap {
+                        break;
+                    }
+                    self.field.push_recalled_token(
+                        &tok.k_post,
+                        &tok.v,
+                        tok.rehydrate_pos,
+                        job.true_pos,
+                    );
+                    injected += 1;
+                }
+                if injected >= cfg.recalled_cap {
+                    break;
+                }
+            }
+        }
+
+        self.last_recalled_records = jobs.len();
+        self.last_recalled_tokens = injected;
+
+        Ok(TurnPrep {
+            recalled_jobs: jobs,
+            rehydrated_tokens: injected,
+            long_doc_split,
+        })
+    }
+
+    /// Step 2 of §3.6: Ingests a user turn (or long document body) into orbital memory
+    /// after the engine pre-fills it, applying the surprisal write gates and paging cold records to disk.
+    ///
+    /// `token_surprisals` is optional per-token `-ln p(tok)` aligned roughly over `turn_text`.
+    pub fn commit_user_turn_memory(
+        &mut self,
+        turn_text: &str,
+        turn_start_true_pos: u64,
+        timestamp_day: i32,
+        token_surprisals: Option<&[f32]>,
+        emit_freq_summary: bool,
+    ) -> io::Result<usize> {
+        let cfg = self.field.config().clone();
+        if cfg.mode != OperatingMode::FieldAndOrbital {
+            return Ok(0);
+        }
+
+        let units = split_statements(turn_text, cfg.prev_span_max_chars);
+        let key_sig = self.field.pooled_signature(32);
+        let total_bytes = turn_text.len().max(1);
+        let mut stored = 0usize;
+
+        if emit_freq_summary {
+            self.freq_sketch.clear();
+            self.freq_sketch.ingest_text(turn_text);
+        }
+
+        for unit in units {
+            let unit_nlls = token_surprisals.and_then(|nlls| {
+                if nlls.is_empty() {
+                    return None;
+                }
+                let s = (unit.byte_start * nlls.len()) / total_bytes;
+                let e = ((unit.byte_end * nlls.len()) / total_bytes).max(s + 1).min(nlls.len());
+                Some(&nlls[s..e])
+            });
+
+            if !passes_write_gate(&unit, unit_nlls, &cfg) {
+                continue;
+            }
+
+            let approx_tok_offset = (unit.byte_start as u64) / 4;
+            let payload = RecordPayload {
+                statement: unit.text,
+                turn_text: turn_text.to_string(),
+                prev_span: unit.prev_span,
+                key_sig: key_sig.clone(),
+            };
+            self.orbital.insert(
+                payload,
+                &unit.content_words,
+                unit.entities,
+                unit.subject_key,
+                turn_start_true_pos + approx_tok_offset,
+                self.turn_id,
+                timestamp_day,
+                false,
+            );
+            stored += 1;
+        }
+
+        if emit_freq_summary
+            && let Some(summary) = self.freq_sketch.summary_statement(16)
+        {
+            let words = crate::orbital::extract_content_words(&summary);
+            self.orbital.insert(
+                RecordPayload {
+                    statement: summary.clone(),
+                    turn_text: summary,
+                    prev_span: String::new(),
+                    key_sig,
+                },
+                &words,
+                Vec::new(),
+                Some("document frequency summary".to_string()),
+                self.field.true_len(),
+                self.turn_id,
+                timestamp_day,
+                true,
+            );
+            stored += 1;
+        }
+
+        // Page cold payloads out to disk when over RAM budget (§3.3 / §3.6).
+        self.orbital.enforce_ram_budget()?;
+        Ok(stored)
+    }
+
+    /// Returns a snapshot of current memory footprint and counters.
+    pub fn stats(&self) -> SessionStats {
+        SessionStats {
+            true_len: self.field.true_len(),
+            turns: self.turn_id,
+            field_resident_bytes_fp16: self.field.resident_bytes_fp16_equiv(),
+            orbital_ram_bytes: self.orbital.resident_ram_bytes(),
+            orbital_hot_payload_bytes: self.orbital.hot_payload_bytes(),
+            orbital_disk_bytes: self.orbital.disk_bytes(),
+            orbital_records: self.orbital.len(),
+            total_merges: self.field.total_merges(),
+            last_recalled_records: self.last_recalled_records,
+            last_recalled_tokens: self.last_recalled_tokens,
+        }
+    }
+}
+
+/// Errors returned when constructing a `NarmerSession`.
+#[derive(Debug)]
+pub enum SessionInitError {
+    Config(ConfigError),
+    Io(io::Error),
+}
+
+impl From<ConfigError> for SessionInitError {
+    fn from(e: ConfigError) -> Self {
+        Self::Config(e)
+    }
+}
+
+impl From<io::Error> for SessionInitError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl std::fmt::Display for SessionInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(e) => write!(f, "config error: {e}"),
+            Self::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionInitError {}

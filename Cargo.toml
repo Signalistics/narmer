@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/narmer-core",
+    "crates/narmer-gpu",
+    "crates/narmer-ffi",
+    "crates/narmer-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Signalistics"]
+repository = "https://github.com/Signalistics/narmer"
+
+[workspace.dependencies]
+narmer-core = { path = "crates/narmer-core" }
+narmer-gpu = { path = "crates/narmer-gpu" }
+narmer-ffi = { path = "crates/narmer-ffi" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,291 @@
+//! Configuration and validation for `narmer`.
+
+use std::fmt;
+
+/// Rotary position embedding memory layout.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RopeLayout {
+    /// Split-half convention (`[x_0..x_{d/2-1}, x_{d/2}..x_{d-1}]`), used by Llama, Gemma, Qwen, Mistral.
+    #[default]
+    RotateHalf = 0,
+    /// Interleaved pair convention (`[x_0, x_1, x_2, x_3, ...]`), used by RoFormer, GPT-J, GLM.
+    Interleaved = 1,
+}
+
+/// Operating mode for ablation and baseline comparison.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum OperatingMode {
+    /// Full two-tier system: fixed-frame semantic field + disk-paged orbital recall.
+    #[default]
+    FieldAndOrbital = 0,
+    /// Tier 1 only: fixed-frame semantic field without orbital recall.
+    FieldOnly = 1,
+    /// Equal-memory streaming baseline: anchor + recent window only (evicts older tokens).
+    StreamingBaseline = 2,
+}
+
+/// Configuration validation errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    ZeroDimension(&'static str),
+    InvalidRotaryDim { rotary_dim: usize, head_dim: usize },
+    InvalidFrameBudget { frame_span: usize, min_required: usize },
+    InvalidInvFreqLen { got: usize, expected: usize },
+    InvalidWeight(&'static str),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroDimension(name) => write!(f, "configuration field `{name}` must be > 0"),
+            Self::InvalidRotaryDim {
+                rotary_dim,
+                head_dim,
+            } => write!(
+                f,
+                "rotary_dim ({rotary_dim}) must be even and <= head_dim ({head_dim})"
+            ),
+            Self::InvalidFrameBudget {
+                frame_span,
+                min_required,
+            } => write!(
+                f,
+                "frame_span ({frame_span}) must be >= window + bridge + recalled + 1 ({min_required})"
+            ),
+            Self::InvalidInvFreqLen { got, expected } => write!(
+                f,
+                "custom inv_freq length ({got}) must equal rotary_dim / 2 ({expected})"
+            ),
+            Self::InvalidWeight(name) => write!(f, "weight `{name}` must be finite and >= 0"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Complete configuration for a `NarmerSession`.
+#[derive(Clone, Debug)]
+pub struct NarmerConfig {
+    /// Operating mode (full, field-only, or streaming baseline).
+    pub mode: OperatingMode,
+    /// Number of global full-attention layers managed by narmer.
+    /// Sliding-window and linear/recurrent layers are left untouched by the engine.
+    pub num_global_layers: usize,
+    /// Number of KV heads per global attention layer.
+    pub num_kv_heads: usize,
+    /// Total head dimension (`rotary_dim + nope_dim`).
+    pub head_dim: usize,
+    /// Number of leading dimensions rotated by RoPE (`<= head_dim`, must be even).
+    pub rotary_dim: usize,
+    /// RoPE layout convention.
+    pub rope_layout: RopeLayout,
+    /// Base RoPE frequency theta (e.g. `1_000_000.0` for Gemma 4 / Qwen4, `500_000.0` for Llama 3).
+    pub rope_theta: f32,
+    /// Linear RoPE frequency scaling factor (`1.0` for standard RoPE).
+    pub rope_scale: f32,
+    /// Optional explicit inverse-frequency table (`len == rotary_dim / 2`) for YaRN/NTK/Gemma4 models.
+    pub custom_inv_freq: Option<Vec<f32>>,
+
+    // --- Fixed-frame budgets (positions [0, anchor_cap + frame_span]) ---
+    /// Maximum anchor tokens (leading system prompt, never merged or evicted).
+    pub anchor_cap: usize,
+    /// Span `S` after anchor; query is pinned at `anchor_len + frame_span`.
+    /// Default matches ~1,072 total frame slots (`anchor ~64 + span 1,008`).
+    pub frame_span: usize,
+    /// Maximum gist wells per KV head per global layer.
+    pub gist_cap: usize,
+    /// Maximum ephemeral rehydrated KV tokens per turn.
+    pub recalled_cap: usize,
+    /// Batch size of bridge staging buffer between window and gist absorption.
+    pub bridge_cap: usize,
+    /// Exact recent token window behind the query.
+    pub window_cap: usize,
+
+    // --- Merge-cost and maintenance parameters ---
+    /// Penalty multiplier on `ln(1 + M_i + M_j)` to prevent runaway heavy centroids.
+    pub lambda_mass: f32,
+    /// Protection multiplier on attention read EMA `(r_i + r_j)`.
+    pub lambda_read: f32,
+    /// Cross-topic merge penalty when `topic_i != topic_j`.
+    pub lambda_topic: f32,
+    /// Extra protection multiplier when either well belongs to the active focus topic.
+    pub lambda_focus: f32,
+    /// Additive attention logit bias scale: `bias_i = mass_bias_alpha * ln(M_i)`.
+    pub mass_bias_alpha: f32,
+    /// EMA decay for per-well attention read tracking (`0 < decay < 1`).
+    pub read_ema_decay: f32,
+    /// Mass ratio above which a heavy well yields content sharpness to a fresh well.
+    pub sharpness_mass_ratio: f32,
+    /// Attention EMA threshold considered monopolizing a head.
+    pub monopoly_ema_threshold: f32,
+    /// Consecutive updates above `monopoly_ema_threshold` before releasing/damping the well.
+    pub monopoly_max_steps: u32,
+
+    // --- Online topic codebook ---
+    /// Number of topic centroids per layer/head.
+    pub num_topics: usize,
+    /// EMA learning rate when updating matched topic centroids.
+    pub topic_ema_alpha: f32,
+
+    // --- Tier 2 Orbital memory & recall ---
+    /// Maximum resident RAM bytes for cached orbital record payloads before paging to disk.
+    pub orbital_ram_budget_bytes: usize,
+    /// Maximum on-disk bytes for paged orbital records.
+    pub orbital_disk_budget_bytes: usize,
+    /// Surprisal gate threshold (in nats, `-ln p`) for mean statement surprisal.
+    pub surprisal_mean_threshold: f32,
+    /// Peak token surprisal threshold (in nats) that forces retention even on low-mean statements.
+    pub surprisal_peak_threshold: f32,
+    /// Maximum preceding context characters stored alongside each orbital record for rehydration.
+    pub prev_span_max_chars: usize,
+    /// Maximum multi-hop entity/variable graph expansion depth during recall.
+    pub recall_max_hops: usize,
+    /// Maximum candidate records selected per turn (also bounded by `recalled_cap` tokens).
+    pub recall_max_records: usize,
+    /// Minimum document token length before treating a user turn as a long document (split body/tail).
+    pub long_doc_min_tokens: usize,
+    /// Space-Saving heavy-hitters sketch capacity for whole-document frequency summaries.
+    pub freq_sketch_capacity: usize,
+}
+
+impl Default for NarmerConfig {
+    fn default() -> Self {
+        Self {
+            mode: OperatingMode::FieldAndOrbital,
+            num_global_layers: 3,
+            num_kv_heads: 1,
+            head_dim: 512,
+            rotary_dim: 512,
+            rope_layout: RopeLayout::RotateHalf,
+            rope_theta: 1_000_000.0,
+            rope_scale: 1.0,
+            custom_inv_freq: None,
+
+            anchor_cap: 64,
+            frame_span: 1007,
+            gist_cap: 384,
+            recalled_cap: 192,
+            bridge_cap: 32,
+            window_cap: 256,
+
+            lambda_mass: 0.35,
+            lambda_read: 2.5,
+            lambda_topic: 0.60,
+            lambda_focus: 0.45,
+            mass_bias_alpha: 1.0,
+            read_ema_decay: 0.85,
+            sharpness_mass_ratio: 6.0,
+            monopoly_ema_threshold: 0.45,
+            monopoly_max_steps: 24,
+
+            num_topics: 64,
+            topic_ema_alpha: 0.10,
+
+            orbital_ram_budget_bytes: 4 * 1024 * 1024,
+            orbital_disk_budget_bytes: 128 * 1024 * 1024,
+            surprisal_mean_threshold: 2.8,
+            surprisal_peak_threshold: 6.0,
+            prev_span_max_chars: 320,
+            recall_max_hops: 2,
+            recall_max_records: 12,
+            long_doc_min_tokens: 1024,
+            freq_sketch_capacity: 512,
+        }
+    }
+}
+
+impl NarmerConfig {
+    /// Preset sized for Gemma 4 E2B (3 global layers, 1 KV head, head_dim=512, 1,072-slot frame).
+    pub fn gemma4_e2b() -> Self {
+        Self::default()
+    }
+
+    /// Preset sized for Qwen4-35B-A3B hybrid (global GQA layers only; Gated DeltaNet layers untouched).
+    pub fn qwen4_35b_global(num_global_layers: usize, num_kv_heads: usize, head_dim: usize, rotary_dim: usize) -> Self {
+        Self {
+            num_global_layers,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            rope_theta: 1_000_000.0,
+            anchor_cap: 128,
+            frame_span: 1919,
+            gist_cap: 768,
+            recalled_cap: 384,
+            bridge_cap: 64,
+            window_cap: 512,
+            ..Self::default()
+        }
+    }
+
+    /// Maximum total positions in the fixed read frame (`anchor_cap + frame_span + 1`).
+    pub fn max_frame_slots(&self) -> usize {
+        self.anchor_cap + self.frame_span + 1
+    }
+
+    /// Validates all dimensions and invariants. Fails fast at boundaries.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.num_global_layers == 0 {
+            return Err(ConfigError::ZeroDimension("num_global_layers"));
+        }
+        if self.num_kv_heads == 0 {
+            return Err(ConfigError::ZeroDimension("num_kv_heads"));
+        }
+        if self.head_dim == 0 {
+            return Err(ConfigError::ZeroDimension("head_dim"));
+        }
+        if self.rotary_dim > self.head_dim || self.rotary_dim % 2 != 0 {
+            return Err(ConfigError::InvalidRotaryDim {
+                rotary_dim: self.rotary_dim,
+                head_dim: self.head_dim,
+            });
+        }
+        if self.gist_cap == 0 {
+            return Err(ConfigError::ZeroDimension("gist_cap"));
+        }
+        if self.bridge_cap == 0 {
+            return Err(ConfigError::ZeroDimension("bridge_cap"));
+        }
+        if self.window_cap == 0 {
+            return Err(ConfigError::ZeroDimension("window_cap"));
+        }
+        let min_required = self.window_cap + self.bridge_cap + self.recalled_cap + 1;
+        if self.frame_span < min_required {
+            return Err(ConfigError::InvalidFrameBudget {
+                frame_span: self.frame_span,
+                min_required,
+            });
+        }
+        if let Some(ref inv) = self.custom_inv_freq {
+            let expected = self.rotary_dim / 2;
+            if inv.len() != expected {
+                return Err(ConfigError::InvalidInvFreqLen {
+                    got: inv.len(),
+                    expected,
+                });
+            }
+        }
+        for (name, val) in [
+            ("rope_theta", self.rope_theta),
+            ("rope_scale", self.rope_scale),
+            ("lambda_mass", self.lambda_mass),
+            ("lambda_read", self.lambda_read),
+            ("lambda_topic", self.lambda_topic),
+            ("lambda_focus", self.lambda_focus),
+            ("mass_bias_alpha", self.mass_bias_alpha),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(ConfigError::InvalidWeight(name));
+            }
+        }
+        if self.rope_theta <= 0.0 {
+            return Err(ConfigError::InvalidWeight("rope_theta"));
+        }
+        if self.rope_scale <= 0.0 {
+            return Err(ConfigError::InvalidWeight("rope_scale"));
+        }
+        Ok(())
+    }
+}

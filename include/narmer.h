@@ -1,0 +1,215 @@
+/* narmer C99 ABI header — compatible with Zig (@cImport), C99, and C++.
+ * Copyright (c) 2026 Signalistics (MIT License).
+ */
+
+#ifndef NARMER_H
+#define NARMER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum NmStatus {
+    NM_OK = 0,
+    NM_ERR_NULL = -1,
+    NM_ERR_CONFIG = -2,
+    NM_ERR_IO = -3,
+    NM_ERR_UTF8 = -4,
+    NM_ERR_RANGE = -5,
+    NM_ERR_BUFFER_TOO_SMALL = -6,
+} NmStatus;
+
+typedef enum NmMode {
+    NM_MODE_FIELD_AND_ORBITAL = 0,
+    NM_MODE_FIELD_ONLY = 1,
+    NM_MODE_STREAMING_BASELINE = 2,
+} NmMode;
+
+typedef enum NmRopeLayout {
+    NM_ROPE_ROTATE_HALF = 0,
+    NM_ROPE_INTERLEAVED = 1,
+} NmRopeLayout;
+
+typedef enum NmSlotKind {
+    NM_SLOT_ANCHOR = 0,
+    NM_SLOT_GIST = 1,
+    NM_SLOT_RECALLED = 2,
+    NM_SLOT_BRIDGE = 3,
+    NM_SLOT_WINDOW = 4,
+} NmSlotKind;
+
+typedef struct NmSession NmSession;
+
+typedef struct NmConfig {
+    uint32_t mode;
+    size_t num_global_layers;
+    size_t num_kv_heads;
+    size_t head_dim;
+    size_t rotary_dim;
+    uint32_t rope_layout;
+    float rope_theta;
+    float rope_scale;
+
+    size_t anchor_cap;
+    size_t frame_span;
+    size_t gist_cap;
+    size_t recalled_cap;
+    size_t bridge_cap;
+    size_t window_cap;
+
+    float lambda_mass;
+    float lambda_read;
+    float lambda_topic;
+    float lambda_focus;
+    float mass_bias_alpha;
+    float read_ema_decay;
+    float sharpness_mass_ratio;
+    float monopoly_ema_threshold;
+    uint32_t monopoly_max_steps;
+
+    size_t num_topics;
+    float topic_ema_alpha;
+
+    size_t orbital_ram_budget_bytes;
+    size_t orbital_disk_budget_bytes;
+    float surprisal_mean_threshold;
+    float surprisal_peak_threshold;
+    size_t prev_span_max_chars;
+    size_t recall_max_hops;
+    size_t recall_max_records;
+    size_t long_doc_min_tokens;
+    size_t freq_sketch_capacity;
+} NmConfig;
+
+typedef struct NmFrameMeta {
+    size_t total_slots;
+    size_t gist_offset;
+    size_t gist_count;
+    float query_pos;
+    float gist_far;
+    float gist_near;
+    float recalled_start;
+    float bridge_start;
+    float window_start;
+} NmFrameMeta;
+
+typedef struct NmTurnPrep {
+    size_t recalled_records;
+    size_t rehydrated_tokens;
+    bool is_long_document;
+} NmTurnPrep;
+
+typedef struct NmStats {
+    uint64_t true_len;
+    uint64_t turns;
+    size_t field_resident_bytes_fp16;
+    size_t orbital_ram_bytes;
+    size_t orbital_hot_payload_bytes;
+    uint64_t orbital_disk_bytes;
+    size_t orbital_records;
+    uint64_t total_merges;
+    size_t last_recalled_records;
+    size_t last_recalled_tokens;
+} NmStats;
+
+typedef int32_t (*NmEmitTokenFn)(
+    void* emitter_ctx,
+    const float* k_post,
+    const float* v,
+    float rehydrate_pos
+);
+
+typedef int32_t (*NmRehydrateCallback)(
+    void* user_ctx,
+    uint64_t record_id,
+    const char* prev_span_utf8,
+    const char* statement_utf8,
+    uint64_t true_pos,
+    int32_t timestamp_day,
+    NmEmitTokenFn emit_token,
+    void* emitter_ctx
+);
+
+NmStatus nm_config_default(NmConfig* out);
+
+NmStatus nm_session_create(
+    const NmConfig* cfg,
+    const char* spill_path_utf8,
+    NmSession** out
+);
+
+void nm_session_destroy(NmSession* session);
+
+NmStatus nm_session_register_sinks(
+    NmSession* session,
+    const uint32_t* ids,
+    size_t count
+);
+
+NmStatus nm_session_push_anchor(
+    NmSession* session,
+    const float* k_post,
+    const float* v,
+    float stored_pos
+);
+
+NmStatus nm_session_push_token(
+    NmSession* session,
+    const float* k_post,
+    const float* v,
+    float stored_pos,
+    uint32_t token_id
+);
+
+NmStatus nm_session_flush_bridges(NmSession* session);
+
+NmStatus nm_session_begin_turn(
+    NmSession* session,
+    const char* user_text_utf8,
+    NmRehydrateCallback cb,
+    void* user_ctx,
+    NmTurnPrep* out
+);
+
+NmStatus nm_session_commit_turn_memory(
+    NmSession* session,
+    const char* turn_text_utf8,
+    uint64_t turn_start_true_pos,
+    int32_t timestamp_day,
+    const float* surprisals,
+    size_t surprisal_len,
+    bool emit_freq_summary,
+    size_t* out_stored
+);
+
+NmStatus nm_session_materialize_head(
+    const NmSession* session,
+    size_t layer,
+    size_t kv_head,
+    float* out_k_frame,
+    float* out_v_frame,
+    float* out_attn_bias,
+    uint8_t* out_slot_kinds,
+    size_t max_slots,
+    NmFrameMeta* out_meta
+);
+
+NmStatus nm_session_record_attention_mass(
+    NmSession* session,
+    size_t layer,
+    size_t kv_head,
+    const float* gist_weights,
+    size_t count
+);
+
+NmStatus nm_session_stats(const NmSession* session, NmStats* out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NARMER_H */

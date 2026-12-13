@@ -1,0 +1,15 @@
+[package]
+name = "narmer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Benchmarks, synthetic long-context verification, and ablation runner for narmer"
+
+[[bin]]
+name = "narmer-bench"
+path = "src/main.rs"
+
+[dependencies]
+narmer-core.workspace = true
+narmer-gpu.workspace = true

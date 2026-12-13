@@ -1,0 +1,813 @@
+//! Tier 1: Fixed-frame semantic field with pre-RoPE mass-weighted centroid merging.
+//!
+//! Layout presented to attention at every step:
+//!   `[anchor][gist wells][recalled pool][bridge][window]`
+//! with the active query pinned at `anchor_len + frame_span` once `true_len` exceeds the frame.
+
+use std::collections::{HashSet, VecDeque};
+
+use crate::codebook::{TopicCodebook, dot_slice, l2_norm};
+use crate::config::{NarmerConfig, OperatingMode};
+use crate::frame::{FramePlan, compute_frame_plan};
+use crate::rope::RopeTable;
+
+/// Identifies which band a materialized frame slot came from.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotKind {
+    Anchor = 0,
+    Gist = 1,
+    Recalled = 2,
+    Bridge = 3,
+    Window = 4,
+}
+
+/// One merged (or singleton) gist well stored in pre-RoPE key space.
+#[derive(Clone, Debug)]
+pub struct Well {
+    /// Pre-rotation key centroid (`head_dim`).
+    pub k_pre: Vec<f32>,
+    /// Value centroid (`head_dim`).
+    pub v: Vec<f32>,
+    /// Precomputed L2 norm of `k_pre` for fast cosine distance.
+    pub k_norm: f32,
+    /// Number of original tokens represented by this well.
+    pub mass: f32,
+    /// Mass-weighted representative position on the true token axis.
+    pub pos: f64,
+    /// Exponential moving average of attention mass received by this well.
+    pub read_ema: f32,
+    /// Consecutive steps where `read_ema` exceeded the monopoly threshold.
+    pub monopoly_steps: u32,
+    /// Assigned cluster in the online topic codebook.
+    pub topic_id: u16,
+    /// True token step at creation/last sharpness refresh.
+    pub birth_step: u64,
+}
+
+/// An exact token entry held in the anchor or recalled pool (pre-RoPE key).
+#[derive(Clone, Debug)]
+pub struct ExactKv {
+    pub k_pre: Vec<f32>,
+    pub v: Vec<f32>,
+    pub true_pos: u64,
+}
+
+/// An exact token held in the bridge or window (stored rotated at `stored_pos`).
+#[derive(Clone, Debug)]
+pub struct WindowEntry {
+    pub k_post: Vec<f32>,
+    pub v: Vec<f32>,
+    pub stored_pos: f32,
+    pub true_pos: u64,
+    pub token_id: u32,
+    pub is_sink: bool,
+}
+
+/// Materialized fixed-frame KV buffers ready for attention on one `(layer, kv_head)`.
+#[derive(Clone, Debug)]
+pub struct MaterializedFrame {
+    /// Total valid KV slots in the frame.
+    pub len: usize,
+    /// Frame plan (query position and band offsets).
+    pub plan: FramePlan,
+    /// Rotated keys flattened `[len * head_dim]`.
+    pub k_frame: Vec<f32>,
+    /// Values flattened `[len * head_dim]`.
+    pub v_frame: Vec<f32>,
+    /// Additive pre-softmax logit bias per slot (`alpha * ln(M)` for gist, `0.0` for exact).
+    pub attn_bias: Vec<f32>,
+    /// Per-slot band identifier.
+    pub slot_kinds: Vec<SlotKind>,
+    /// Start index of gist wells inside `k_frame` / `attn_bias`.
+    pub gist_offset: usize,
+    /// Number of gist wells present.
+    pub gist_count: usize,
+}
+
+/// One `(global_layer, kv_head)` semantic field state.
+#[derive(Clone, Debug)]
+pub struct HeadField {
+    head_dim: usize,
+    /// Stride for the persistent pairwise cosine-distance cache (`gist_cap + bridge_cap`).
+    dist_stride: usize,
+    /// Symmetric cached `1.0 - cos_sim(k_pre_i, k_pre_j)` for `0..wells.len()`.
+    dist_cache: Vec<f32>,
+    anchor: Vec<ExactKv>,
+    wells: Vec<Well>,
+    recalled: Vec<ExactKv>,
+    bridge: VecDeque<WindowEntry>,
+    window: VecDeque<WindowEntry>,
+    codebook: TopicCodebook,
+    total_merges: u64,
+    total_filtered_sinks: u64,
+    total_monopoly_releases: u64,
+}
+
+impl HeadField {
+    pub fn new(cfg: &NarmerConfig) -> Self {
+        let max_wells = cfg.gist_cap + cfg.bridge_cap + 1;
+        Self {
+            head_dim: cfg.head_dim,
+            dist_stride: max_wells,
+            dist_cache: vec![0.0; max_wells * max_wells],
+            anchor: Vec::with_capacity(cfg.anchor_cap),
+            wells: Vec::with_capacity(max_wells),
+            recalled: Vec::with_capacity(cfg.recalled_cap),
+            bridge: VecDeque::with_capacity(cfg.bridge_cap + 1),
+            window: VecDeque::with_capacity(cfg.window_cap + 1),
+            codebook: TopicCodebook::new(cfg.head_dim, cfg.num_topics, cfg.topic_ema_alpha),
+            total_merges: 0,
+            total_filtered_sinks: 0,
+            total_monopoly_releases: 0,
+        }
+    }
+
+    pub fn anchor_len(&self) -> usize {
+        self.anchor.len()
+    }
+
+    pub fn gist_len(&self) -> usize {
+        self.wells.len()
+    }
+
+    pub fn recalled_len(&self) -> usize {
+        self.recalled.len()
+    }
+
+    pub fn bridge_len(&self) -> usize {
+        self.bridge.len()
+    }
+
+    pub fn window_len(&self) -> usize {
+        self.window.len()
+    }
+
+    pub fn total_merges(&self) -> u64 {
+        self.total_merges
+    }
+
+    pub fn wells(&self) -> &[Well] {
+        &self.wells
+    }
+
+    /// Appends one exact anchor token (system prompt), de-rotated to `k_pre`.
+    pub fn push_anchor(
+        &mut self,
+        k_post: &[f32],
+        v: &[f32],
+        stored_pos: f32,
+        true_pos: u64,
+        rope: &RopeTable,
+        cap: usize,
+    ) {
+        if self.anchor.len() >= cap {
+            return;
+        }
+        let mut k_pre = vec![0.0; self.head_dim];
+        rope.inverse_rotate(k_post, &mut k_pre, stored_pos);
+        self.anchor.push(ExactKv {
+            k_pre,
+            v: v.to_vec(),
+            true_pos,
+        });
+    }
+
+    /// Pushes one newly decoded/prefilled token into `[window]`.
+    /// When `[window]` overflows, the oldest token moves to `[bridge]`.
+    /// When `[bridge]` reaches `bridge_cap`, it is batch-absorbed into `[gist wells]`.
+    pub fn push_token(
+        &mut self,
+        k_post: &[f32],
+        v: &[f32],
+        stored_pos: f32,
+        true_pos: u64,
+        token_id: u32,
+        is_sink: bool,
+        cfg: &NarmerConfig,
+        rope: &RopeTable,
+    ) {
+        self.window.push_back(WindowEntry {
+            k_post: k_post.to_vec(),
+            v: v.to_vec(),
+            stored_pos,
+            true_pos,
+            token_id,
+            is_sink,
+        });
+
+        while self.window.len() > cfg.window_cap {
+            if let Some(evicted) = self.window.pop_front() {
+                if cfg.mode == OperatingMode::StreamingBaseline {
+                    // Equal-memory streaming baseline discards tokens leaving the window.
+                    continue;
+                }
+                self.bridge.push_back(evicted);
+            }
+        }
+
+        if cfg.mode != OperatingMode::StreamingBaseline && self.bridge.len() >= cfg.bridge_cap {
+            self.absorb_bridge(cfg, rope);
+        }
+    }
+
+    /// Absorbs all pending `[bridge]` tokens into `[gist wells]` and merges back to `gist_cap`.
+    pub fn absorb_bridge(&mut self, cfg: &NarmerConfig, rope: &RopeTable) {
+        if self.bridge.is_empty() || cfg.mode == OperatingMode::StreamingBaseline {
+            self.bridge.clear();
+            return;
+        }
+
+        let mut k_pre_buf = vec![0.0; self.head_dim];
+        while let Some(entry) = self.bridge.pop_front() {
+            if entry.is_sink {
+                self.total_filtered_sinks += 1;
+                continue;
+            }
+            rope.inverse_rotate(&entry.k_post, &mut k_pre_buf, entry.stored_pos);
+            let k_norm = l2_norm(&k_pre_buf);
+            let topic_id = self.codebook.assign_and_update(&k_pre_buf, entry.true_pos);
+            let new_idx = self.wells.len();
+            self.wells.push(Well {
+                k_pre: k_pre_buf.clone(),
+                v: entry.v,
+                k_norm,
+                mass: 1.0,
+                pos: entry.true_pos as f64,
+                read_ema: 0.0,
+                monopoly_steps: 0,
+                topic_id,
+                birth_step: entry.true_pos,
+            });
+            self.ensure_dist_capacity(self.wells.len());
+            self.recompute_dist_row(new_idx);
+        }
+
+        self.merge_to_budget(cfg);
+    }
+
+    /// Clears the ephemeral `[recalled pool]` at the start of a new user turn.
+    pub fn clear_recalled(&mut self) {
+        self.recalled.clear();
+    }
+
+    /// Injects rehydrated `(K_post, V)` entries into `[recalled pool]` (de-rotated to `k_pre`).
+    pub fn push_recalled(
+        &mut self,
+        k_post: &[f32],
+        v: &[f32],
+        rehydrate_pos: f32,
+        true_pos: u64,
+        rope: &RopeTable,
+        recalled_cap: usize,
+    ) {
+        if self.recalled.len() >= recalled_cap {
+            return;
+        }
+        let mut k_pre = vec![0.0; self.head_dim];
+        rope.inverse_rotate(k_post, &mut k_pre, rehydrate_pos);
+        self.recalled.push(ExactKv {
+            k_pre,
+            v: v.to_vec(),
+            true_pos,
+        });
+    }
+
+    /// Updates per-well attention read EMA and releases monopolizing wells (§3.1 Maintenance).
+    pub fn record_attention_mass(&mut self, gist_weights: &[f32], step: u64, cfg: &NarmerConfig) {
+        let n = self.wells.len().min(gist_weights.len());
+        let decay = cfg.read_ema_decay;
+        let one_minus_decay = 1.0 - decay;
+        self.codebook.decay_focus();
+
+        for i in 0..n {
+            let w_att = gist_weights[i].max(0.0);
+            let well = &mut self.wells[i];
+            well.read_ema = decay * well.read_ema + one_minus_decay * w_att;
+            self.codebook.record_focus(well.topic_id, w_att, step);
+
+            if well.read_ema >= cfg.monopoly_ema_threshold {
+                well.monopoly_steps = well.monopoly_steps.saturating_add(1);
+                if well.monopoly_steps >= cfg.monopoly_max_steps {
+                    // Release monopolizing well by damping its mass and attention protection.
+                    well.read_ema *= 0.1;
+                    well.mass = well.mass.sqrt().max(1.0);
+                    well.monopoly_steps = 0;
+                    self.total_monopoly_releases += 1;
+                }
+            } else {
+                well.monopoly_steps = 0;
+            }
+        }
+    }
+
+    fn ensure_dist_capacity(&mut self, needed: usize) {
+        if needed <= self.dist_stride {
+            return;
+        }
+        let new_stride = needed.next_power_of_two();
+        let mut new_cache = vec![0.0_f32; new_stride * new_stride];
+        let old_n = self.wells.len().min(self.dist_stride);
+        for i in 0..old_n {
+            let src = &self.dist_cache[i * self.dist_stride..i * self.dist_stride + old_n];
+            let dst = &mut new_cache[i * new_stride..i * new_stride + old_n];
+            dst.copy_from_slice(src);
+        }
+        self.dist_stride = new_stride;
+        self.dist_cache = new_cache;
+    }
+
+    fn recompute_dist_row(&mut self, idx: usize) {
+        let n = self.wells.len();
+        let s = self.dist_stride;
+        let norm_i = self.wells[idx].k_norm;
+        self.dist_cache[idx * s + idx] = 0.0;
+        for j in 0..n {
+            if j == idx {
+                continue;
+            }
+            let denom = (norm_i * self.wells[j].k_norm).max(1e-8);
+            let cos_sim = (dot_slice(&self.wells[idx].k_pre, &self.wells[j].k_pre) / denom).clamp(-1.0, 1.0);
+            let d = (1.0 - cos_sim).max(0.0);
+            self.dist_cache[idx * s + j] = d;
+            self.dist_cache[j * s + idx] = d;
+        }
+    }
+
+    /// Moves row/col `last_idx` into `dst_idx` in the cached cosine distance matrix
+    /// after `wells.swap_remove(dst_idx)`.
+    fn swap_remove_dist_row(&mut self, dst_idx: usize, last_idx: usize) {
+        if dst_idx == last_idx {
+            return;
+        }
+        let s = self.dist_stride;
+        for k in 0..last_idx {
+            if k == dst_idx {
+                continue;
+            }
+            let d = self.dist_cache[last_idx * s + k];
+            self.dist_cache[dst_idx * s + k] = d;
+            self.dist_cache[k * s + dst_idx] = d;
+        }
+        self.dist_cache[dst_idx * s + dst_idx] = 0.0;
+    }
+
+    /// Merges lowest-cost pairs until `self.wells.len() <= cfg.gist_cap`,
+    /// using the persistent incremental cosine-distance cache (`O(N * D)` per merge).
+    fn merge_to_budget(&mut self, cfg: &NarmerConfig) {
+        let focus_topic = self.codebook.active_focus_topic();
+        let s = self.dist_stride;
+
+        while self.wells.len() > cfg.gist_cap {
+            let n = self.wells.len();
+            let mut best_i = 0usize;
+            let mut best_j = 1usize;
+            let mut best_cost = f32::INFINITY;
+
+            for i in 0..n {
+                let wi = &self.wells[i];
+                let row = &self.dist_cache[i * s..i * s + n];
+                let i_focus = focus_topic == Some(wi.topic_id);
+                for j in (i + 1)..n {
+                    let wj = &self.wells[j];
+                    let cost = merge_cost_from_dist(row[j], wi, wj, focus_topic, i_focus, cfg);
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_i = i;
+                        best_j = j;
+                    }
+                }
+            }
+
+            let last_idx = n - 1;
+            let wj = self.wells.swap_remove(best_j);
+            self.swap_remove_dist_row(best_j, last_idx);
+
+            let wi = &mut self.wells[best_i];
+            merge_wells_in_place(wi, &wj, cfg);
+            self.recompute_dist_row(best_i);
+            self.total_merges += 1;
+        }
+    }
+
+    /// Materializes `[anchor][gist][recalled][bridge][window]` into rotated frame buffers.
+    ///
+    /// When `dense_query_pos` is `true`, the frame span is tightened to `total_slots - anchor_len`
+    /// so the window ends at `total_slots - 1` and a dense causal engine feeding the next token
+    /// at integer position `total_slots` sees exact contiguous relative RoPE distances (`1, 2, ..., W`).
+    pub fn materialize_frame_with(
+        &self,
+        true_len: u64,
+        cfg: &NarmerConfig,
+        rope: &RopeTable,
+        dense_query_pos: bool,
+    ) -> MaterializedFrame {
+        let gist_true_pos: Vec<f64> = self.wells.iter().map(|w| w.pos).collect();
+        let effective_span = if dense_query_pos {
+            self.wells.len() + self.recalled.len() + self.bridge.len() + self.window.len()
+        } else {
+            cfg.frame_span
+        };
+        let plan = compute_frame_plan(
+            true_len,
+            self.anchor.len(),
+            effective_span,
+            &gist_true_pos,
+            self.recalled.len(),
+            self.bridge.len(),
+            self.window.len(),
+        );
+
+        let total_len = self.anchor.len()
+            + self.wells.len()
+            + self.recalled.len()
+            + self.bridge.len()
+            + self.window.len();
+
+        let mut k_frame = vec![0.0_f32; total_len * self.head_dim];
+        let mut v_frame = vec![0.0_f32; total_len * self.head_dim];
+        let mut attn_bias = vec![0.0_f32; total_len];
+        let mut slot_kinds = Vec::with_capacity(total_len);
+
+        let mut cursor = 0usize;
+
+        // 1. Anchor [0 .. anchor_len)
+        for (i, a) in self.anchor.iter().enumerate() {
+            let off = cursor * self.head_dim;
+            rope.rotate(&a.k_pre, &mut k_frame[off..off + self.head_dim], i as f32);
+            v_frame[off..off + self.head_dim].copy_from_slice(&a.v);
+            attn_bias[cursor] = 0.0;
+            slot_kinds.push(SlotKind::Anchor);
+            cursor += 1;
+        }
+
+        // 2. Gist wells at mapped frame positions with log-mass additive bias
+        let gist_offset = cursor;
+        let gist_count = self.wells.len();
+        for (i, w) in self.wells.iter().enumerate() {
+            let off = cursor * self.head_dim;
+            let pos = plan.gist_positions[i];
+            rope.rotate(&w.k_pre, &mut k_frame[off..off + self.head_dim], pos);
+            v_frame[off..off + self.head_dim].copy_from_slice(&w.v);
+            attn_bias[cursor] = if w.mass > 1.0 {
+                cfg.mass_bias_alpha * w.mass.ln()
+            } else {
+                0.0
+            };
+            slot_kinds.push(SlotKind::Gist);
+            cursor += 1;
+        }
+
+        // 3. Ephemeral recalled pool immediately behind bridge/window
+        for (i, r) in self.recalled.iter().enumerate() {
+            let off = cursor * self.head_dim;
+            let pos = plan.recalled_start + i as f32;
+            rope.rotate(&r.k_pre, &mut k_frame[off..off + self.head_dim], pos);
+            v_frame[off..off + self.head_dim].copy_from_slice(&r.v);
+            attn_bias[cursor] = 0.0;
+            slot_kinds.push(SlotKind::Recalled);
+            cursor += 1;
+        }
+
+        // 4. Bridge via composed RoPE shift R(x_frame - x_stored)
+        for (i, b) in self.bridge.iter().enumerate() {
+            let off = cursor * self.head_dim;
+            let target_pos = plan.bridge_start + i as f32;
+            rope.shift_rotate(
+                &b.k_post,
+                &mut k_frame[off..off + self.head_dim],
+                b.stored_pos,
+                target_pos,
+            );
+            v_frame[off..off + self.head_dim].copy_from_slice(&b.v);
+            attn_bias[cursor] = 0.0;
+            slot_kinds.push(SlotKind::Bridge);
+            cursor += 1;
+        }
+
+        // 5. Recent exact window via composed RoPE shift R(x_frame - x_stored)
+        for (i, w) in self.window.iter().enumerate() {
+            let off = cursor * self.head_dim;
+            let target_pos = plan.window_start + i as f32;
+            rope.shift_rotate(
+                &w.k_post,
+                &mut k_frame[off..off + self.head_dim],
+                w.stored_pos,
+                target_pos,
+            );
+            v_frame[off..off + self.head_dim].copy_from_slice(&w.v);
+            attn_bias[cursor] = 0.0;
+            slot_kinds.push(SlotKind::Window);
+            cursor += 1;
+        }
+
+        MaterializedFrame {
+            len: total_len,
+            plan,
+            k_frame,
+            v_frame,
+            attn_bias,
+            slot_kinds,
+            gist_offset,
+            gist_count,
+        }
+    }
+
+    /// Materializes `[anchor][gist][recalled][bridge][window]` using `cfg.frame_span`.
+    pub fn materialize_frame(
+        &self,
+        true_len: u64,
+        cfg: &NarmerConfig,
+        rope: &RopeTable,
+    ) -> MaterializedFrame {
+        self.materialize_frame_with(true_len, cfg, rope, false)
+    }
+
+    /// Materializes a dense contiguous frame whose query position equals `frame.len`.
+    pub fn materialize_frame_dense(
+        &self,
+        true_len: u64,
+        cfg: &NarmerConfig,
+        rope: &RopeTable,
+    ) -> MaterializedFrame {
+        self.materialize_frame_with(true_len, cfg, rope, true)
+    }
+
+    /// Computes a compact pooled pre-RoPE key signature over the current window tail
+    /// (for model-native orbital recall reranking without any external embedder).
+    pub fn pooled_window_signature(&self, last_n: usize, rope: &RopeTable) -> Vec<f32> {
+        let mut sig = vec![0.0_f32; self.head_dim];
+        let count = self.window.len().min(last_n.max(1));
+        if count == 0 {
+            return sig;
+        }
+        let mut tmp = vec![0.0_f32; self.head_dim];
+        for entry in self.window.iter().skip(self.window.len() - count) {
+            rope.inverse_rotate(&entry.k_post, &mut tmp, entry.stored_pos);
+            for d in 0..self.head_dim {
+                sig[d] += tmp[d];
+            }
+        }
+        let n = l2_norm(&sig);
+        if n > 1e-8 {
+            let inv = 1.0 / n;
+            for x in &mut sig {
+                *x *= inv;
+            }
+        }
+        sig
+    }
+
+    /// Exact resident RAM bytes for this head's field state (fp16-equivalent KV storage + metadata).
+    pub fn resident_bytes_fp16_equiv(&self) -> usize {
+        let kv_slots =
+            self.anchor.len() + self.wells.len() + self.recalled.len() + self.bridge.len() + self.window.len();
+        // K + V in fp16 (2 bytes/elem) + per-well bookkeeping (~32 B) + codebook.
+        kv_slots * self.head_dim * 2 * 2 + self.wells.len() * 32 + self.codebook.resident_bytes()
+    }
+}
+
+/// Pairwise merge cost given a precomputed cosine distance `dist = 1 - cos(k_i, k_j)`.
+#[inline]
+pub(crate) fn merge_cost_from_dist(
+    dist: f32,
+    a: &Well,
+    b: &Well,
+    focus_topic: Option<u16>,
+    a_focus: bool,
+    cfg: &NarmerConfig,
+) -> f32 {
+    let mass_factor = 1.0 + cfg.lambda_mass * (1.0 + a.mass + b.mass).ln();
+    let read_factor = 1.0 + cfg.lambda_read * (a.read_ema + b.read_ema);
+    let topic_factor = if a.topic_id != b.topic_id {
+        1.0 + cfg.lambda_topic
+    } else {
+        1.0
+    };
+    let focus_factor = if a_focus || focus_topic == Some(b.topic_id) {
+        1.0 + cfg.lambda_focus
+    } else {
+        1.0
+    };
+
+    // Add a tiny epsilon floor so identical keys still break ties by mass/read/topic.
+    (dist + 1e-5) * mass_factor * read_factor * topic_factor * focus_factor
+}
+
+/// Merges well `src` into `dst` using §3.1 mass-weighted centroids and sharpness preservation.
+pub(crate) fn merge_wells_in_place(dst: &mut Well, src: &Well, cfg: &NarmerConfig) {
+    let m_total = dst.mass + src.mass;
+    let new_pos = (f64::from(dst.mass) * dst.pos + f64::from(src.mass) * src.pos) / f64::from(m_total);
+
+    // Sharpness rule (§3.1 Maintenance): when merging a heavy blurred well with a sharp young well,
+    // retain the sharper young content rather than smearing it out.
+    let dst_heavy_src_young =
+        dst.mass >= cfg.sharpness_mass_ratio * src.mass && src.mass <= 2.0 && dst.read_ema < 0.05;
+    let src_heavy_dst_young =
+        src.mass >= cfg.sharpness_mass_ratio * dst.mass && dst.mass <= 2.0 && src.read_ema < 0.05;
+
+    if dst_heavy_src_young {
+        dst.k_pre.copy_from_slice(&src.k_pre);
+        dst.v.copy_from_slice(&src.v);
+        dst.k_norm = src.k_norm;
+        dst.topic_id = src.topic_id;
+        dst.birth_step = src.birth_step;
+    } else if src_heavy_dst_young {
+        // Keep `dst`'s sharper content; only fold mass and weighted position.
+    } else {
+        let wa = dst.mass / m_total;
+        let wb = src.mass / m_total;
+        for d in 0..dst.k_pre.len() {
+            dst.k_pre[d] = wa * dst.k_pre[d] + wb * src.k_pre[d];
+            dst.v[d] = wa * dst.v[d] + wb * src.v[d];
+        }
+        dst.k_norm = l2_norm(&dst.k_pre);
+        if src.mass > dst.mass {
+            dst.topic_id = src.topic_id;
+        }
+        dst.birth_step = dst.birth_step.max(src.birth_step);
+    }
+
+    dst.mass = m_total;
+    dst.pos = new_pos;
+    dst.read_ema = dst.read_ema.max(src.read_ema);
+    dst.monopoly_steps = dst.monopoly_steps.max(src.monopoly_steps);
+}
+
+/// Multi-layer, multi-head Tier 1 field container across all global attention layers.
+#[derive(Clone, Debug)]
+pub struct SemanticField {
+    cfg: NarmerConfig,
+    rope: RopeTable,
+    /// Flat `[layer * num_kv_heads + head]` array of per-head fields.
+    heads: Vec<HeadField>,
+    /// Token IDs treated as attention sinks and filtered during bridge absorption.
+    sink_tokens: HashSet<u32>,
+    /// True sequence length ingested into the field.
+    true_len: u64,
+}
+
+impl SemanticField {
+    pub fn new(cfg: NarmerConfig) -> Result<Self, crate::config::ConfigError> {
+        cfg.validate()?;
+        let rope = RopeTable::new(
+            cfg.head_dim,
+            cfg.rotary_dim,
+            cfg.rope_layout,
+            cfg.rope_theta,
+            cfg.rope_scale,
+            cfg.custom_inv_freq.as_deref(),
+        );
+        let total = cfg.num_global_layers * cfg.num_kv_heads;
+        let heads = (0..total).map(|_| HeadField::new(&cfg)).collect();
+        Ok(Self {
+            cfg,
+            rope,
+            heads,
+            sink_tokens: HashSet::new(),
+            true_len: 0,
+        })
+    }
+
+    pub fn config(&self) -> &NarmerConfig {
+        &self.cfg
+    }
+
+    pub fn rope(&self) -> &RopeTable {
+        &self.rope
+    }
+
+    pub fn true_len(&self) -> u64 {
+        self.true_len
+    }
+
+    /// Registers tokenizer IDs (punctuation, BOS/EOS, chat-template markup) to filter during absorption.
+    pub fn register_sink_tokens(&mut self, ids: &[u32]) {
+        self.sink_tokens.extend(ids.iter().copied());
+    }
+
+    pub fn is_sink_token(&self, id: u32) -> bool {
+        self.sink_tokens.contains(&id)
+    }
+
+    #[inline]
+    fn idx(&self, layer: usize, kv_head: usize) -> usize {
+        layer * self.cfg.num_kv_heads + kv_head
+    }
+
+    pub fn head(&self, layer: usize, kv_head: usize) -> &HeadField {
+        &self.heads[self.idx(layer, kv_head)]
+    }
+
+    pub fn head_mut(&mut self, layer: usize, kv_head: usize) -> &mut HeadField {
+        let i = self.idx(layer, kv_head);
+        &mut self.heads[i]
+    }
+
+    /// Ingests one anchor token across all `(layer, kv_head)` slices.
+    /// `k_post` and `v` are laid out `[num_global_layers * num_kv_heads * head_dim]`.
+    pub fn push_anchor_token(&mut self, k_post: &[f32], v: &[f32], stored_pos: f32) {
+        let d = self.cfg.head_dim;
+        let true_pos = self.true_len;
+        let cap = self.cfg.anchor_cap;
+        for (h_idx, head) in self.heads.iter_mut().enumerate() {
+            let off = h_idx * d;
+            head.push_anchor(
+                &k_post[off..off + d],
+                &v[off..off + d],
+                stored_pos,
+                true_pos,
+                &self.rope,
+                cap,
+            );
+        }
+        self.true_len += 1;
+    }
+
+    /// Ingests one token across all global layers and KV heads.
+    /// `k_post` and `v` are laid out `[num_global_layers * num_kv_heads * head_dim]`.
+    pub fn push_token(&mut self, k_post: &[f32], v: &[f32], stored_pos: f32, token_id: u32) {
+        let d = self.cfg.head_dim;
+        let true_pos = self.true_len;
+        let is_sink = self.sink_tokens.contains(&token_id);
+        for (h_idx, head) in self.heads.iter_mut().enumerate() {
+            let off = h_idx * d;
+            head.push_token(
+                &k_post[off..off + d],
+                &v[off..off + d],
+                stored_pos,
+                true_pos,
+                token_id,
+                is_sink,
+                &self.cfg,
+                &self.rope,
+            );
+        }
+        self.true_len += 1;
+    }
+
+    /// Forces absorption of any tokens currently queued in `[bridge]` across all heads.
+    pub fn flush_bridges(&mut self) {
+        for head in &mut self.heads {
+            head.absorb_bridge(&self.cfg, &self.rope);
+        }
+    }
+
+    /// Clears `[recalled pool]` across all heads at turn start.
+    pub fn clear_recalled(&mut self) {
+        for head in &mut self.heads {
+            head.clear_recalled();
+        }
+    }
+
+    /// Injects one rehydrated token across all `(layer, kv_head)` slices.
+    pub fn push_recalled_token(&mut self, k_post: &[f32], v: &[f32], rehydrate_pos: f32, true_pos: u64) {
+        let d = self.cfg.head_dim;
+        let cap = self.cfg.recalled_cap;
+        for (h_idx, head) in self.heads.iter_mut().enumerate() {
+            let off = h_idx * d;
+            head.push_recalled(
+                &k_post[off..off + d],
+                &v[off..off + d],
+                rehydrate_pos,
+                true_pos,
+                &self.rope,
+                cap,
+            );
+        }
+    }
+
+    /// Materializes one `(layer, kv_head)` frame ready for attention.
+    pub fn materialize_head(&self, layer: usize, kv_head: usize) -> MaterializedFrame {
+        self.head(layer, kv_head)
+            .materialize_frame(self.true_len, &self.cfg, &self.rope)
+    }
+
+    /// Materializes one `(layer, kv_head)` dense frame whose `query_pos == frame.len`.
+    pub fn materialize_head_dense(&self, layer: usize, kv_head: usize) -> MaterializedFrame {
+        self.head(layer, kv_head)
+            .materialize_frame_dense(self.true_len, &self.cfg, &self.rope)
+    }
+
+    /// Reports per-gist-slot attention weights for `(layer, kv_head)` to maintain read protection.
+    pub fn record_attention_mass(&mut self, layer: usize, kv_head: usize, gist_weights: &[f32]) {
+        let step = self.true_len;
+        let i = self.idx(layer, kv_head);
+        self.heads[i].record_attention_mass(gist_weights, step, &self.cfg);
+    }
+
+    /// Computes a lightweight pooled pre-RoPE key signature from layer 0, head 0 window tail.
+    pub fn pooled_signature(&self, last_n: usize) -> Vec<f32> {
+        self.heads[0].pooled_window_signature(last_n, &self.rope)
+    }
+
+    /// Total resident FP16-equivalent memory across all managed global layers and heads.
+    pub fn resident_bytes_fp16_equiv(&self) -> usize {
+        self.heads.iter().map(HeadField::resident_bytes_fp16_equiv).sum()
+    }
+
+    /// Total merges performed across all heads.
+    pub fn total_merges(&self) -> u64 {
+        self.heads.iter().map(HeadField::total_merges).sum()
+    }
+}

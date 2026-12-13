@@ -1,0 +1,14 @@
+[package]
+name = "narmer-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "C99 ABI bindings for narmer (Zig, C/C++, and native engine integration)"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+narmer-core.workspace = true
+narmer-gpu.workspace = true
