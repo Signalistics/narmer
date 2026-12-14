@@ -123,9 +123,12 @@ pub fn select_for_recall_multi_query(
         || lower_q.contains("frequent word");
 
     let n_docs = store.len().max(1) as f32;
+    let avg_dl = store.avg_content_words();
+    let bm25_k1 = 1.2_f32;
+    let bm25_b = 0.65_f32;
     let window_floor = true_len.saturating_sub(live_recent_span);
 
-    // Stage 1A: IDF-weighted lexical matching (skipping records still in the live window/bridge).
+    // Stage 1A: True Okapi BM25 lexical matching (with document-length normalization).
     let mut lex_scores: HashMap<u64, f32> = HashMap::new();
     let mut matched_terms: HashMap<u64, usize> = HashMap::new();
 
@@ -142,7 +145,10 @@ pub fn select_for_recall_multi_query(
             if meta.true_pos >= window_floor && !meta.is_summary {
                 continue;
             }
-            let tf_sat = (f32::from(tf) * 2.2) / (f32::from(tf) + 1.2);
+            let tf_f = f32::from(tf);
+            let dl = meta.content_word_count.max(1) as f32;
+            let tf_sat = (tf_f * (bm25_k1 + 1.0))
+                / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
             *lex_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
             *matched_terms.entry(rec_id).or_insert(0) += 1;
         }
@@ -184,9 +190,10 @@ pub fn select_for_recall_multi_query(
         }
     }
 
-    // Stage 1C: Combine via Reciprocal Rank Fusion when dense semantic hits exist;
+    // Stage 1C: Combine via confidence-gated Reciprocal Rank Fusion when dense semantic hits exist;
     // preserve exact legacy lexical scores otherwise.
     let hybrid_active = !sem_lists.is_empty();
+    let mut lex_raw_map: HashMap<u64, f32> = HashMap::new();
     let mut scores: HashMap<u64, f32> = if !hybrid_active {
         lex_scores
     } else {
@@ -196,8 +203,15 @@ pub fn select_for_recall_multi_query(
 
         let mut fused: HashMap<u64, f32> = HashMap::new();
         for (rank, &(id, lex_raw)) in lex_ranked.iter().enumerate() {
-            let rrf = cfg.recall_lexical_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
-            // Preserve rare exact identifier/code matches (high IDF) cleanly alongside RRF.
+            lex_raw_map.insert(id, lex_raw);
+            // Smooth BM25 confidence gate: single weak common-word hits (e.g. "character",
+            // "drink" in prose) are damped so they cannot swamp a Rank-#1 zero-keyword-overlap
+            // semantic match, while rare identifiers / multi-term hits retain full lexical weight.
+            let lex_conf = (lex_raw / (lex_raw + 4.5)).clamp(0.0, 1.0);
+            let rrf = lex_conf
+                * cfg.recall_lexical_weight
+                * 100.0
+                / (cfg.recall_rrf_k + rank as f32 + 1.0);
             let exact_bonus = 0.05 * lex_raw.min(20.0);
             *fused.entry(id).or_insert(0.0) += rrf + exact_bonus;
         }
@@ -321,10 +335,16 @@ pub fn select_for_recall_multi_query(
         };
         let mut final_score = base_score;
 
-        // Multi-term coverage bonus (kept gentle under hybrid RRF so common query words
-        // cannot swamp a rank-1 zero-keyword semantic match).
+        // Multi-term coverage bonus (confidence-gated under hybrid RRF so weak common-word
+        // matches cannot swamp a rank-1 zero-keyword semantic match).
         let coverage = matched_terms.get(&id).copied().unwrap_or(0) as f32;
-        final_score += if hybrid_active { 0.10 } else { 0.35 } * coverage;
+        if hybrid_active {
+            let lex_raw = lex_raw_map.get(&id).copied().unwrap_or(0.0);
+            let lex_conf = (lex_raw / (lex_raw + 4.5)).clamp(0.0, 1.0);
+            final_score += 0.08 * lex_conf * coverage;
+        } else {
+            final_score += 0.35 * coverage;
+        }
 
         // Current vs retired update bonus.
         let is_retired = rec.meta.superseded_by.is_some();

@@ -107,6 +107,8 @@ pub struct RecordMeta {
     pub superseded_by: Option<u64>,
     pub last_used_turn: u64,
     pub is_summary: bool,
+    /// Number of indexed content words in this record (for Okapi BM25 length normalization).
+    pub content_word_count: u32,
     /// On-disk location `(offset, byte_len)` once spilled.
     pub disk_loc: Option<(u64, u32)>,
 }
@@ -143,6 +145,8 @@ pub struct OrbitalStore {
     embeddings: Vec<Option<Vec<f32>>>,
     embedding_count: usize,
     embedding_bytes: usize,
+    /// Running sum of `content_word_count` across all records for O(1) BM25 `avgdl`.
+    total_content_words: u64,
 }
 
 impl OrbitalStore {
@@ -186,6 +190,7 @@ impl OrbitalStore {
             embeddings: Vec::new(),
             embedding_count: 0,
             embedding_bytes: 0,
+            total_content_words: 0,
         })
     }
 
@@ -195,6 +200,15 @@ impl OrbitalStore {
 
     pub fn is_empty(&self) -> bool {
         self.metas.is_empty()
+    }
+
+    /// Mean indexed content-word length across stored records (`>= 1.0`) for Okapi BM25.
+    pub fn avg_content_words(&self) -> f32 {
+        if self.metas.is_empty() {
+            1.0
+        } else {
+            (self.total_content_words as f32 / self.metas.len() as f32).max(1.0)
+        }
     }
 
     pub fn metas(&self) -> &[RecordMeta] {
@@ -329,6 +343,9 @@ impl OrbitalStore {
             self.entity_index.entry(ent.clone()).or_default().push(id);
         }
 
+        let content_word_count = content_words.len().min(u32::MAX as usize) as u32;
+        self.total_content_words = self.total_content_words.saturating_add(u64::from(content_word_count));
+
         self.hot_bytes += payload.approx_bytes();
         self.hot_payloads.insert(id, payload);
         self.metas.push(RecordMeta {
@@ -342,6 +359,7 @@ impl OrbitalStore {
             superseded_by: None,
             last_used_turn: turn_id,
             is_summary,
+            content_word_count,
             disk_loc: None,
         });
         self.embeddings.push(None);
