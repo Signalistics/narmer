@@ -138,7 +138,7 @@ pub fn extract_content_words(text: &str) -> Vec<String> {
 
 /// Extracts entity links (proper nouns, variable assignments, codes/identifiers),
 /// an optional normalized update subject key, and whether factual cues are present.
-fn extract_entities_and_cues(stmt: &str) -> (Vec<String>, Option<String>, bool) {
+pub(crate) fn extract_entities_and_cues(stmt: &str) -> (Vec<String>, Option<String>, bool) {
     let mut entities = Vec::new();
     let mut seen = HashSet::new();
     let mut has_factual_cue = false;

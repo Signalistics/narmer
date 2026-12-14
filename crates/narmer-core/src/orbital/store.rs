@@ -138,6 +138,11 @@ pub struct OrbitalStore {
     spill_path: Option<PathBuf>,
     spill_file: Option<File>,
     disk_bytes_written: u64,
+    /// Optional L2-normalized dense semantic embeddings indexed by `record_id`,
+    /// always resident alongside the inverted index for hybrid semantic + BM25 recall.
+    embeddings: Vec<Option<Vec<f32>>>,
+    embedding_count: usize,
+    embedding_bytes: usize,
 }
 
 impl OrbitalStore {
@@ -178,6 +183,9 @@ impl OrbitalStore {
             spill_path: path_buf,
             spill_file: file,
             disk_bytes_written: 0,
+            embeddings: Vec::new(),
+            embedding_count: 0,
+            embedding_bytes: 0,
         })
     }
 
@@ -207,6 +215,68 @@ impl OrbitalStore {
 
     pub fn spill_path(&self) -> Option<&Path> {
         self.spill_path.as_deref()
+    }
+
+    /// Returns true if at least one record carries a dense semantic embedding.
+    pub fn has_embeddings(&self) -> bool {
+        self.embedding_count > 0
+    }
+
+    /// Returns the L2-normalized dense semantic embedding for `id`, if present.
+    pub fn embedding(&self, id: u64) -> Option<&[f32]> {
+        self.embeddings
+            .get(id as usize)
+            .and_then(|opt| opt.as_deref())
+    }
+
+    /// Attaches or replaces the dense semantic embedding for an existing record `id`.
+    /// Empty or zero-norm vectors clear any existing embedding on `id`.
+    pub fn set_embedding(&mut self, id: u64, embedding: &[f32]) {
+        let idx = id as usize;
+        if idx >= self.embeddings.len() {
+            return;
+        }
+        if let Some(prev) = self.embeddings[idx].take() {
+            self.embedding_count = self.embedding_count.saturating_sub(1);
+            self.embedding_bytes = self
+                .embedding_bytes
+                .saturating_sub(prev.len() * std::mem::size_of::<f32>());
+        }
+        if let Some(normed) = normalize_l2_vec(embedding) {
+            self.embedding_bytes += normed.len() * std::mem::size_of::<f32>();
+            self.embedding_count += 1;
+            self.embeddings[idx] = Some(normed);
+        }
+    }
+
+    /// Inserts a new record together with an optional dense semantic embedding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_embedding(
+        &mut self,
+        payload: RecordPayload,
+        content_words: &[String],
+        entities: Vec<String>,
+        subject_key: Option<String>,
+        true_pos: u64,
+        turn_id: u64,
+        timestamp_day: i32,
+        is_summary: bool,
+        embedding: Option<&[f32]>,
+    ) -> u64 {
+        let id = self.insert(
+            payload,
+            content_words,
+            entities,
+            subject_key,
+            true_pos,
+            turn_id,
+            timestamp_day,
+            is_summary,
+        );
+        if let Some(emb) = embedding {
+            self.set_embedding(id, emb);
+        }
+        id
     }
 
     /// Inserts a new record, automatically linking `supersedes` / `superseded_by` when
@@ -274,6 +344,7 @@ impl OrbitalStore {
             is_summary,
             disk_loc: None,
         });
+        self.embeddings.push(None);
 
         id
     }
@@ -365,7 +436,7 @@ impl OrbitalStore {
             .iter()
             .map(|(k, v)| k.len() + v.len() * std::mem::size_of::<u64>())
             .sum();
-        self.hot_bytes + meta_bytes + inv_bytes + ent_bytes
+        self.hot_bytes + meta_bytes + inv_bytes + ent_bytes + self.embedding_bytes
     }
 
     /// Hot payload RAM bytes alone (bounded by `ram_budget_bytes`).
@@ -377,4 +448,17 @@ impl OrbitalStore {
     pub fn disk_bytes(&self) -> u64 {
         self.disk_bytes_written
     }
+}
+
+/// L2-normalizes `v` into a unit vector; returns `None` if empty or near-zero norm.
+pub(crate) fn normalize_l2_vec(v: &[f32]) -> Option<Vec<f32>> {
+    if v.is_empty() {
+        return None;
+    }
+    let norm_sq: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    if !norm_sq.is_finite() || norm_sq <= 1e-24 {
+        return None;
+    }
+    let inv = (1.0 / norm_sq.sqrt()) as f32;
+    Some(v.iter().map(|&x| x * inv).collect())
 }

@@ -10,7 +10,7 @@ use crate::config::{ConfigError, NarmerConfig, OperatingMode};
 use crate::field::{MaterializedFrame, SemanticField};
 use crate::orbital::{
     FrequencySketch, OrbitalStore, RecordPayload, RehydrateJob, passes_write_gate,
-    select_for_recall, split_long_document, split_statements,
+    select_for_recall_hybrid, split_long_document, split_statements,
 };
 
 /// One rehydrated KV token returned by the engine's scratch-context forward pass.
@@ -103,6 +103,10 @@ impl NarmerSession {
         &self.orbital
     }
 
+    pub fn orbital_mut(&mut self) -> &mut OrbitalStore {
+        &mut self.orbital
+    }
+
     pub fn register_sink_tokens(&mut self, ids: &[u32]) {
         self.field.register_sink_tokens(ids);
     }
@@ -159,6 +163,17 @@ impl NarmerSession {
     pub fn begin_user_turn(
         &mut self,
         user_text: &str,
+        rehydrator: Option<&mut dyn Rehydrator>,
+    ) -> io::Result<TurnPrep> {
+        self.begin_user_turn_with_embedding(user_text, None, rehydrator)
+    }
+
+    /// Hybrid variant of [`Self::begin_user_turn`] that fuses an optional dense query embedding
+    /// with BM25 and entity-graph recall via Reciprocal Rank Fusion.
+    pub fn begin_user_turn_with_embedding(
+        &mut self,
+        user_text: &str,
+        query_embedding: Option<&[f32]>,
         mut rehydrator: Option<&mut dyn Rehydrator>,
     ) -> io::Result<TurnPrep> {
         self.turn_id += 1;
@@ -186,10 +201,11 @@ impl NarmerSession {
         let q_sig = self.field.pooled_signature(32);
         let q_sig_opt = q_sig.iter().any(|&x| x != 0.0).then_some(q_sig.as_slice());
 
-        let jobs = select_for_recall(
+        let jobs = select_for_recall_hybrid(
             &mut self.orbital,
             query_text,
             q_sig_opt,
+            query_embedding,
             self.field.true_len(),
             live_span,
             self.turn_id,
@@ -240,6 +256,30 @@ impl NarmerSession {
         token_surprisals: Option<&[f32]>,
         emit_freq_summary: bool,
     ) -> io::Result<usize> {
+        self.commit_user_turn_memory_with_embedder(
+            turn_text,
+            turn_start_true_pos,
+            timestamp_day,
+            token_surprisals,
+            emit_freq_summary,
+            |_| Ok(Vec::new()),
+        )
+    }
+
+    /// Hybrid variant of [`Self::commit_user_turn_memory`] that calls `embed_batch` once for
+    /// all accepted statements so a host engine can attach dense semantic vectors in a single batch.
+    pub fn commit_user_turn_memory_with_embedder<F>(
+        &mut self,
+        turn_text: &str,
+        turn_start_true_pos: u64,
+        timestamp_day: i32,
+        token_surprisals: Option<&[f32]>,
+        emit_freq_summary: bool,
+        mut embed_batch: F,
+    ) -> io::Result<usize>
+    where
+        F: FnMut(&[&str]) -> io::Result<Vec<Vec<f32>>>,
+    {
         let cfg = self.field.config().clone();
         if cfg.mode != OperatingMode::FieldAndOrbital {
             return Ok(0);
@@ -255,6 +295,7 @@ impl NarmerSession {
             self.freq_sketch.ingest_text(turn_text);
         }
 
+        let mut accepted = Vec::new();
         for unit in units {
             let unit_nlls = token_surprisals.and_then(|nlls| {
                 if nlls.is_empty() {
@@ -265,10 +306,23 @@ impl NarmerSession {
                 Some(&nlls[s..e])
             });
 
-            if !passes_write_gate(&unit, unit_nlls, &cfg) {
+            if !cfg.orbital_store_all && !passes_write_gate(&unit, unit_nlls, &cfg) {
                 continue;
             }
+            if unit.content_words.is_empty() {
+                continue;
+            }
+            accepted.push(unit);
+        }
 
+        let embeddings = if accepted.is_empty() {
+            Vec::new()
+        } else {
+            let refs: Vec<&str> = accepted.iter().map(|u| u.text.as_str()).collect();
+            embed_batch(&refs)?
+        };
+
+        for (idx, unit) in accepted.into_iter().enumerate() {
             let approx_tok_offset = (unit.byte_start as u64) / 4;
             let payload = RecordPayload {
                 statement: unit.text,
@@ -276,7 +330,8 @@ impl NarmerSession {
                 prev_span: unit.prev_span,
                 key_sig: key_sig.clone(),
             };
-            self.orbital.insert(
+            let emb = embeddings.get(idx).map(Vec::as_slice);
+            self.orbital.insert_with_embedding(
                 payload,
                 &unit.content_words,
                 unit.entities,
@@ -285,6 +340,7 @@ impl NarmerSession {
                 self.turn_id,
                 timestamp_day,
                 false,
+                emb,
             );
             stored += 1;
         }
@@ -314,6 +370,48 @@ impl NarmerSession {
         // Page cold payloads out to disk when over RAM budget (§3.3 / §3.6).
         self.orbital.enforce_ram_budget()?;
         Ok(stored)
+    }
+
+    /// Indexes one pre-chunked document passage directly into Tier 2 orbital memory
+    /// with optional dense semantic embedding (bypasses sentence splitting and write-gate drops).
+    pub fn commit_passage(
+        &mut self,
+        text: &str,
+        prev_span: &str,
+        true_pos: u64,
+        timestamp_day: i32,
+        embedding: Option<&[f32]>,
+    ) -> io::Result<Option<u64>> {
+        let cfg = self.field.config().clone();
+        if cfg.mode != OperatingMode::FieldAndOrbital {
+            return Ok(None);
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let content_words = crate::orbital::extract_content_words(trimmed);
+        let (entities, subject_key, _) = crate::orbital::gate::extract_entities_and_cues(trimmed);
+        let key_sig = self.field.pooled_signature(32);
+        let payload = RecordPayload {
+            statement: trimmed.to_string(),
+            turn_text: trimmed.to_string(),
+            prev_span: prev_span.to_string(),
+            key_sig,
+        };
+        let id = self.orbital.insert_with_embedding(
+            payload,
+            &content_words,
+            entities,
+            subject_key,
+            true_pos,
+            self.turn_id,
+            timestamp_day,
+            false,
+            embedding,
+        );
+        self.orbital.enforce_ram_budget()?;
+        Ok(Some(id))
     }
 
     /// Returns a snapshot of current memory footprint and counters.

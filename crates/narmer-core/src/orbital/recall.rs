@@ -7,7 +7,7 @@ use std::io;
 use crate::codebook::dot_slice;
 use crate::config::NarmerConfig;
 use crate::orbital::gate::{extract_content_words, is_followup_only};
-use crate::orbital::store::OrbitalStore;
+use crate::orbital::store::{OrbitalStore, normalize_l2_vec};
 
 /// One selected record packaged for engine-side contextual KV rehydration.
 #[derive(Clone, Debug)]
@@ -33,12 +33,43 @@ pub fn select_for_recall(
     current_turn: u64,
     cfg: &NarmerConfig,
 ) -> io::Result<Vec<RehydrateJob>> {
+    select_for_recall_hybrid(
+        store,
+        query_text,
+        query_key_sig,
+        None,
+        true_len,
+        live_recent_span,
+        current_turn,
+        cfg,
+    )
+}
+
+/// Hybrid orbital recall combining lexical BM25, optional dense semantic embeddings (via RRF),
+/// multi-hop entity & update-chain expansion, and optional model-native key-signature reranking.
+///
+/// When `query_embedding` is `None` or the store holds no embeddings, this behaves identically
+/// to [`select_for_recall`].
+#[allow(clippy::too_many_arguments)]
+pub fn select_for_recall_hybrid(
+    store: &mut OrbitalStore,
+    query_text: &str,
+    query_key_sig: Option<&[f32]>,
+    query_embedding: Option<&[f32]>,
+    true_len: u64,
+    live_recent_span: u64,
+    current_turn: u64,
+    cfg: &NarmerConfig,
+) -> io::Result<Vec<RehydrateJob>> {
     if store.is_empty() || is_followup_only(query_text) {
         return Ok(Vec::new());
     }
 
     let query_words = extract_content_words(query_text);
-    if query_words.is_empty() {
+    let q_emb_norm = query_embedding
+        .filter(|_| store.has_embeddings())
+        .and_then(normalize_l2_vec);
+    if query_words.is_empty() && q_emb_norm.is_none() {
         return Ok(Vec::new());
     }
 
@@ -57,8 +88,8 @@ pub fn select_for_recall(
     let n_docs = store.len().max(1) as f32;
     let window_floor = true_len.saturating_sub(live_recent_span);
 
-    // Stage 1: IDF-weighted lexical matching (skipping records still in the live window/bridge).
-    let mut scores: HashMap<u64, f32> = HashMap::new();
+    // Stage 1A: IDF-weighted lexical matching (skipping records still in the live window/bridge).
+    let mut lex_scores: HashMap<u64, f32> = HashMap::new();
     let mut matched_terms: HashMap<u64, usize> = HashMap::new();
 
     for word in &query_words {
@@ -75,7 +106,7 @@ pub fn select_for_recall(
                 continue;
             }
             let tf_sat = (f32::from(tf) * 2.2) / (f32::from(tf) + 1.2);
-            *scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
+            *lex_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
             *matched_terms.entry(rec_id).or_insert(0) += 1;
         }
     }
@@ -84,10 +115,58 @@ pub fn select_for_recall(
     if asks_frequency {
         for meta in store.metas() {
             if meta.is_summary {
-                *scores.entry(meta.id).or_insert(0.0) += 12.0;
+                *lex_scores.entry(meta.id).or_insert(0.0) += 12.0;
             }
         }
     }
+
+    // Stage 1B: Optional dense semantic cosine search over resident embeddings.
+    let mut sem_ranked: Vec<(u64, f32)> = Vec::new();
+    if let Some(ref q_vec) = q_emb_norm {
+        let pool_cap = (cfg.recall_max_records * 4).max(48);
+        for meta in store.metas() {
+            if meta.true_pos >= window_floor && !meta.is_summary {
+                continue;
+            }
+            let Some(rec_emb) = store.embedding(meta.id) else {
+                continue;
+            };
+            if rec_emb.len() != q_vec.len() {
+                continue;
+            }
+            let cos = dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0);
+            if cos >= cfg.recall_min_semantic_cosine {
+                sem_ranked.push((meta.id, cos));
+            }
+        }
+        sem_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        sem_ranked.truncate(pool_cap);
+    }
+
+    // Stage 1C: Combine via Reciprocal Rank Fusion when dense semantic hits exist;
+    // preserve exact legacy lexical scores otherwise.
+    let hybrid_active = !sem_ranked.is_empty();
+    let mut scores: HashMap<u64, f32> = if !hybrid_active {
+        lex_scores
+    } else {
+        let pool_cap = (cfg.recall_max_records * 4).max(48);
+        let mut lex_ranked: Vec<(u64, f32)> = lex_scores.into_iter().collect();
+        lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        lex_ranked.truncate(pool_cap);
+
+        let mut fused: HashMap<u64, f32> = HashMap::new();
+        for (rank, &(id, lex_raw)) in lex_ranked.iter().enumerate() {
+            let rrf = cfg.recall_lexical_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
+            // Preserve rare exact identifier/code matches (high IDF) cleanly alongside RRF.
+            let exact_bonus = 0.05 * lex_raw.min(20.0);
+            *fused.entry(id).or_insert(0.0) += rrf + exact_bonus;
+        }
+        for (rank, &(id, cos)) in sem_ranked.iter().enumerate() {
+            let rrf = cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
+            *fused.entry(id).or_insert(0.0) += rrf + 1.2 * cos;
+        }
+        fused
+    };
 
     if scores.is_empty() {
         return Ok(Vec::new());
@@ -114,7 +193,8 @@ pub fn select_for_recall(
                     && (lm.true_pos < window_floor || lm.is_summary)
                 {
                     let boost = seed_score * 0.85 * decay;
-                    *scores.entry(linked_id).or_insert(0.0) += boost;
+                    let entry = scores.entry(linked_id).or_insert(0.0);
+                    *entry = entry.max(boost);
                     if visited.insert(linked_id) {
                         next_frontier.push((linked_id, boost));
                     }
@@ -137,7 +217,8 @@ pub fn select_for_recall(
                             continue;
                         }
                         let boost = seed_score * 0.55 * decay * fanout_scale;
-                        *scores.entry(nbr_id).or_insert(0.0) += boost;
+                        let entry = scores.entry(nbr_id).or_insert(0.0);
+                        *entry = entry.max(boost);
                         if visited.insert(nbr_id) {
                             next_frontier.push((nbr_id, boost));
                         }
@@ -170,9 +251,10 @@ pub fn select_for_recall(
         };
         let mut final_score = base_score;
 
-        // Multi-term coverage bonus.
+        // Multi-term coverage bonus (kept gentle under hybrid RRF so common query words
+        // cannot swamp a rank-1 zero-keyword semantic match).
         let coverage = matched_terms.get(&id).copied().unwrap_or(0) as f32;
-        final_score += 0.35 * coverage;
+        final_score += if hybrid_active { 0.10 } else { 0.35 } * coverage;
 
         // Current vs retired update bonus.
         let is_retired = rec.meta.superseded_by.is_some();
@@ -193,7 +275,7 @@ pub fn select_for_recall(
         } else {
             0.0
         };
-        final_score += 0.15 * turn_frac;
+        final_score += if hybrid_active { 0.08 } else { 0.15 } * turn_frac;
 
         // Model-native pre-RoPE key signature similarity (no external embedder).
         if let Some(q_sig) = query_key_sig
@@ -239,4 +321,192 @@ pub fn select_for_recall(
     // Present recalled blocks in chronological true_pos order so superseded -> current reads naturally.
     selected.sort_by_key(|j| j.true_pos);
     Ok(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orbital::RecordPayload;
+
+    #[test]
+    fn hybrid_recall_finds_zero_keyword_overlap_semantic_needle() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let cfg = NarmerConfig {
+            recall_max_records: 4,
+            recalled_cap: 256,
+            ..NarmerConfig::default()
+        };
+
+        // Insert unrelated lexical distractor with orthogonal vector.
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "The merchant ate breakfast before the stagecoach departed.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("The merchant ate breakfast before the stagecoach departed."),
+            Vec::new(),
+            None,
+            100,
+            1,
+            1,
+            false,
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+        );
+
+        // Insert zero-keyword-overlap needle ("Calvinia" <-> "South Africa") with aligned vector.
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "There was an engineer living in Calvinia, named Mandy.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("There was an engineer living in Calvinia, named Mandy."),
+            vec!["calvinia".into(), "mandy".into()],
+            None,
+            200,
+            2,
+            2,
+            false,
+            Some(&[0.0, 0.98, 0.2, 0.0]),
+        );
+
+        // Pure lexical recall misses completely.
+        let lex_only = select_for_recall(
+            &mut store,
+            "Which character has been to South Africa?",
+            None,
+            4000,
+            512,
+            10,
+            &cfg,
+        )
+        .unwrap();
+        assert!(lex_only.is_empty());
+
+        // Hybrid recall with aligned query embedding finds the needle cleanly.
+        let hybrid = select_for_recall_hybrid(
+            &mut store,
+            "Which character has been to South Africa?",
+            None,
+            Some(&[0.0, 1.0, 0.0, 0.0]),
+            4000,
+            512,
+            10,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(hybrid.len(), 1);
+        assert!(hybrid[0].statement.contains("Calvinia"));
+        assert!(hybrid[0].statement.contains("Mandy"));
+    }
+
+    #[test]
+    fn hybrid_recall_preserves_exact_bm25_and_ignores_dim_mismatch() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let cfg = NarmerConfig {
+            recall_max_records: 2,
+            recalled_cap: 256,
+            ..NarmerConfig::default()
+        };
+
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "North dock gate code is COBALT-3928.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("North dock gate code is COBALT-3928."),
+            vec!["cobalt-3928".into()],
+            None,
+            100,
+            1,
+            1,
+            false,
+            Some(&[0.8, 0.6]),
+        );
+
+        // Wrong query dim (3 vs 2) must not panic and still returns lexical hit.
+        let hits = select_for_recall_hybrid(
+            &mut store,
+            "What is the north dock gate code?",
+            None,
+            Some(&[1.0, 0.0, 0.0]),
+            4000,
+            512,
+            10,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].statement.contains("COBALT-3928"));
+    }
+
+    #[test]
+    fn recurring_entity_cluster_cannot_outrank_rank1_semantic_needle() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let cfg = NarmerConfig {
+            recall_max_records: 3,
+            recalled_cap: 512,
+            ..NarmerConfig::default()
+        };
+
+        // 12 recurring novel excerpts sharing "Lexy" & "Captain" with moderate semantic score.
+        for i in 0..12u64 {
+            let stmt = format!("Lexy spoke with Captain Grey near harbor berth {i}.");
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&stmt),
+                vec!["lexy".into(), "captain".into(), "grey".into()],
+                None,
+                100 + i * 20,
+                1 + i,
+                1 + i as i32,
+                false,
+                Some(&[0.35, 0.93, 0.0, 0.0]),
+            );
+        }
+
+        // One unique zero-keyword-overlap needle with Rank #1 semantic score & 0 neighbors.
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "Actually, Yuki lives next to the Kiasma museum.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("Actually, Yuki lives next to the Kiasma museum."),
+            vec!["yuki".into(), "kiasma".into()],
+            None,
+            600,
+            20,
+            20,
+            false,
+            Some(&[0.98, 0.20, 0.0, 0.0]),
+        );
+
+        let hits = select_for_recall_hybrid(
+            &mut store,
+            "Which character has been to Helsinki?",
+            None,
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            4000,
+            512,
+            30,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            hits.iter().any(|j| j.statement.contains("Kiasma") && j.statement.contains("Yuki")),
+            "unique Rank-#1 semantic needle was displaced by recurring entity cluster: {hits:?}"
+        );
+    }
 }

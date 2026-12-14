@@ -54,3 +54,11 @@ These five practices are what produced the `4K → 2M` results (`103 tok/s`, fla
 3. **Joint single-pass scratch-slot rehydration:** Before each user turn, prefill `[system_prompt]` followed by all selected chronological orbital statements (`[Day N] ...`) together in a single scratch-slot pass sharing the loaded weights (for example `std::mem::swap` of a tiny `768`-token scratch state, or Slot 1 with prefix reuse). Prefilling them jointly lets later updates attend to earlier superseded statements while amortizing the system prompt.
 4. **Hybrid architectures (DeltaNet / SSM / sliding-window):** Manage only the global full-attention layers. Leave recurrent and sliding-window layers untouched in their native O(1) state, and seal any open chunked recurrent stream before rewinding global KV positions during compaction.
 5. **Recommended frame budget:** `frame_ctx = 1,792` (`anchor_cap = 128`, `gist_cap = 384`, `recalled_cap = 384`, `bridge_cap = 96`, `window_cap = 256`, `recall_max_records = 8`) gives generous multi-fact recall capacity and ~500+ tokens of zero-copy decode headroom while staying below sparse-attention indexer thresholds (`2,048`) so global attention remains exact dense attention over every slot.
+
+## Optional Hybrid Semantic + BM25 Recall
+
+`narmer-core` stays zero-dependency while allowing host engines to fuse dense semantic embeddings with lexical BM25 and multi-hop entity recall via Reciprocal Rank Fusion (RRF):
+
+- **Indexing:** Call `NarmerSession::commit_user_turn_memory_with_embedder` (single batched callback per turn) or `NarmerSession::commit_passage` (for pre-chunked document passages) to attach optional dense vectors alongside each orbital record. Vectors are L2-normalized and stored resident in `OrbitalStore`.
+- **Recall:** Call `NarmerSession::begin_user_turn_with_embedding` (or `narmer_core::orbital::select_for_recall_hybrid`) with an optional query embedding. When no embeddings are present, recall falls back transparently to pure lexical BM25 + entity graph scoring.
+- **Configuration:** Tune fusion behavior on `NarmerConfig` via `recall_rrf_k`, `recall_lexical_weight`, `recall_semantic_weight`, `recall_min_semantic_cosine`, and `orbital_store_all`.

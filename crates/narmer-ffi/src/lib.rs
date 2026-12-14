@@ -167,6 +167,7 @@ impl TryFrom<&NmConfig> for NarmerConfig {
             recall_max_records: c.recall_max_records,
             long_doc_min_tokens: c.long_doc_min_tokens,
             freq_sketch_capacity: c.freq_sketch_capacity,
+            ..Self::default()
         })
     }
 }

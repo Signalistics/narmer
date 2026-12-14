@@ -148,6 +148,16 @@ pub struct NarmerConfig {
     pub long_doc_min_tokens: usize,
     /// Space-Saving heavy-hitters sketch capacity for whole-document frequency summaries.
     pub freq_sketch_capacity: usize,
+    /// Reciprocal Rank Fusion smoothing constant `k` when fusing lexical BM25 and semantic recall.
+    pub recall_rrf_k: f32,
+    /// Relative weight of the lexical BM25 channel in hybrid recall.
+    pub recall_lexical_weight: f32,
+    /// Relative weight of the dense semantic cosine channel in hybrid recall.
+    pub recall_semantic_weight: f32,
+    /// Minimum L2-normalized cosine similarity for a semantic candidate to enter hybrid recall.
+    pub recall_min_semantic_cosine: f32,
+    /// When true, bypass the surprisal/entity write gate and index every non-empty statement.
+    pub orbital_store_all: bool,
 }
 
 impl Default for NarmerConfig {
@@ -192,6 +202,11 @@ impl Default for NarmerConfig {
             recall_max_records: 12,
             long_doc_min_tokens: 1024,
             freq_sketch_capacity: 512,
+            recall_rrf_k: 60.0,
+            recall_lexical_weight: 1.0,
+            recall_semantic_weight: 1.2,
+            recall_min_semantic_cosine: 0.22,
+            orbital_store_all: false,
         }
     }
 }
@@ -275,10 +290,19 @@ impl NarmerConfig {
             ("lambda_topic", self.lambda_topic),
             ("lambda_focus", self.lambda_focus),
             ("mass_bias_alpha", self.mass_bias_alpha),
+            ("recall_rrf_k", self.recall_rrf_k),
+            ("recall_lexical_weight", self.recall_lexical_weight),
+            ("recall_semantic_weight", self.recall_semantic_weight),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(ConfigError::InvalidWeight(name));
             }
+        }
+        if self.recall_rrf_k <= 0.0 {
+            return Err(ConfigError::InvalidWeight("recall_rrf_k"));
+        }
+        if !self.recall_min_semantic_cosine.is_finite() {
+            return Err(ConfigError::InvalidWeight("recall_min_semantic_cosine"));
         }
         if self.rope_theta <= 0.0 {
             return Err(ConfigError::InvalidWeight("rope_theta"));

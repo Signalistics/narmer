@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `narmer-core`: Optional hybrid semantic + BM25 orbital recall via Reciprocal Rank Fusion (`select_for_recall_hybrid`, `NarmerSession::begin_user_turn_with_embedding`, `NarmerSession::commit_user_turn_memory_with_embedder`, `NarmerSession::commit_passage`, resident L2-normalized embeddings on `OrbitalStore`, and `NarmerConfig` RRF / `orbital_store_all` tuning fields) while keeping zero external dependencies and preserving legacy lexical behavior when no embeddings are supplied.
+
+### Fixed
+- `narmer-core`: Prevented Stage-2 multi-hop entity-link expansion from echo-accumulating scores across recurring entity clusters and displacing top-ranked unique records (`entry.max(boost)` instead of additive accumulation).
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
