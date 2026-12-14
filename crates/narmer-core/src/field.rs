@@ -95,6 +95,11 @@ pub struct HeadField {
     dist_cache: Vec<f32>,
     /// Flat contiguous unit-normalized pre-RoPE keys `[wells.len() * head_dim]` for SIMD dot products.
     k_unit_flat: Vec<f32>,
+    /// Compact L1-resident SoA mirror of hot merge-cost metadata (`mass`, `read_ema`, `topic_id`).
+    well_mass: Vec<f32>,
+    well_read_ema: Vec<f32>,
+    well_topic: Vec<u16>,
+    has_nonzero_read: bool,
     /// Persistent per-row minimum merge cost and partner index across bridge flushes.
     row_best_cost: Vec<f32>,
     row_best_j: Vec<usize>,
@@ -121,6 +126,10 @@ impl HeadField {
             dist_stride: max_wells,
             dist_cache: vec![0.0; max_wells * max_wells],
             k_unit_flat: Vec::with_capacity(max_wells * cfg.head_dim),
+            well_mass: Vec::with_capacity(max_wells),
+            well_read_ema: Vec::with_capacity(max_wells),
+            well_topic: Vec::with_capacity(max_wells),
+            has_nonzero_read: false,
             row_best_cost: vec![f32::INFINITY; max_wells],
             row_best_j: vec![0; max_wells],
             row_best_valid: false,
@@ -323,6 +332,9 @@ impl HeadField {
                 topic_id,
                 birth_step: entry.true_pos,
             });
+            self.well_mass.push(1.0);
+            self.well_read_ema.push(0.0);
+            self.well_topic.push(topic_id);
             self.ensure_dist_capacity(self.wells.len());
             self.recompute_dist_row(new_idx);
         }
@@ -382,6 +394,11 @@ impl HeadField {
                 }
             } else {
                 well.monopoly_steps = 0;
+            }
+            self.well_mass[i] = well.mass;
+            self.well_read_ema[i] = well.read_ema;
+            if well.read_ema > 0.0 {
+                self.has_nonzero_read = true;
             }
         }
     }
@@ -506,21 +523,78 @@ impl HeadField {
             self.row_best_j.resize(n_init, 0);
         }
 
+        let focus_topic_raw: u32 = focus_topic.map_or(u32::MAX, u32::from);
+        let lambda_mass = cfg.lambda_mass;
+        let lambda_read = cfg.lambda_read;
+        let topic_pen = 1.0 + cfg.lambda_topic;
+        let focus_pen = 1.0 + cfg.lambda_focus;
+        let has_read = self.has_nonzero_read;
+
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn pair_cost_soa(
+            dist: f32,
+            mi: f32,
+            mj: f32,
+            ri: f32,
+            rj: f32,
+            ti: u16,
+            tj: u16,
+            i_focus: bool,
+            focus_topic_raw: u32,
+            lambda_mass: f32,
+            lambda_read: f32,
+            topic_pen: f32,
+            focus_pen: f32,
+            has_read: bool,
+        ) -> f32 {
+            let mass_factor = 1.0 + lambda_mass * fast_exact_mass_ln(1.0 + mi + mj);
+            let mut mult = mass_factor;
+            if has_read {
+                mult *= 1.0 + lambda_read * (ri + rj);
+            }
+            if ti != tj {
+                mult *= topic_pen;
+            }
+            if i_focus || u32::from(tj) == focus_topic_raw {
+                mult *= focus_pen;
+            }
+            (dist + 1e-5) * mult
+        }
+
         let compute_row = |i: usize,
                            n: usize,
-                           wells: &[Well],
+                           well_mass: &[f32],
+                           well_read: &[f32],
+                           well_topic: &[u16],
                            dist_cache: &[f32],
                            row_best_cost: &mut [f32],
                            row_best_j: &mut [usize]| {
             let mut bc = f32::INFINITY;
             let mut bj = i + 1;
             if i + 1 < n {
-                let wi = &wells[i];
+                let mi = well_mass[i];
+                let ri = well_read[i];
+                let ti = well_topic[i];
+                let i_focus = u32::from(ti) == focus_topic_raw;
                 let row = &dist_cache[i * s..i * s + n];
-                let i_focus = focus_topic == Some(wi.topic_id);
                 for j in (i + 1)..n {
-                    let wj = &wells[j];
-                    let cost = merge_cost_from_dist(row[j], wi, wj, focus_topic, i_focus, cfg);
+                    let cost = pair_cost_soa(
+                        row[j],
+                        mi,
+                        well_mass[j],
+                        ri,
+                        well_read[j],
+                        ti,
+                        well_topic[j],
+                        i_focus,
+                        focus_topic_raw,
+                        lambda_mass,
+                        lambda_read,
+                        topic_pen,
+                        focus_pen,
+                        has_read,
+                    );
                     if cost < bc {
                         bc = cost;
                         bj = j;
@@ -532,17 +606,31 @@ impl HeadField {
         };
 
         if self.row_best_valid && self.row_best_focus == focus_topic && old_n <= n_init {
-            // Existing rows `0..old_n` already know their best partner in `0..old_n`;
-            // only check the newly appended bridge columns `old_n..n_init`.
             for i in 0..old_n {
-                let wi = &self.wells[i];
+                let mi = self.well_mass[i];
+                let ri = self.well_read_ema[i];
+                let ti = self.well_topic[i];
+                let i_focus = u32::from(ti) == focus_topic_raw;
                 let row = &self.dist_cache[i * s..i * s + n_init];
-                let i_focus = focus_topic == Some(wi.topic_id);
                 let mut bc = self.row_best_cost[i];
                 let mut bj = self.row_best_j[i];
                 for j in old_n..n_init {
-                    let wj = &self.wells[j];
-                    let cost = merge_cost_from_dist(row[j], wi, wj, focus_topic, i_focus, cfg);
+                    let cost = pair_cost_soa(
+                        row[j],
+                        mi,
+                        self.well_mass[j],
+                        ri,
+                        self.well_read_ema[j],
+                        ti,
+                        self.well_topic[j],
+                        i_focus,
+                        focus_topic_raw,
+                        lambda_mass,
+                        lambda_read,
+                        topic_pen,
+                        focus_pen,
+                        has_read,
+                    );
                     if cost < bc || (cost == bc && j < bj) {
                         bc = cost;
                         bj = j;
@@ -555,7 +643,9 @@ impl HeadField {
                 compute_row(
                     i,
                     n_init,
-                    &self.wells,
+                    &self.well_mass,
+                    &self.well_read_ema,
+                    &self.well_topic,
                     &self.dist_cache,
                     &mut self.row_best_cost,
                     &mut self.row_best_j,
@@ -566,7 +656,9 @@ impl HeadField {
                 compute_row(
                     i,
                     n_init,
-                    &self.wells,
+                    &self.well_mass,
+                    &self.well_read_ema,
+                    &self.well_topic,
                     &self.dist_cache,
                     &mut self.row_best_cost,
                     &mut self.row_best_j,
@@ -589,11 +681,17 @@ impl HeadField {
 
             let last_idx = n - 1;
             let wj = self.wells.swap_remove(best_j);
+            self.well_mass.swap_remove(best_j);
+            self.well_read_ema.swap_remove(best_j);
+            self.well_topic.swap_remove(best_j);
             self.swap_remove_k_unit(best_j, last_idx);
             self.swap_remove_dist_row(best_j, last_idx);
 
             let wi = &mut self.wells[best_i];
             merge_wells_in_place(wi, &wj, cfg);
+            self.well_mass[best_i] = wi.mass;
+            self.well_read_ema[best_i] = wi.read_ema;
+            self.well_topic[best_i] = wi.topic_id;
             self.recycle_vec(wj.k_pre);
             self.recycle_vec(wj.v);
             self.update_k_unit(best_i);
@@ -602,11 +700,12 @@ impl HeadField {
 
             let new_n = n - 1;
 
-            // Keep `row_best` valid even on the final merge so the next bridge flush reuses it!
             compute_row(
                 best_i,
                 new_n,
-                &self.wells,
+                &self.well_mass,
+                &self.well_read_ema,
+                &self.well_topic,
                 &self.dist_cache,
                 &mut self.row_best_cost,
                 &mut self.row_best_j,
@@ -615,17 +714,31 @@ impl HeadField {
                 compute_row(
                     best_j,
                     new_n,
-                    &self.wells,
+                    &self.well_mass,
+                    &self.well_read_ema,
+                    &self.well_topic,
                     &self.dist_cache,
                     &mut self.row_best_cost,
                     &mut self.row_best_j,
                 );
             }
 
-            let w_bi = &self.wells[best_i];
-            let bi_focus = focus_topic == Some(w_bi.topic_id);
+            let m_bi = self.well_mass[best_i];
+            let r_bi = self.well_read_ema[best_i];
+            let t_bi = self.well_topic[best_i];
+            let bi_focus = u32::from(t_bi) == focus_topic_raw;
             let has_bj = best_j < new_n;
-            let bj_focus = has_bj && focus_topic == Some(self.wells[best_j].topic_id);
+            let (m_bj, r_bj, t_bj, bj_focus) = if has_bj {
+                let tb = self.well_topic[best_j];
+                (
+                    self.well_mass[best_j],
+                    self.well_read_ema[best_j],
+                    tb,
+                    u32::from(tb) == focus_topic_raw,
+                )
+            } else {
+                (0.0, 0.0, 0, false)
+            };
 
             for r in 0..new_n {
                 if r == best_i || r == best_j {
@@ -636,23 +749,35 @@ impl HeadField {
                     compute_row(
                         r,
                         new_n,
-                        &self.wells,
+                        &self.well_mass,
+                        &self.well_read_ema,
+                        &self.well_topic,
                         &self.dist_cache,
                         &mut self.row_best_cost,
                         &mut self.row_best_j,
                     );
                 } else {
-                    let wr = &self.wells[r];
-                    let r_focus = focus_topic == Some(wr.topic_id);
+                    let mr = self.well_mass[r];
+                    let rr = self.well_read_ema[r];
+                    let tr = self.well_topic[r];
+                    let r_focus = u32::from(tr) == focus_topic_raw;
                     let row_off = r * s;
                     if best_i > r {
-                        let c = merge_cost_from_dist(
+                        let c = pair_cost_soa(
                             self.dist_cache[row_off + best_i],
-                            wr,
-                            w_bi,
-                            focus_topic,
+                            mr,
+                            m_bi,
+                            rr,
+                            r_bi,
+                            tr,
+                            t_bi,
                             r_focus || bi_focus,
-                            cfg,
+                            focus_topic_raw,
+                            lambda_mass,
+                            lambda_read,
+                            topic_pen,
+                            focus_pen,
+                            has_read,
                         );
                         if c < self.row_best_cost[r]
                             || (c == self.row_best_cost[r] && best_i < self.row_best_j[r])
@@ -662,14 +787,21 @@ impl HeadField {
                         }
                     }
                     if has_bj && best_j > r {
-                        let w_bj = &self.wells[best_j];
-                        let c = merge_cost_from_dist(
+                        let c = pair_cost_soa(
                             self.dist_cache[row_off + best_j],
-                            wr,
-                            w_bj,
-                            focus_topic,
+                            mr,
+                            m_bj,
+                            rr,
+                            r_bj,
+                            tr,
+                            t_bj,
                             r_focus || bj_focus,
-                            cfg,
+                            focus_topic_raw,
+                            lambda_mass,
+                            lambda_read,
+                            topic_pen,
+                            focus_pen,
+                            has_read,
                         );
                         if c < self.row_best_cost[r]
                             || (c == self.row_best_cost[r] && best_j < self.row_best_j[r])
