@@ -1,16 +1,19 @@
 //! Tier 2: Disk-paged orbital memory, surprisal write gates, frequency sketch, and recall.
 
+pub mod document;
 pub mod freq;
 pub mod gate;
 pub mod recall;
 pub mod store;
 
+pub use document::{chunk_document_with_breadcrumbs, profile_structured_document};
 pub use freq::FrequencySketch;
 pub use gate::{
     StatementUnit, extract_content_words, is_followup_only, passes_write_gate, split_long_document,
     split_statements,
 };
 pub use recall::{
-    RehydrateJob, select_for_recall, select_for_recall_hybrid, select_for_recall_multi_query,
+    RehydrateJob, fuse_rerank_scores, pack_reranked_jobs, select_candidates_for_rerank,
+    select_for_recall, select_for_recall_hybrid, select_for_recall_multi_query,
 };
 pub use store::{OrbitalRecord, OrbitalStore, RecordMeta, RecordPayload};

@@ -1177,7 +1177,7 @@ impl HeadField {
             }
             v_frame.extend_from_slice(&w.v);
             attn_bias.push(if w.mass > 1.0 {
-                cfg.mass_bias_alpha * fast_exact_mass_ln(w.mass)
+                (cfg.mass_bias_alpha * fast_exact_mass_ln(w.mass)).min(cfg.mass_bias_max)
             } else {
                 0.0
             });

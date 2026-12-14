@@ -115,8 +115,11 @@ pub struct NarmerConfig {
     pub lambda_topic: f32,
     /// Extra protection multiplier when either well belongs to the active focus topic.
     pub lambda_focus: f32,
-    /// Additive attention logit bias scale: `bias_i = mass_bias_alpha * ln(M_i)`.
+    /// Additive attention logit bias scale: `bias_i = min(mass_bias_alpha * ln(M_i), mass_bias_max)`.
     pub mass_bias_alpha: f32,
+    /// Upper cap on per-well additive log-mass bias so ultra-heavy 512K–1M+ gist wells cannot
+    /// drown out exact rehydrated Tier-2 KV tokens (`mass = 1`, `bias = 0`).
+    pub mass_bias_max: f32,
     /// EMA decay for per-well attention read tracking (`0 < decay < 1`).
     pub read_ema_decay: f32,
     /// Mass ratio above which a heavy well yields content sharpness to a fresh well.
@@ -191,6 +194,7 @@ impl Default for NarmerConfig {
             lambda_topic: 0.60,
             lambda_focus: 0.45,
             mass_bias_alpha: 1.0,
+            mass_bias_max: 4.5,
             read_ema_decay: 0.85,
             sharpness_mass_ratio: 6.0,
             monopoly_ema_threshold: 0.45,
@@ -297,6 +301,7 @@ impl NarmerConfig {
             ("lambda_topic", self.lambda_topic),
             ("lambda_focus", self.lambda_focus),
             ("mass_bias_alpha", self.mass_bias_alpha),
+            ("mass_bias_max", self.mass_bias_max),
             ("recall_rrf_k", self.recall_rrf_k),
             ("recall_lexical_weight", self.recall_lexical_weight),
             ("recall_semantic_weight", self.recall_semantic_weight),

@@ -9,8 +9,9 @@ use std::path::Path;
 use crate::config::{ConfigError, NarmerConfig, OperatingMode};
 use crate::field::{MaterializedFrame, SemanticField};
 use crate::orbital::{
-    FrequencySketch, OrbitalStore, RecordPayload, RehydrateJob, passes_write_gate,
-    select_for_recall_multi_query, split_long_document, split_statements,
+    FrequencySketch, OrbitalStore, RecordPayload, RehydrateJob, fuse_rerank_scores,
+    pack_reranked_jobs, passes_write_gate, select_candidates_for_rerank, split_long_document,
+    split_statements,
 };
 
 /// One rehydrated KV token returned by the engine's scratch-context forward pass.
@@ -228,8 +229,27 @@ impl NarmerSession {
         &mut self,
         user_text: &str,
         query_embeddings: &[(&[f32], f32)],
-        mut rehydrator: Option<&mut dyn Rehydrator>,
+        rehydrator: Option<&mut dyn Rehydrator>,
     ) -> io::Result<TurnPrep> {
+        self.begin_user_turn_with_reranker(user_text, query_embeddings, rehydrator, 0, |_| None)
+    }
+
+    /// Multi-query hybrid recall with an optional Stage-2 cross-encoder reranker callback.
+    ///
+    /// When `rerank_pool > 0` and `rerank_fn` returns `Some(logits)` aligned with the candidate
+    /// passages, the cross-encoder logits are fused via [`fuse_rerank_scores`] before Stage-5
+    /// MMR diversity and token-budget packing. Returning `None` falls back to pure Stage-4 recall.
+    pub fn begin_user_turn_with_reranker<F>(
+        &mut self,
+        user_text: &str,
+        query_embeddings: &[(&[f32], f32)],
+        mut rehydrator: Option<&mut dyn Rehydrator>,
+        rerank_pool: usize,
+        rerank_fn: F,
+    ) -> io::Result<TurnPrep>
+    where
+        F: FnOnce(&[&str]) -> Option<Vec<f32>>,
+    {
         self.turn_id += 1;
         self.field.clear_recalled();
         self.last_recalled_records = 0;
@@ -255,7 +275,12 @@ impl NarmerSession {
         let q_sig = self.field.pooled_signature(32);
         let q_sig_opt = q_sig.iter().any(|&x| x != 0.0).then_some(q_sig.as_slice());
 
-        let jobs = select_for_recall_multi_query(
+        let pool = if rerank_pool > 0 {
+            rerank_pool.max(cfg.recall_max_records)
+        } else {
+            (cfg.recall_max_records * 6).max(64)
+        };
+        let (mut candidates, hybrid_active) = select_candidates_for_rerank(
             &mut self.orbital,
             query_text,
             q_sig_opt,
@@ -264,7 +289,19 @@ impl NarmerSession {
             live_span,
             self.turn_id,
             &cfg,
+            pool,
         )?;
+
+        if rerank_pool > 0 && candidates.len() > 1 {
+            let texts: Vec<&str> = candidates.iter().map(|j| j.statement.as_str()).collect();
+            if let Some(logits) = rerank_fn(&texts)
+                && logits.len() == candidates.len()
+            {
+                fuse_rerank_scores(&self.orbital, &mut candidates, &logits);
+            }
+        }
+
+        let jobs = pack_reranked_jobs(&self.orbital, candidates, hybrid_active, &cfg);
 
         let mut injected = 0usize;
         if let Some(ref mut reh) = rehydrator {
@@ -436,6 +473,31 @@ impl NarmerSession {
         timestamp_day: i32,
         embedding: Option<&[f32]>,
     ) -> io::Result<Option<u64>> {
+        self.commit_record_inner(text, prev_span, true_pos, timestamp_day, false, embedding)
+    }
+
+    /// Indexes a whole-document summary or structured-data profile record (`is_summary = true`)
+    /// into Tier 2 orbital memory so global/aggregation queries always have access to exact
+    /// document-wide statistics regardless of document length.
+    pub fn commit_summary(
+        &mut self,
+        text: &str,
+        true_pos: u64,
+        timestamp_day: i32,
+        embedding: Option<&[f32]>,
+    ) -> io::Result<Option<u64>> {
+        self.commit_record_inner(text, "", true_pos, timestamp_day, true, embedding)
+    }
+
+    fn commit_record_inner(
+        &mut self,
+        text: &str,
+        prev_span: &str,
+        true_pos: u64,
+        timestamp_day: i32,
+        is_summary: bool,
+        embedding: Option<&[f32]>,
+    ) -> io::Result<Option<u64>> {
         let cfg = self.field.config().clone();
         if cfg.mode != OperatingMode::FieldAndOrbital {
             return Ok(None);
@@ -461,7 +523,7 @@ impl NarmerSession {
             true_pos,
             self.turn_id,
             timestamp_day,
-            false,
+            is_summary,
             embedding,
         );
         self.orbital.enforce_ram_budget()?;

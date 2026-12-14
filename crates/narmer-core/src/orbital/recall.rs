@@ -92,8 +92,63 @@ pub fn select_for_recall_multi_query(
     current_turn: u64,
     cfg: &NarmerConfig,
 ) -> io::Result<Vec<RehydrateJob>> {
+    let (ranked, hybrid_active) = select_candidates_inner(
+        store,
+        query_text,
+        query_key_sig,
+        query_embeddings,
+        true_len,
+        live_recent_span,
+        current_turn,
+        cfg,
+        (cfg.recall_max_records * 6).max(64),
+    )?;
+    Ok(pack_reranked_jobs(store, ranked, hybrid_active, cfg))
+}
+
+/// Runs Stages 1–4 of hybrid orbital recall (BM25, dual-channel raw + centered dense RRF,
+/// multi-hop expansion, disk faulting, and Stage-4 reranking) and returns up to `max_candidates`
+/// ranked [`RehydrateJob`] items ready for optional Stage-2 cross-encoder reranking followed by
+/// [`fuse_rerank_scores`] + [`pack_reranked_jobs`].
+#[allow(clippy::too_many_arguments)]
+pub fn select_candidates_for_rerank(
+    store: &mut OrbitalStore,
+    query_text: &str,
+    query_key_sig: Option<&[f32]>,
+    query_embeddings: &[(&[f32], f32)],
+    true_len: u64,
+    live_recent_span: u64,
+    current_turn: u64,
+    cfg: &NarmerConfig,
+    max_candidates: usize,
+) -> io::Result<(Vec<RehydrateJob>, bool)> {
+    select_candidates_inner(
+        store,
+        query_text,
+        query_key_sig,
+        query_embeddings,
+        true_len,
+        live_recent_span,
+        current_turn,
+        cfg,
+        max_candidates.max(cfg.recall_max_records),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_candidates_inner(
+    store: &mut OrbitalStore,
+    query_text: &str,
+    query_key_sig: Option<&[f32]>,
+    query_embeddings: &[(&[f32], f32)],
+    true_len: u64,
+    live_recent_span: u64,
+    current_turn: u64,
+    cfg: &NarmerConfig,
+    candidate_limit: usize,
+) -> io::Result<(Vec<RehydrateJob>, bool)> {
     if store.is_empty() || is_followup_only(query_text) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let query_words = extract_content_words(query_text);
@@ -107,7 +162,7 @@ pub fn select_for_recall_multi_query(
         Vec::new()
     };
     if query_words.is_empty() && q_embs_norm.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let lower_q = query_text.to_ascii_lowercase();
@@ -118,9 +173,21 @@ pub fn select_for_recall_multi_query(
         || lower_q.contains("old ")
         || lower_q.contains("last year")
         || lower_q.contains("used to");
-    let asks_frequency = lower_q.contains("most frequent")
+    let asks_aggregation = lower_q.contains("most frequent")
         || lower_q.contains("common word")
-        || lower_q.contains("frequent word");
+        || lower_q.contains("frequent word")
+        || lower_q.contains("most ")
+        || lower_q.contains("least ")
+        || lower_q.contains("highest")
+        || lower_q.contains("lowest")
+        || lower_q.contains("average")
+        || lower_q.contains("total")
+        || lower_q.contains("how many")
+        || lower_q.contains("predict")
+        || lower_q.contains("correlat")
+        || lower_q.contains("overall")
+        || lower_q.contains("table ")
+        || lower_q.contains("summary");
 
     let n_docs = store.len().max(1) as f32;
     let avg_dl = store.avg_content_words();
@@ -173,11 +240,12 @@ pub fn select_for_recall_multi_query(
     query_term_idfs.sort_by(|a, b| b.total_cmp(a));
     let query_total_idf = query_term_idfs.iter().take(6).sum::<f32>().max(1.0);
 
-    // Include frequency summary records directly on whole-document aggregation queries (§3.5).
-    if asks_frequency {
+    // Include frequency and structured-data summary records directly on whole-document
+    // aggregation / comparison / table queries (§3.5).
+    if asks_aggregation {
         for meta in store.metas() {
             if meta.is_summary {
-                *lex_scores.entry(meta.id).or_insert(0.0) += 12.0;
+                *lex_scores.entry(meta.id).or_insert(0.0) += 18.0;
             }
         }
     }
@@ -300,7 +368,7 @@ pub fn select_for_recall_multi_query(
     };
 
     if scores.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), hybrid_active));
     }
 
     // Stage 2: Multi-hop link expansion (entity links + variable chains + supersede chains).
@@ -396,7 +464,7 @@ pub fn select_for_recall_multi_query(
     // Stage 3: Fault candidate payloads in from disk BEFORE final reranking (§3.3).
     let mut candidates: Vec<(u64, f32)> = scores.into_iter().collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    candidates.truncate((cfg.recall_max_records * 6).max(64));
+    candidates.truncate(candidate_limit);
 
     for &(id, _) in &candidates {
         store.ensure_loaded(id, current_turn)?;
@@ -478,6 +546,11 @@ pub fn select_for_recall_multi_query(
             final_score += 1.5 * sim.max(0.0);
         }
 
+        // Ensure structured/frequency summary records stay prominent on global aggregation queries.
+        if asks_aggregation && rec.meta.is_summary {
+            final_score += if hybrid_active { 6.0 } else { 8.0 };
+        }
+
         ranked.push(RehydrateJob {
             record_id: id,
             prev_span: rec.payload.prev_span.clone(),
@@ -495,12 +568,72 @@ pub fn select_for_recall_multi_query(
             .then_with(|| b.true_pos.cmp(&a.true_pos))
     });
 
-    // Stage 5: Pack up to `recall_max_records` and `recalled_cap` estimated tokens.
+    Ok((ranked, hybrid_active))
+}
+
+/// Fuses external cross-encoder reranker logits (`rerank_logits[i]` aligned with `candidates[i]`)
+/// into each candidate's `score`, preserving high-confidence Stage-4 summary/exact-match priors
+/// while letting the cross-encoder dominate fine-grained semantic/reasoning relevance.
+pub fn fuse_rerank_scores(
+    store: &OrbitalStore,
+    candidates: &mut [RehydrateJob],
+    rerank_logits: &[f32],
+) {
+    if candidates.is_empty() || rerank_logits.len() != candidates.len() {
+        return;
+    }
+    let stage4_max = candidates
+        .iter()
+        .map(|j| j.score)
+        .fold(1e-6_f32, f32::max);
+
+    // Rank candidates by cross-encoder logit descending for clean RRF stability.
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| rerank_logits[b].total_cmp(&rerank_logits[a]));
+    let mut ce_rank = vec![candidates.len(); candidates.len()];
+    for (r, &idx) in order.iter().enumerate() {
+        ce_rank[idx] = r;
+    }
+
+    for (idx, job) in candidates.iter_mut().enumerate() {
+        let logit = rerank_logits[idx];
+        let prob = if logit.is_finite() {
+            1.0 / (1.0 + (-logit.clamp(-20.0, 20.0)).exp())
+        } else {
+            0.0
+        };
+        let rrf = 100.0 / (16.0 + ce_rank[idx] as f32 + 1.0);
+        let stage4_norm = (job.score / stage4_max).clamp(0.0, 1.0);
+        // Preserve structured/frequency summary records prominently when already surfaced.
+        let summary_bonus = if store.meta(job.record_id).is_some_and(|m| m.is_summary) {
+            2.5
+        } else {
+            0.0
+        };
+        job.score = 0.70 * (rrf + 4.0 * prob) + 0.30 * (6.0 * stage4_norm) + summary_bonus;
+    }
+}
+
+/// Stage 5: Packs ranked candidates up to `recall_max_records` and `recalled_cap` estimated
+/// tokens (applying Maximal Marginal Relevance when embeddings are resident and
+/// `recall_mmr_lambda < 1.0`), then returns the selected blocks sorted chronologically.
+pub fn pack_reranked_jobs(
+    store: &OrbitalStore,
+    mut ranked: Vec<RehydrateJob>,
+    hybrid_active: bool,
+    cfg: &NarmerConfig,
+) -> Vec<RehydrateJob> {
+    if ranked.is_empty() {
+        return Vec::new();
+    }
+    ranked.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.true_pos.cmp(&a.true_pos))
+    });
+
     // Use max(char/3, word*4/3) + chat-wrapper overhead so dense code/JSON/table chunks
     // never underestimate BPE length and get truncated downstream after chronological sorting.
-    // When resident embeddings are present and `recall_mmr_lambda < 1.0`, apply Maximal Marginal
-    // Relevance (MMR) after locking in Rank #1 so near-duplicate overlapping chunks yield slots
-    // to distinct evidence from other parts of the document.
     let job_est_tokens = |stmt: &str| -> usize {
         let char_toks = stmt.len().div_ceil(3);
         let word_toks = stmt.split_whitespace().count() * 4 / 3;
@@ -579,7 +712,7 @@ pub fn select_for_recall_multi_query(
 
     // Present recalled blocks in chronological true_pos order so superseded -> current reads naturally.
     selected.sort_by_key(|j| j.true_pos);
-    Ok(selected)
+    selected
 }
 
 #[cfg(test)]
