@@ -1,9 +1,10 @@
 //! Safe CUDA GPU runtime bindings for `narmer` Tier 1 kernels (`--features cuda`).
 
 use std::ffi::c_void;
+use std::io;
 use std::ptr;
 
-use narmer_core::{NarmerConfig, SemanticField};
+use narmer_core::{DenseScorer, NarmerConfig, SemanticField};
 
 use crate::NmMergeParams;
 
@@ -122,6 +123,16 @@ unsafe extern "C" {
         mass_bias_alpha: f32,
         stream: *mut c_void,
     ) -> i32;
+
+    fn nm_cuda_launch_dense_score_batch(
+        queries: *const f32,
+        docs: *const f32,
+        scores_out: *mut f32,
+        num_queries: u32,
+        num_docs: u32,
+        dim: u32,
+        stream: *mut c_void,
+    ) -> i32;
 }
 
 /// Owned GPU buffer allocated via `cudaMalloc`.
@@ -151,14 +162,18 @@ impl<T> CudaBuf<T> {
     }
 
     pub fn upload(&mut self, src: &[T]) -> Result<(), i32> {
-        assert!(src.len() <= self.len);
+        self.upload_at(0, src)
+    }
+
+    pub fn upload_at(&mut self, offset: usize, src: &[T]) -> Result<(), i32> {
+        assert!(offset + src.len() <= self.len);
         if src.is_empty() {
             return Ok(());
         }
         let bytes = std::mem::size_of_val(src);
         let rc = unsafe {
             cudaMemcpy(
-                self.ptr.cast::<c_void>(),
+                self.ptr.add(offset).cast::<c_void>(),
                 src.as_ptr().cast::<c_void>(),
                 bytes,
                 CUDA_MEMCPY_HOST_TO_DEVICE,
@@ -895,8 +910,10 @@ impl CudaFieldCompactor {
                 for h in 0..num_heads {
                     let src_base = h * n_round;
                     let src_vec_base = src_base * d;
-                    cur_k[h].copy_from_slice(&self.h_k[src_vec_base..src_vec_base + target_cap * d]);
-                    cur_v[h].copy_from_slice(&self.h_v[src_vec_base..src_vec_base + target_cap * d]);
+                    cur_k[h]
+                        .copy_from_slice(&self.h_k[src_vec_base..src_vec_base + target_cap * d]);
+                    cur_v[h]
+                        .copy_from_slice(&self.h_v[src_vec_base..src_vec_base + target_cap * d]);
                     cur_kn[h].copy_from_slice(&self.h_kn[src_base..src_base + target_cap]);
                     cur_m[h].copy_from_slice(&self.h_m[src_base..src_base + target_cap]);
                     cur_tp[h].copy_from_slice(&self.h_tp[src_base..src_base + target_cap]);
@@ -927,5 +944,215 @@ impl CudaFieldCompactor {
 
         field.flush_bridges();
         Ok(0)
+    }
+}
+
+/// Launches `nm_dense_score_batch` asynchronously on `stream` without synchronizing.
+///
+/// # Safety
+/// `stream` must be null (default stream) or a valid `cudaStream_t`.
+pub unsafe fn launch_dense_score_batch_on_stream(
+    queries: &CudaBuf<f32>,
+    docs: &CudaBuf<f32>,
+    scores_out: &mut CudaBuf<f32>,
+    num_queries: usize,
+    num_docs: usize,
+    dim: usize,
+    stream: *mut c_void,
+) -> Result<(), i32> {
+    let rc = unsafe {
+        nm_cuda_launch_dense_score_batch(
+            queries.as_ptr(),
+            docs.as_ptr(),
+            scores_out.as_mut_ptr(),
+            num_queries as u32,
+            num_docs as u32,
+            dim as u32,
+            stream,
+        )
+    };
+    if rc != 0 { Err(rc) } else { Ok(()) }
+}
+
+/// Runs `nm_dense_score_batch` (`Q @ D^T`) on the active CUDA GPU and synchronizes.
+pub fn launch_dense_score_batch(
+    queries: &CudaBuf<f32>,
+    docs: &CudaBuf<f32>,
+    scores_out: &mut CudaBuf<f32>,
+    num_queries: usize,
+    num_docs: usize,
+    dim: usize,
+) -> Result<(), i32> {
+    unsafe {
+        launch_dense_score_batch_on_stream(
+            queries,
+            docs,
+            scores_out,
+            num_queries,
+            num_docs,
+            dim,
+            ptr::null_mut(),
+        )?;
+    }
+    device_synchronize()
+}
+
+/// GPU VRAM-resident orbital dense similarity scorer (`Q @ D^T`) over CUDA.
+///
+/// Keeps unit-normalized document embeddings resident in VRAM with incremental per-doc H2D
+/// uploads and computes batched multi-query similarity matrices in a single kernel launch.
+pub struct CudaDenseScorer {
+    dim: usize,
+    doc_cap: usize,
+    doc_count: usize,
+    host_docs: Vec<f32>,
+    d_docs: Option<CudaBuf<f32>>,
+    d_queries: Option<CudaBuf<f32>>,
+    q_cap: usize,
+    d_scores: Option<CudaBuf<f32>>,
+    score_cap: usize,
+}
+
+unsafe impl Send for CudaDenseScorer {}
+
+impl CudaDenseScorer {
+    /// Creates a new GPU-resident dense scorer for `dim`-dimensional unit embeddings.
+    pub fn new(dim: usize) -> io::Result<Self> {
+        if dim == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedding dim must be > 0",
+            ));
+        }
+        Ok(Self {
+            dim,
+            doc_cap: 0,
+            doc_count: 0,
+            host_docs: Vec::new(),
+            d_docs: None,
+            d_queries: None,
+            q_cap: 0,
+            d_scores: None,
+            score_cap: 0,
+        })
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn doc_count(&self) -> usize {
+        self.doc_count
+    }
+
+    fn cuda_err(op: &str, rc: i32) -> io::Error {
+        io::Error::other(format!("CUDA {op} failed with error code {rc}"))
+    }
+
+    fn ensure_doc_capacity(&mut self, needed: usize) -> io::Result<()> {
+        if needed <= self.doc_cap && self.d_docs.is_some() {
+            return Ok(());
+        }
+        let new_cap = needed.next_power_of_two().max(64);
+        let mut buf = CudaBuf::<f32>::alloc(new_cap * self.dim)
+            .map_err(|e| Self::cuda_err("cudaMalloc", e))?;
+        if !self.host_docs.is_empty() {
+            buf.upload(&self.host_docs)
+                .map_err(|e| Self::cuda_err("cudaMemcpy H2D", e))?;
+        }
+        self.d_docs = Some(buf);
+        self.doc_cap = new_cap;
+        Ok(())
+    }
+}
+
+impl DenseScorer for CudaDenseScorer {
+    fn set_doc(&mut self, doc_id: usize, emb: &[f32]) -> io::Result<()> {
+        if emb.len() != self.dim {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "embedding dim mismatch: got {}, expected {}",
+                    emb.len(),
+                    self.dim
+                ),
+            ));
+        }
+        let needed = doc_id + 1;
+        if needed > self.doc_count {
+            self.doc_count = needed;
+            self.host_docs.resize(self.doc_count * self.dim, 0.0);
+        }
+        self.host_docs[doc_id * self.dim..(doc_id + 1) * self.dim].copy_from_slice(emb);
+
+        let needs_realloc = needed > self.doc_cap || self.d_docs.is_none();
+        self.ensure_doc_capacity(needed)?;
+        if !needs_realloc {
+            self.d_docs
+                .as_mut()
+                .expect("d_docs allocated")
+                .upload_at(doc_id * self.dim, emb)
+                .map_err(|e| Self::cuda_err("cudaMemcpy H2D", e))?;
+        }
+        Ok(())
+    }
+
+    fn score_batch(&mut self, queries: &[&[f32]], doc_count: usize) -> io::Result<Vec<f32>> {
+        let n_docs = doc_count.min(self.doc_count);
+        if queries.is_empty() || doc_count == 0 {
+            return Ok(Vec::new());
+        }
+        if n_docs == 0 {
+            return Ok(vec![0.0; queries.len() * doc_count]);
+        }
+        let mut q_flat = Vec::with_capacity(queries.len() * self.dim);
+        for q in queries {
+            if q.len() != self.dim {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("query dim mismatch: got {}, expected {}", q.len(), self.dim),
+                ));
+            }
+            q_flat.extend_from_slice(q);
+        }
+
+        if queries.len() > self.q_cap || self.d_queries.is_none() {
+            let cap = queries.len().next_power_of_two().max(8);
+            self.d_queries = Some(
+                CudaBuf::<f32>::alloc(cap * self.dim)
+                    .map_err(|e| Self::cuda_err("cudaMalloc", e))?,
+            );
+            self.q_cap = cap;
+        }
+        let score_elems = queries.len() * n_docs;
+        if score_elems > self.score_cap || self.d_scores.is_none() {
+            let cap = score_elems.next_power_of_two().max(256);
+            self.d_scores =
+                Some(CudaBuf::<f32>::alloc(cap).map_err(|e| Self::cuda_err("cudaMalloc", e))?);
+            self.score_cap = cap;
+        }
+
+        let d_q = self.d_queries.as_mut().expect("d_queries allocated");
+        d_q.upload(&q_flat)
+            .map_err(|e| Self::cuda_err("cudaMemcpy H2D", e))?;
+        let d_docs = self.d_docs.as_ref().expect("d_docs allocated");
+        let d_scores = self.d_scores.as_mut().expect("d_scores allocated");
+        launch_dense_score_batch(d_q, d_docs, d_scores, queries.len(), n_docs, self.dim)
+            .map_err(|e| Self::cuda_err("nm_dense_score_batch", e))?;
+
+        let mut raw = vec![0.0_f32; score_elems];
+        d_scores
+            .download(&mut raw)
+            .map_err(|e| Self::cuda_err("cudaMemcpy D2H", e))?;
+
+        if n_docs == doc_count {
+            return Ok(raw);
+        }
+        let mut padded = vec![0.0_f32; queries.len() * doc_count];
+        for qi in 0..queries.len() {
+            padded[qi * doc_count..qi * doc_count + n_docs]
+                .copy_from_slice(&raw[qi * n_docs..(qi + 1) * n_docs]);
+        }
+        Ok(padded)
     }
 }

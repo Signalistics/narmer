@@ -63,7 +63,8 @@ fn main() {
 
     if env::var("CARGO_FEATURE_ROCM").is_ok() {
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+        let manifest_dir =
+            PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
         let hip_src = manifest_dir.join("../../kernels/narmer_field.hip");
         let arch = env::var("NARMER_HIP_ARCH")
             .ok()
@@ -101,11 +102,13 @@ fn main() {
         println!("cargo:rustc-link-search=native=/opt/rocm/lib");
         println!("cargo:rustc-link-lib=static=narmer_hip");
         println!("cargo:rustc-link-lib=dylib=amdhip64");
+        println!("cargo:rustc-link-lib=dylib=stdc++");
     }
 
     if env::var("CARGO_FEATURE_CUDA").is_ok() {
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+        let manifest_dir =
+            PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
         let cu_src = manifest_dir.join("../../kernels/narmer_field.cu");
         let arch = env::var("NARMER_CUDA_ARCH")
             .ok()

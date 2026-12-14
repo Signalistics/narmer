@@ -1913,5 +1913,62 @@ NM_GLOBAL void nm_merge_loop_fused(
     }
 }
 
+// ============================================================================
+// Tier 2 Orbital Recall: Batched GPU dense similarity scoring (`Q @ D^T`)
+// Grid: (num_docs, num_queries, 1), Block: (128, 1, 1) — wave32 & wave64 safe.
+// ============================================================================
+NM_GLOBAL void nm_dense_score_batch(
+    const float* __restrict__ queries, // [num_queries, dim]
+    const float* __restrict__ docs,    // [num_docs, dim]
+    float* __restrict__ scores_out,    // [num_queries, num_docs]
+    uint32_t num_queries,
+    uint32_t num_docs,
+    uint32_t dim
+) {
+    uint32_t d_idx = blockIdx.x;
+    uint32_t q_idx = blockIdx.y;
+    if (d_idx >= num_docs || q_idx >= num_queries) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & (NM_WAVE_SIZE - 1u);
+    uint32_t wave = tid / NM_WAVE_SIZE;
+    uint32_t nwaves = blockDim.x / NM_WAVE_SIZE;
+
+    const float* q = queries + (uint64_t)q_idx * dim;
+    const float* doc = docs + (uint64_t)d_idx * dim;
+    float acc = 0.0f;
+    if ((dim & 3u) == 0u) {
+        uint32_t dim4 = dim >> 2;
+        const float4* q4 = reinterpret_cast<const float4*>(q);
+        const float4* d4 = reinterpret_cast<const float4*>(doc);
+        for (uint32_t k = tid; k < dim4; k += blockDim.x) {
+            float4 a = q4[k];
+            float4 b = d4[k];
+            acc = fmaf(a.x, b.x, acc);
+            acc = fmaf(a.y, b.y, acc);
+            acc = fmaf(a.z, b.z, acc);
+            acc = fmaf(a.w, b.w, acc);
+        }
+    } else {
+        for (uint32_t k = tid; k < dim; k += blockDim.x) {
+            acc = fmaf(q[k], doc[k], acc);
+        }
+    }
+
+    acc = nm_wave_reduce_sum(acc);
+    __shared__ float s_wave[8];
+    if (lane == 0u) {
+        s_wave[wave] = acc;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint32_t w = 0u; w < nwaves; ++w) {
+            total += s_wave[w];
+        }
+        scores_out[(uint64_t)q_idx * num_docs + d_idx] = total;
+    }
+}
+
 #endif // device
 #endif // NARMER_COMMON_H

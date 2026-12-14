@@ -50,7 +50,10 @@ fn c_abi_end_to_end_roundtrip() {
 
         let k = [0.1_f32; 16];
         let v = [0.2_f32; 16];
-        assert_eq!(nm_session_push_anchor(session, k.as_ptr(), v.as_ptr(), 0.0), NmStatus::Ok);
+        assert_eq!(
+            nm_session_push_anchor(session, k.as_ptr(), v.as_ptr(), 0.0),
+            NmStatus::Ok
+        );
 
         let fact = CString::new("Reactor vault passcode is AMBER-7491.").unwrap();
         let mut stored = 0usize;
@@ -121,7 +124,67 @@ fn c_abi_end_to_end_roundtrip() {
         assert_eq!(nm_session_stats(session, &mut stats), NmStatus::Ok);
         assert_eq!(stats.true_len, 120);
         assert!(stats.total_merges > 0);
+        assert!(!stats.gist_spilled);
 
         nm_session_destroy(session);
+    }
+}
+
+#[test]
+fn c_abi_nvme_gist_spill_and_reload() {
+    unsafe {
+        let mut cfg = std::mem::zeroed::<NmConfig>();
+        assert_eq!(nm_config_default(&mut cfg), NmStatus::Ok);
+        cfg.num_global_layers = 1;
+        cfg.num_kv_heads = 1;
+        cfg.head_dim = 16;
+        cfg.rotary_dim = 16;
+        cfg.anchor_cap = 4;
+        cfg.frame_span = 63;
+        cfg.gist_cap = 16;
+        cfg.recalled_cap = 8;
+        cfg.bridge_cap = 4;
+        cfg.window_cap = 12;
+        cfg.gist_residency = 2; // NM_RESIDENCY_NVME
+        cfg.orbital_residency = 1; // NM_RESIDENCY_SYSMEM
+
+        let spill_path =
+            std::env::temp_dir().join(format!("narmer_ffi_gist_{}.bin", std::process::id()));
+        let gist_path =
+            std::env::temp_dir().join(format!("narmer_ffi_gist_{}.bin.gist", std::process::id()));
+        let c_spill = CString::new(spill_path.to_str().unwrap()).unwrap();
+
+        let mut session: *mut NmSession = ptr::null_mut();
+        assert_eq!(
+            nm_session_create(&cfg, c_spill.as_ptr(), &mut session),
+            NmStatus::Ok
+        );
+        let k = [0.25_f32; 16];
+        let v = [0.5_f32; 16];
+        for pos in 0..80u32 {
+            assert_eq!(
+                nm_session_push_token(session, k.as_ptr(), v.as_ptr(), pos as f32, pos + 1),
+                NmStatus::Ok
+            );
+        }
+        assert_eq!(nm_session_flush_bridges(session), NmStatus::Ok);
+
+        let mut stats = NmStats::default();
+        assert_eq!(nm_session_stats(session, &mut stats), NmStatus::Ok);
+        assert!(stats.gist_spilled);
+        assert!(stats.gist_spill_bytes > 0);
+        assert_eq!(stats.orbital_disk_bytes, 0);
+
+        assert_eq!(nm_session_ensure_gist_resident(session), NmStatus::Ok);
+        assert_eq!(nm_session_stats(session, &mut stats), NmStatus::Ok);
+        assert!(!stats.gist_spilled);
+
+        let mut bytes = 0u64;
+        assert_eq!(nm_session_spill_gist(session, &mut bytes), NmStatus::Ok);
+        assert!(bytes > 0);
+
+        nm_session_destroy(session);
+        let _ = std::fs::remove_file(&spill_path);
+        let _ = std::fs::remove_file(&gist_path);
     }
 }

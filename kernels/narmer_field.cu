@@ -450,4 +450,20 @@ cudaError_t nm_cuda_launch_merge_to_budget_batched(
     return cudaSuccess;
 }
 
+cudaError_t nm_cuda_launch_dense_score_batch(
+    const float* queries,
+    const float* docs,
+    float* scores_out,
+    uint32_t num_queries,
+    uint32_t num_docs,
+    uint32_t dim,
+    cudaStream_t stream
+) {
+    if (num_queries == 0u || num_docs == 0u || dim == 0u) return cudaSuccess;
+    nm_dense_score_batch<<<dim3(num_docs, num_queries, 1), dim3(128u, 1, 1), 0, stream>>>(
+        queries, docs, scores_out, num_queries, num_docs, dim
+    );
+    return cudaGetLastError();
+}
+
 } // extern "C"

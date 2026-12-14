@@ -1,8 +1,8 @@
 use std::io;
 
 use narmer_core::{
-    FrequencySketch, NarmerConfig, NarmerSession, OperatingMode, RehydrateJob,
-    RehydratedToken, Rehydrator, RopeLayout, SlotKind,
+    FrequencySketch, NarmerConfig, NarmerSession, OperatingMode, RehydrateJob, RehydratedToken,
+    Rehydrator, RopeLayout, SlotKind,
 };
 
 struct MockRehydrator {
@@ -220,7 +220,9 @@ fn disk_paged_orbital_recall_multihop_and_supersede() {
     );
 
     // 4. Generic short follow-up should skip orbital recall.
-    let prep_follow = session.begin_user_turn("Continue, tell me more.", None).unwrap();
+    let prep_follow = session
+        .begin_user_turn("Continue, tell me more.", None)
+        .unwrap();
     assert!(prep_follow.recalled_jobs.is_empty());
 
     let _ = std::fs::remove_file(&spill);
@@ -240,4 +242,251 @@ fn space_saving_frequency_sketch_recovers_heavy_hitters() {
     assert!(words.contains(&"quartzite"));
     assert!(words.contains(&"basalt"));
     assert!(words.contains(&"obsidian"));
+}
+
+#[test]
+fn residency_tier_parse_and_nvme_gist_spill_exact_parity() {
+    use narmer_core::ResidencyTier;
+
+    assert_eq!(ResidencyTier::parse("gpu").unwrap(), ResidencyTier::Gpu);
+    assert_eq!(ResidencyTier::parse("VRAM").unwrap(), ResidencyTier::Gpu);
+    assert_eq!(
+        ResidencyTier::parse("sysmem").unwrap(),
+        ResidencyTier::Sysmem
+    );
+    assert_eq!(
+        ResidencyTier::parse("memory").unwrap(),
+        ResidencyTier::Sysmem
+    );
+    assert_eq!(ResidencyTier::parse("nvme").unwrap(), ResidencyTier::Nvme);
+    assert_eq!(ResidencyTier::parse("disk").unwrap(), ResidencyTier::Nvme);
+    assert!(ResidencyTier::parse("tape").is_err());
+
+    // Fail fast when gist_residency=nvme is requested without any spill path.
+    let mut bad_cfg = small_config(OperatingMode::FieldOnly);
+    bad_cfg.gist_residency = ResidencyTier::Nvme;
+    assert!(NarmerSession::new(bad_cfg, None).is_err());
+
+    // Compare sysmem baseline against NVMe gist spill/reload across multiple flushes.
+    let pid = std::process::id();
+    let spill_base = std::env::temp_dir().join(format!("narmer_test_gist_spill_{pid}.bin"));
+    let gist_file = std::env::temp_dir().join(format!("narmer_test_gist_spill_{pid}.bin.gist"));
+    let _ = std::fs::remove_file(&spill_base);
+    let _ = std::fs::remove_file(&gist_file);
+
+    let cfg_sys = small_config(OperatingMode::FieldOnly);
+    let mut cfg_nvme = cfg_sys.clone();
+    cfg_nvme.gist_residency = ResidencyTier::Nvme;
+
+    let mut s_sys = NarmerSession::new(cfg_sys.clone(), None).unwrap();
+    let mut s_nvme = NarmerSession::new(cfg_nvme, Some(&spill_base)).unwrap();
+
+    let kv_len = cfg_sys.num_global_layers * cfg_sys.num_kv_heads * cfg_sys.head_dim;
+    for p in 0..8 {
+        let k: Vec<f32> = (0..kv_len)
+            .map(|i| ((p * 3 + i) as f32 * 0.05).sin())
+            .collect();
+        let v: Vec<f32> = (0..kv_len)
+            .map(|i| ((p * 5 + i) as f32 * 0.05).cos())
+            .collect();
+        s_sys.push_anchor_token(&k, &v, p as f32);
+        s_nvme.push_anchor_token(&k, &v, p as f32);
+    }
+
+    // Round 1: fill past gist_cap, flush (triggers NVMe spill & RAM release), reload, verify exact.
+    for t in 8..320usize {
+        let cluster = (t / 16) % 7;
+        let k: Vec<f32> = (0..kv_len)
+            .map(|i| ((cluster * 11 + i) as f32 * 0.07 + t as f32 * 0.002).sin())
+            .collect();
+        let v: Vec<f32> = (0..kv_len)
+            .map(|i| ((cluster * 13 + i) as f32 * 0.07 + t as f32 * 0.002).cos())
+            .collect();
+        s_sys.push_token(&k, &v, t as f32, (t + 10) as u32);
+        s_nvme.push_token(&k, &v, t as f32, (t + 10) as u32);
+    }
+    s_sys.flush_bridges();
+    s_nvme.flush_bridges();
+
+    let st_spilled = s_nvme.stats();
+    assert!(
+        st_spilled.gist_spilled,
+        "expected gist wells spilled after flush_bridges"
+    );
+    assert!(st_spilled.gist_spill_bytes > 0);
+    assert!(
+        st_spilled.field_resident_bytes_fp16 < s_sys.stats().field_resident_bytes_fp16,
+        "spilled field should hold less RAM than sysmem baseline"
+    );
+
+    // Round 2: push more tokens while spilled (must auto-reload transparently!), flush again.
+    for t in 320..512usize {
+        let cluster = (t / 16) % 7;
+        let k: Vec<f32> = (0..kv_len)
+            .map(|i| ((cluster * 17 + i) as f32 * 0.07 + t as f32 * 0.003).sin())
+            .collect();
+        let v: Vec<f32> = (0..kv_len)
+            .map(|i| ((cluster * 19 + i) as f32 * 0.07 + t as f32 * 0.003).cos())
+            .collect();
+        s_sys.push_token(&k, &v, t as f32, (t + 10) as u32);
+        s_nvme.push_token(&k, &v, t as f32, (t + 10) as u32);
+    }
+    s_sys.flush_bridges();
+    s_nvme.flush_bridges();
+    assert!(s_nvme.stats().gist_spilled);
+
+    s_nvme.ensure_gist_resident().unwrap();
+    assert!(!s_nvme.stats().gist_spilled);
+
+    let f_sys = s_sys.materialize_head(0, 0);
+    let f_nvme = s_nvme.materialize_head(0, 0);
+    assert_eq!(f_sys.len, f_nvme.len);
+    assert_eq!(f_sys.gist_count, f_nvme.gist_count);
+    let max_k = f_sys
+        .k_frame
+        .iter()
+        .zip(&f_nvme.k_frame)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let max_v = f_sys
+        .v_frame
+        .iter()
+        .zip(&f_nvme.v_frame)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let max_b = f_sys
+        .attn_bias
+        .iter()
+        .zip(&f_nvme.attn_bias)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_k < 1e-4 && max_v < 1e-4 && max_b < 1e-5,
+        "k={max_k} v={max_v} b={max_b}"
+    );
+
+    let _ = std::fs::remove_file(&spill_base);
+    let _ = std::fs::remove_file(&gist_file);
+}
+
+#[test]
+fn sysmem_orbital_zero_disk_and_dense_scorer_parity() {
+    use narmer_core::{DenseScorer, ResidencyTier};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingScorer {
+        dim: usize,
+        docs: Vec<Vec<f32>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl DenseScorer for CountingScorer {
+        fn set_doc(&mut self, doc_id: usize, emb: &[f32]) -> std::io::Result<()> {
+            if doc_id >= self.docs.len() {
+                self.docs.resize(doc_id + 1, vec![0.0; self.dim]);
+            }
+            self.docs[doc_id] = emb.to_vec();
+            Ok(())
+        }
+
+        fn score_batch(
+            &mut self,
+            queries: &[&[f32]],
+            doc_count: usize,
+        ) -> std::io::Result<Vec<f32>> {
+            *self.calls.lock().unwrap() += 1;
+            let mut out = vec![0.0_f32; queries.len() * doc_count];
+            for (qi, q) in queries.iter().enumerate() {
+                for d in 0..doc_count {
+                    if let Some(doc) = self.docs.get(d) {
+                        out[qi * doc_count + d] =
+                            q.iter().zip(doc.iter()).map(|(a, b)| a * b).sum();
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let unused_spill = std::env::temp_dir().join(format!(
+        "narmer_sysmem_should_not_exist_{}.bin",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&unused_spill);
+
+    let mut cfg = small_config(OperatingMode::FieldAndOrbital);
+    cfg.orbital_residency = ResidencyTier::Sysmem;
+    cfg.orbital_store_all = true;
+
+    let mut s_cpu = NarmerSession::new(cfg.clone(), Some(&unused_spill)).unwrap();
+    cfg.orbital_residency = ResidencyTier::Gpu;
+    let mut s_gpu = NarmerSession::new(cfg.clone(), None).unwrap();
+
+    let calls = Arc::new(Mutex::new(0usize));
+    s_gpu
+        .attach_dense_scorer(Box::new(CountingScorer {
+            dim: 8,
+            docs: Vec::new(),
+            calls: calls.clone(),
+        }))
+        .unwrap();
+    assert!(s_gpu.has_dense_scorer());
+
+    // Insert 20 passages (>= 16 triggers hubness centroid centering too).
+    for i in 0..20usize {
+        let mut emb = vec![0.0_f32; 8];
+        emb[i % 8] = 1.0;
+        emb[(i + 1) % 8] = 0.25;
+        let text = if i == 3 {
+            "Engineer living in Calvinia named Mandy keeps the cobalt ledger."
+        } else {
+            "Routine operations checklist item recorded without incident."
+        };
+        s_cpu
+            .commit_passage(text, "", (i * 40) as u64, i as i32, Some(&emb))
+            .unwrap();
+        s_gpu
+            .commit_passage(text, "", (i * 40) as u64, i as i32, Some(&emb))
+            .unwrap();
+    }
+
+    // Sysmem orbital must not touch disk even when a spill path was supplied.
+    assert_eq!(s_cpu.stats().orbital_disk_bytes, 0);
+    assert!(!unused_spill.exists());
+
+    // Advance true_len so all passages are outside the live recent window.
+    let kv_len = cfg.num_global_layers * cfg.num_kv_heads * cfg.head_dim;
+    let k = vec![0.1_f32; kv_len];
+    let v = vec![0.2_f32; kv_len];
+    for t in 0..1000usize {
+        s_cpu.push_token(&k, &v, t as f32, t as u32);
+        s_gpu.push_token(&k, &v, t as f32, t as u32);
+    }
+
+    let mut q_emb = vec![0.0_f32; 8];
+    q_emb[3] = 1.0;
+    q_emb[4] = 0.25;
+    let p_cpu = s_cpu
+        .begin_user_turn_with_embedding("Who visited South Africa?", Some(&q_emb), None)
+        .unwrap();
+    let p_gpu = s_gpu
+        .begin_user_turn_with_embedding("Who visited South Africa?", Some(&q_emb), None)
+        .unwrap();
+
+    assert_eq!(
+        *calls.lock().unwrap(),
+        1,
+        "DenseScorer should be invoked once per turn"
+    );
+    assert_eq!(p_cpu.recalled_jobs.len(), p_gpu.recalled_jobs.len());
+    assert!(
+        p_gpu
+            .recalled_jobs
+            .iter()
+            .any(|j| j.statement.contains("Mandy"))
+    );
+    for (a, b) in p_cpu.recalled_jobs.iter().zip(&p_gpu.recalled_jobs) {
+        assert_eq!(a.record_id, b.record_id);
+        assert!((a.score - b.score).abs() < 1e-5);
+    }
 }

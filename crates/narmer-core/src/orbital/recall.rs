@@ -9,6 +9,19 @@ use crate::config::NarmerConfig;
 use crate::orbital::gate::{extract_content_words, is_followup_only};
 use crate::orbital::store::{OrbitalStore, normalize_l2_vec};
 
+/// Device- or host-resident dense similarity scorer (`Q @ D^T`) for orbital recall.
+///
+/// Implementations (such as `HipDenseScorer` / `CudaDenseScorer` in `narmer-gpu`) keep
+/// unit-normalized document embeddings resident on the active accelerator and score
+/// batched query vectors (including the corpus hubness centroid) in a single launch.
+pub trait DenseScorer {
+    /// Stores or updates one unit-normalized document embedding at slot `doc_id`.
+    fn set_doc(&mut self, doc_id: usize, emb: &[f32]) -> io::Result<()>;
+
+    /// Computes dot products `[queries.len() * doc_count]` in row-major `[q][d]` order.
+    fn score_batch(&mut self, queries: &[&[f32]], doc_count: usize) -> io::Result<Vec<f32>>;
+}
+
 /// One selected record packaged for engine-side contextual KV rehydration.
 #[derive(Clone, Debug)]
 pub struct RehydrateJob {
@@ -102,6 +115,7 @@ pub fn select_for_recall_multi_query(
         current_turn,
         cfg,
         (cfg.recall_max_records * 6).max(64),
+        None,
     )?;
     Ok(pack_reranked_jobs(store, ranked, hybrid_active, cfg))
 }
@@ -132,6 +146,37 @@ pub fn select_candidates_for_rerank(
         current_turn,
         cfg,
         max_candidates.max(cfg.recall_max_records),
+        None,
+    )
+}
+
+/// Variant of [`select_candidates_for_rerank`] that delegates Stage-1B dense similarity
+/// scoring (`Q @ D^T` and document-centroid hubness projections) to an optional device-resident
+/// [`DenseScorer`] (e.g. GPU VRAM scorer from `narmer-gpu`).
+#[allow(clippy::too_many_arguments)]
+pub fn select_candidates_with_scorer(
+    store: &mut OrbitalStore,
+    query_text: &str,
+    query_key_sig: Option<&[f32]>,
+    query_embeddings: &[(&[f32], f32)],
+    true_len: u64,
+    live_recent_span: u64,
+    current_turn: u64,
+    cfg: &NarmerConfig,
+    max_candidates: usize,
+    scorer: Option<&mut dyn DenseScorer>,
+) -> io::Result<(Vec<RehydrateJob>, bool)> {
+    select_candidates_inner(
+        store,
+        query_text,
+        query_key_sig,
+        query_embeddings,
+        true_len,
+        live_recent_span,
+        current_turn,
+        cfg,
+        max_candidates.max(cfg.recall_max_records),
+        scorer,
     )
 }
 
@@ -146,6 +191,7 @@ fn select_candidates_inner(
     current_turn: u64,
     cfg: &NarmerConfig,
     candidate_limit: usize,
+    scorer: Option<&mut dyn DenseScorer>,
 ) -> io::Result<(Vec<RehydrateJob>, bool)> {
     if store.is_empty() || is_followup_only(query_text) {
         return Ok((Vec::new(), false));
@@ -258,9 +304,37 @@ fn select_candidates_inner(
     let pool_cap = (cfg.recall_max_records * 12).max(192);
     let centroid = store.embedding_centroid_unit();
     let hub_beta = 0.95_f32;
+    let doc_count = store.len();
+
+    // If a device-resident DenseScorer is attached, score all query vectors plus the optional
+    // corpus hubness centroid in a single batched `Q @ D^T` pass.
+    let mut batched_scores: Option<(Vec<f32>, Option<usize>)> = None;
+    if !q_embs_norm.is_empty()
+        && let Some(sc) = scorer
+    {
+        let q_dim = q_embs_norm[0].0.len();
+        if q_embs_norm.iter().all(|(v, _)| v.len() == q_dim) {
+            let mut batch_q: Vec<&[f32]> = q_embs_norm.iter().map(|(v, _)| v.as_slice()).collect();
+            let centroid_row = if let Some(ref c) = centroid
+                && c.len() == q_dim
+            {
+                let row = batch_q.len();
+                batch_q.push(c.as_slice());
+                Some(row)
+            } else {
+                None
+            };
+            if let Ok(mat) = sc.score_batch(&batch_q, doc_count)
+                && mat.len() == batch_q.len() * doc_count
+            {
+                batched_scores = Some((mat, centroid_row));
+            }
+        }
+    }
+
     let mut sem_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
     let mut centered_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
-    for (q_vec, q_weight) in &q_embs_norm {
+    for (qi, (q_vec, q_weight)) in q_embs_norm.iter().enumerate() {
         let use_centroid = centroid.as_ref().filter(|c| c.len() == q_vec.len());
         let h_q = use_centroid.map_or(0.0, |c| dot_slice(q_vec, c).clamp(-1.0, 1.0));
         let q_denom = (1.0 - hub_beta * h_q * h_q).max(1e-4).sqrt();
@@ -277,15 +351,24 @@ fn select_candidates_inner(
             if rec_emb.len() != q_vec.len() {
                 continue;
             }
-            let raw_cos = dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0);
+            let d_idx = meta.id as usize;
+            let raw_cos = if let Some((ref mat, _)) = batched_scores {
+                mat[qi * doc_count + d_idx].clamp(-1.0, 1.0)
+            } else {
+                dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0)
+            };
             if raw_cos >= cfg.recall_min_semantic_cosine {
                 ranked_raw.push((meta.id, raw_cos));
             }
             if let Some(c) = use_centroid {
-                let h_e = dot_slice(rec_emb, c).clamp(-1.0, 1.0);
+                let h_e = if let Some((ref mat, Some(c_row))) = batched_scores {
+                    mat[c_row * doc_count + d_idx].clamp(-1.0, 1.0)
+                } else {
+                    dot_slice(rec_emb, c).clamp(-1.0, 1.0)
+                };
                 let e_denom = (1.0 - hub_beta * h_e * h_e).max(1e-4).sqrt();
-                let centered = ((raw_cos - hub_beta * h_q * h_e) / (q_denom * e_denom))
-                    .clamp(-1.0, 1.0);
+                let centered =
+                    ((raw_cos - hub_beta * h_q * h_e) / (q_denom * e_denom)).clamp(-1.0, 1.0);
                 if raw_cos >= cfg.recall_min_semantic_cosine || centered >= 0.14 {
                     ranked_ctr.push((meta.id, centered));
                 }
@@ -316,16 +399,14 @@ fn select_candidates_inner(
 
         let mut fused: HashMap<u64, f32> = HashMap::new();
         for (rank, &(id, lex_raw)) in lex_ranked.iter().enumerate() {
-            let idf_cov = (matched_idf.get(&id).copied().unwrap_or(0.0) / query_total_idf)
-                .clamp(0.0, 1.0);
+            let idf_cov =
+                (matched_idf.get(&id).copied().unwrap_or(0.0) / query_total_idf).clamp(0.0, 1.0);
             // Smooth BM25 + query-IDF coverage gate: single generic word matches ("character",
             // "drink") get low coverage and are damped cleanly, while rare identifiers and
             // high-coverage technical queries retain full lexical authority.
             let lex_conf = (lex_raw / (lex_raw + 3.5)).clamp(0.0, 1.0) * (0.15 + 0.85 * idf_cov);
             lex_conf_map.insert(id, lex_conf);
-            let rrf = lex_conf
-                * cfg.recall_lexical_weight
-                * 100.0
+            let rrf = lex_conf * cfg.recall_lexical_weight * 100.0
                 / (cfg.recall_rrf_k + rank as f32 + 1.0);
             let exact_bonus = 0.08 * lex_conf * lex_raw.min(24.0);
             *fused.entry(id).or_insert(0.0) += rrf + exact_bonus;
@@ -335,7 +416,8 @@ fn select_candidates_inner(
         for (q_weight, sem_ranked) in &sem_lists {
             let norm_w = (*q_weight / total_qw) * (sem_lists.len() as f32).sqrt().min(1.6);
             for (rank, &(id, cos)) in sem_ranked.iter().enumerate() {
-                let rrf = cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
+                let rrf =
+                    cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
                 let cos_margin = (cos - cfg.recall_min_semantic_cosine).max(0.0);
                 *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * cos_margin);
             }
@@ -582,10 +664,7 @@ pub fn fuse_rerank_scores(
     if candidates.is_empty() || rerank_logits.len() != candidates.len() {
         return;
     }
-    let stage4_max = candidates
-        .iter()
-        .map(|j| j.score)
-        .fold(1e-6_f32, f32::max);
+    let stage4_max = candidates.iter().map(|j| j.score).fold(1e-6_f32, f32::max);
 
     // Rank candidates by cross-encoder logit descending for clean RRF stability.
     let mut order: Vec<usize> = (0..candidates.len()).collect();
@@ -897,7 +976,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            hits.iter().any(|j| j.statement.contains("Kiasma") && j.statement.contains("Yuki")),
+            hits.iter()
+                .any(|j| j.statement.contains("Kiasma") && j.statement.contains("Yuki")),
             "unique Rank-#1 semantic needle was displaced by recurring entity cluster: {hits:?}"
         );
     }
@@ -976,7 +1056,10 @@ mod tests {
         .unwrap();
         assert!(hits.iter().any(|h| h.statement.contains("7.5%")));
         assert!(hits.iter().any(|h| h.statement.contains("20 kg")));
-        assert!(hits.iter().any(|h| h.statement.contains("exempts educational books")));
+        assert!(
+            hits.iter()
+                .any(|h| h.statement.contains("exempts educational books"))
+        );
     }
 
     #[test]
@@ -988,10 +1071,7 @@ mod tests {
             ..NarmerConfig::default()
         };
         // Dense zero-whitespace JSON chunk: 450 chars (~150 BPE tokens, only 1 whitespace word!).
-        let dense_json = format!(
-            "{{\"key\":\"alpha\",\"payload\":\"{}\"}}",
-            "x".repeat(420)
-        );
+        let dense_json = format!("{{\"key\":\"alpha\",\"payload\":\"{}\"}}", "x".repeat(420));
         for i in 0..4u64 {
             store.insert_with_embedding(
                 RecordPayload {
@@ -1071,16 +1151,8 @@ mod tests {
             false,
         );
 
-        let hits = select_for_recall(
-            &mut store,
-            "turbine calibration",
-            None,
-            4000,
-            512,
-            5,
-            &cfg,
-        )
-        .unwrap();
+        let hits =
+            select_for_recall(&mut store, "turbine calibration", None, 4000, 512, 5, &cfg).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].statement.contains("4200 RPM"));
     }
@@ -1179,7 +1251,10 @@ mod tests {
         .unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().any(|h| h.statement.contains("rate limit")));
-        assert!(hits.iter().any(|h| h.statement.contains("Distinct evidence B")));
+        assert!(
+            hits.iter()
+                .any(|h| h.statement.contains("Distinct evidence B"))
+        );
     }
 
     #[test]

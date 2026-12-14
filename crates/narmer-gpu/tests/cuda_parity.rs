@@ -86,9 +86,11 @@ fn cuda_inv_rope_merge_and_materialize_parity() {
     }
     let mut d_v = CudaBuf::from_slice(&v_init).unwrap();
     let mut d_mass = CudaBuf::from_slice(&vec![1.0_f32; batch]).unwrap();
-    let mut d_tpos = CudaBuf::from_slice(&(0..batch).map(|i| i as f64).collect::<Vec<_>>()).unwrap();
+    let mut d_tpos =
+        CudaBuf::from_slice(&(0..batch).map(|i| i as f64).collect::<Vec<_>>()).unwrap();
     let mut d_read = CudaBuf::from_slice(&vec![0.0_f32; batch]).unwrap();
-    let mut d_topics = CudaBuf::from_slice(&(0..batch).map(|i| (i % 4) as u16).collect::<Vec<_>>()).unwrap();
+    let mut d_topics =
+        CudaBuf::from_slice(&(0..batch).map(|i| (i % 4) as u16).collect::<Vec<_>>()).unwrap();
     let mut d_row_best = CudaBuf::<NmPairResult>::alloc(batch).unwrap();
     let mut d_global_best = CudaBuf::<NmPairResult>::alloc(1).unwrap();
 
@@ -148,7 +150,11 @@ fn cuda_inv_rope_merge_and_materialize_parity() {
     let mut cpu_rot = vec![0.0_f32; cfg.head_dim];
     for s in 0..cfg.gist_cap {
         let off = s * cfg.head_dim;
-        rope.rotate(&h_k_merged[off..off + cfg.head_dim], &mut cpu_rot, delta_pos[s]);
+        rope.rotate(
+            &h_k_merged[off..off + cfg.head_dim],
+            &mut cpu_rot,
+            delta_pos[s],
+        );
         for d in 0..cfg.head_dim {
             max_mat_err = max_mat_err.max((h_k_frame[off + d] - cpu_rot[d]).abs());
         }
@@ -363,7 +369,11 @@ fn cuda_batched_20head_qwen4_parity() {
         for s in 0..target_cap {
             let slot = h * target_cap + s;
             let off = slot * cfg.head_dim;
-            rope.rotate(&k_compact[off..off + cfg.head_dim], &mut cpu_rot, delta_pos[s]);
+            rope.rotate(
+                &k_compact[off..off + cfg.head_dim],
+                &mut cpu_rot,
+                delta_pos[s],
+            );
             for d in 0..cfg.head_dim {
                 max_mat_err = max_mat_err.max((h_kf[off + d] - cpu_rot[d]).abs());
             }
@@ -460,20 +470,8 @@ fn cuda_high_pos_sincosf_and_all_tied_keys_parity() {
     let mut d_gbt = CudaBuf::<NmPairResult>::alloc(num_heads).unwrap();
 
     launch_merge_to_budget_batched(
-        &mut d_kt,
-        &mut d_vt,
-        &mut d_knt,
-        &mut d_mt,
-        &mut d_tpt,
-        &mut d_rt,
-        &mut d_tt,
-        &mut d_rbt,
-        &mut d_gbt,
-        num_heads,
-        n_start,
-        target_cap,
-        &cfg,
-        None,
+        &mut d_kt, &mut d_vt, &mut d_knt, &mut d_mt, &mut d_tpt, &mut d_rt, &mut d_tt, &mut d_rbt,
+        &mut d_gbt, num_heads, n_start, target_cap, &cfg, None,
     )
     .expect("all-tied batched merge launch");
 
@@ -483,7 +481,9 @@ fn cuda_high_pos_sincosf_and_all_tied_keys_parity() {
         let sum: f32 = h_mt[h * n_start..h * n_start + target_cap].iter().sum();
         assert!((sum - n_start as f32).abs() < 1e-3);
     }
-    eprintln!("CUDA high-pos sincosf (max_err={max_high_pos_err:.2e}) + all-tied 20-head parity PASS");
+    eprintln!(
+        "CUDA high-pos sincosf (max_err={max_high_pos_err:.2e}) + all-tied 20-head parity PASS"
+    );
 }
 
 #[test]
@@ -513,9 +513,11 @@ fn cuda_unaligned_head_dim_parity() {
     let mut d_v = CudaBuf::from_slice(&v_gist).unwrap();
     let mut d_kn = CudaBuf::from_slice(&k_norm).unwrap();
     let mut d_m = CudaBuf::from_slice(&vec![1.0_f32; n_start]).unwrap();
-    let mut d_tp = CudaBuf::from_slice(&(0..n_start).map(|i| i as f64).collect::<Vec<_>>()).unwrap();
+    let mut d_tp =
+        CudaBuf::from_slice(&(0..n_start).map(|i| i as f64).collect::<Vec<_>>()).unwrap();
     let mut d_r = CudaBuf::from_slice(&vec![0.0_f32; n_start]).unwrap();
-    let mut d_t = CudaBuf::from_slice(&(0..n_start).map(|i| (i % 3) as u16).collect::<Vec<_>>()).unwrap();
+    let mut d_t =
+        CudaBuf::from_slice(&(0..n_start).map(|i| (i % 3) as u16).collect::<Vec<_>>()).unwrap();
     let mut d_rb = CudaBuf::<NmPairResult>::alloc(n_start).unwrap();
     let mut d_gb = CudaBuf::<NmPairResult>::alloc(1).unwrap();
 
@@ -708,15 +710,7 @@ fn cuda_proportional_half_gemma4_parity() {
     let mut d_bf = CudaBuf::<f32>::alloc(num_heads * target_cap).unwrap();
 
     launch_inv_rope_bridge_batched(
-        &d_kp,
-        &d_pos,
-        &d_inv,
-        &mut d_pre,
-        &mut d_kn,
-        num_heads,
-        n_start,
-        0,
-        &cfg,
+        &d_kp, &d_pos, &d_inv, &mut d_pre, &mut d_kn, num_heads, n_start, 0, &cfg,
     )
     .expect("proportional inv_rope launch");
 
@@ -733,20 +727,8 @@ fn cuda_proportional_half_gemma4_parity() {
     );
 
     launch_merge_to_budget_batched(
-        &mut d_pre,
-        &mut d_v,
-        &mut d_kn,
-        &mut d_m,
-        &mut d_tp,
-        &mut d_r,
-        &mut d_t,
-        &mut d_rb,
-        &mut d_gb,
-        num_heads,
-        n_start,
-        target_cap,
-        &cfg,
-        None,
+        &mut d_pre, &mut d_v, &mut d_kn, &mut d_m, &mut d_tp, &mut d_r, &mut d_t, &mut d_rb,
+        &mut d_gb, num_heads, n_start, target_cap, &cfg, None,
     )
     .expect("proportional merge launch");
 
@@ -774,18 +756,8 @@ fn cuda_proportional_half_gemma4_parity() {
     let d_mc = CudaBuf::from_slice(&m_compact).unwrap();
 
     launch_materialize_frame_batched(
-        &d_kc,
-        &d_vc,
-        &d_delta,
-        &d_mc,
-        &d_inv,
-        &mut d_kf,
-        &mut d_vf,
-        &mut d_bf,
-        num_heads,
-        target_cap,
-        0,
-        &cfg,
+        &d_kc, &d_vc, &d_delta, &d_mc, &d_inv, &mut d_kf, &mut d_vf, &mut d_bf, num_heads,
+        target_cap, 0, &cfg,
     )
     .expect("proportional materialize launch");
 
@@ -796,7 +768,11 @@ fn cuda_proportional_half_gemma4_parity() {
     for h in 0..num_heads {
         for s in 0..target_cap {
             let off = (h * target_cap + s) * cfg.head_dim;
-            rope.rotate(&k_compact[off..off + cfg.head_dim], &mut cpu_rot, delta_pos[s]);
+            rope.rotate(
+                &k_compact[off..off + cfg.head_dim],
+                &mut cpu_rot,
+                delta_pos[s],
+            );
             for d in 0..cfg.head_dim {
                 max_mat_err = max_mat_err.max((h_kf[off + d] - cpu_rot[d]).abs());
             }
@@ -876,5 +852,116 @@ fn cuda_field_compactor_end_to_end_parity() {
     assert_eq!(mat_v.len(), cfg.num_global_layers);
     eprintln!(
         "CudaFieldCompactor end-to-end (4x2x512d Gemma4, {batch} toks -> {n_slots} slots, {merges} GPU merges): PASS"
+    );
+}
+
+#[test]
+fn cuda_dense_scorer_matches_cpu_and_session_recall() {
+    use narmer_core::{DenseScorer, NarmerSession, OperatingMode, ResidencyTier};
+    use narmer_gpu::cuda::CudaDenseScorer;
+
+    for dim in [128usize, 1024usize] {
+        let n_docs = 192usize;
+        let n_queries = 5usize;
+        let mut scorer = CudaDenseScorer::new(dim).expect("CudaDenseScorer::new");
+        let mut docs = Vec::with_capacity(n_docs);
+        for d in 0..n_docs {
+            let mut v: Vec<f32> = (0..dim)
+                .map(|k| ((d * 17 + k * 3) as f32 * 0.013).sin())
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
+            for x in &mut v {
+                *x /= norm;
+            }
+            scorer.set_doc(d, &v).expect("set_doc");
+            docs.push(v);
+        }
+        let mut queries = Vec::with_capacity(n_queries);
+        for q in 0..n_queries {
+            let mut v: Vec<f32> = (0..dim)
+                .map(|k| ((q * 29 + k * 7) as f32 * 0.019).cos())
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
+            for x in &mut v {
+                *x /= norm;
+            }
+            queries.push(v);
+        }
+        let q_refs: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
+        let gpu_scores = scorer.score_batch(&q_refs, n_docs).expect("score_batch");
+        assert_eq!(gpu_scores.len(), n_queries * n_docs);
+
+        let mut max_err = 0.0_f32;
+        for (qi, q) in queries.iter().enumerate() {
+            for (di, doc) in docs.iter().enumerate() {
+                let cpu: f32 = q.iter().zip(doc.iter()).map(|(a, b)| a * b).sum();
+                let gpu = gpu_scores[qi * n_docs + di];
+                max_err = max_err.max((cpu - gpu).abs());
+            }
+        }
+        assert!(
+            max_err < 1e-5,
+            "CUDA CudaDenseScorer dim={dim} drifted from CPU: {max_err}"
+        );
+    }
+
+    let mut cfg = NarmerConfig {
+        mode: OperatingMode::FieldAndOrbital,
+        num_global_layers: 1,
+        num_kv_heads: 1,
+        head_dim: 32,
+        rotary_dim: 32,
+        anchor_cap: 8,
+        frame_span: 127,
+        gist_cap: 32,
+        recalled_cap: 16,
+        bridge_cap: 8,
+        window_cap: 32,
+        orbital_store_all: true,
+        orbital_residency: ResidencyTier::Gpu,
+        ..NarmerConfig::default()
+    };
+    let mut s_gpu = NarmerSession::new(cfg.clone(), None).unwrap();
+    s_gpu
+        .attach_dense_scorer(Box::new(CudaDenseScorer::new(64).unwrap()))
+        .unwrap();
+    cfg.orbital_residency = ResidencyTier::Sysmem;
+    let mut s_cpu = NarmerSession::new(cfg, None).unwrap();
+
+    for i in 0..24usize {
+        let mut emb = vec![0.0_f32; 64];
+        emb[i % 64] = 1.0;
+        let text = if i == 11 {
+            "Telemetry relay station at Sector Nine uses key SAPPHIRE-ORBIT-42."
+        } else {
+            "Background maintenance log entry for periodic diagnostics."
+        };
+        s_cpu
+            .commit_passage(text, "", (i * 20) as u64, i as i32, Some(&emb))
+            .unwrap();
+        s_gpu
+            .commit_passage(text, "", (i * 20) as u64, i as i32, Some(&emb))
+            .unwrap();
+    }
+    let k = vec![0.1_f32; 32];
+    let v = vec![0.2_f32; 32];
+    for t in 0..600usize {
+        s_cpu.push_token(&k, &v, t as f32, t as u32);
+        s_gpu.push_token(&k, &v, t as f32, t as u32);
+    }
+    let mut q_emb = vec![0.0_f32; 64];
+    q_emb[11] = 1.0;
+    let p_cpu = s_cpu
+        .begin_user_turn_with_embedding("Which secret code protects the relay?", Some(&q_emb), None)
+        .unwrap();
+    let p_gpu = s_gpu
+        .begin_user_turn_with_embedding("Which secret code protects the relay?", Some(&q_emb), None)
+        .unwrap();
+    assert_eq!(p_cpu.recalled_jobs.len(), p_gpu.recalled_jobs.len());
+    assert!(
+        p_gpu
+            .recalled_jobs
+            .iter()
+            .any(|j| j.statement.contains("SAPPHIRE-ORBIT-42"))
     );
 }

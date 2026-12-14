@@ -4,13 +4,13 @@
 //! delegating model-specific KV rehydration to the host engine via `Rehydrator`.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::config::{ConfigError, NarmerConfig, OperatingMode};
+use crate::config::{ConfigError, NarmerConfig, OperatingMode, ResidencyTier};
 use crate::field::{MaterializedFrame, SemanticField};
 use crate::orbital::{
-    FrequencySketch, OrbitalStore, RecordPayload, RehydrateJob, fuse_rerank_scores,
-    pack_reranked_jobs, passes_write_gate, select_candidates_for_rerank, split_long_document,
+    DenseScorer, FrequencySketch, OrbitalStore, RecordPayload, RehydrateJob, fuse_rerank_scores,
+    pack_reranked_jobs, passes_write_gate, select_candidates_with_scorer, split_long_document,
     split_statements,
 };
 
@@ -40,6 +40,8 @@ pub struct SessionStats {
     pub true_len: u64,
     pub turns: u64,
     pub field_resident_bytes_fp16: usize,
+    pub gist_spill_bytes: u64,
+    pub gist_spilled: bool,
     pub orbital_ram_bytes: usize,
     pub orbital_hot_payload_bytes: usize,
     pub orbital_disk_bytes: u64,
@@ -64,28 +66,103 @@ pub struct TurnPrep {
 pub struct NarmerSession {
     field: SemanticField,
     orbital: OrbitalStore,
+    dense_scorer: Option<Box<dyn DenseScorer + Send>>,
     freq_sketch: FrequencySketch,
     turn_id: u64,
     last_recalled_records: usize,
     last_recalled_tokens: usize,
 }
 
+fn derive_gist_spill_path(spill_path: &Path) -> PathBuf {
+    let mut os = spill_path.as_os_str().to_os_string();
+    os.push(".gist");
+    PathBuf::from(os)
+}
+
 impl NarmerSession {
-    /// Creates a new session. Pass `spill_path = Some(...)` to enable disk paging under `orbital_ram_budget_bytes`.
+    /// Creates a new session. Pass `spill_path = Some(...)` to enable disk paging under
+    /// `orbital_ram_budget_bytes` (when `orbital_residency == ResidencyTier::Nvme`) and/or
+    /// derive the gist NVMe spill path (when `gist_residency == ResidencyTier::Nvme`).
     pub fn new(cfg: NarmerConfig, spill_path: Option<&Path>) -> Result<Self, SessionInitError> {
-        let ram = cfg.orbital_ram_budget_bytes;
+        let gist_tier = cfg.gist_residency;
+        let orbital_tier = cfg.orbital_residency;
+        let gist_path = if gist_tier == ResidencyTier::Nvme {
+            let p = cfg
+                .gist_spill_path
+                .clone()
+                .or_else(|| spill_path.map(derive_gist_spill_path))
+                .ok_or(ConfigError::MissingSpillPath("gist_residency=nvme"))?;
+            Some(p)
+        } else {
+            cfg.gist_spill_path.clone()
+        };
+
+        let (ram, orbital_spill) = match orbital_tier {
+            ResidencyTier::Sysmem => (usize::MAX, None),
+            ResidencyTier::Gpu => {
+                if spill_path.is_some() {
+                    (cfg.orbital_ram_budget_bytes, spill_path)
+                } else {
+                    (usize::MAX, None)
+                }
+            }
+            ResidencyTier::Nvme => (cfg.orbital_ram_budget_bytes, spill_path),
+        };
         let disk = cfg.orbital_disk_budget_bytes;
         let freq_cap = cfg.freq_sketch_capacity;
-        let field = SemanticField::new(cfg)?;
-        let orbital = OrbitalStore::new(ram, disk, spill_path)?;
+        let mut field = SemanticField::new(cfg)?;
+        field.set_gist_spill_path(gist_path);
+        let orbital = OrbitalStore::new(ram, disk, orbital_spill)?;
         Ok(Self {
             field,
             orbital,
+            dense_scorer: None,
             freq_sketch: FrequencySketch::new(freq_cap),
             turn_id: 0,
             last_recalled_records: 0,
             last_recalled_tokens: 0,
         })
+    }
+
+    /// Attaches a device- or host-resident [`DenseScorer`] (e.g. `HipDenseScorer` / `CudaDenseScorer`
+    /// from `narmer-gpu` for `orbital_residency == ResidencyTier::Gpu`) and uploads any existing
+    /// orbital embeddings into it.
+    pub fn attach_dense_scorer(
+        &mut self,
+        mut scorer: Box<dyn DenseScorer + Send>,
+    ) -> io::Result<()> {
+        for meta in self.orbital.metas() {
+            if let Some(emb) = self.orbital.embedding(meta.id) {
+                scorer.set_doc(meta.id as usize, emb)?;
+            }
+        }
+        self.dense_scorer = Some(scorer);
+        Ok(())
+    }
+
+    /// Returns `true` when an external [`DenseScorer`] is attached.
+    pub fn has_dense_scorer(&self) -> bool {
+        self.dense_scorer.is_some()
+    }
+
+    /// Spills Tier 1 gist wells to NVMe using the configured `gist_spill_path` and frees host RAM.
+    pub fn spill_gist_to_nvme(&mut self) -> io::Result<u64> {
+        let path = self
+            .field
+            .gist_spill_path()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "gist_spill_path not configured for NVMe gist spill",
+                )
+            })?;
+        self.field.spill_gist_to_nvme(&path)
+    }
+
+    /// Ensures Tier 1 gist wells are resident in host RAM (reloading from NVMe if spilled).
+    pub fn ensure_gist_resident(&mut self) -> io::Result<()> {
+        self.field.ensure_gist_resident()
     }
 
     pub fn config(&self) -> &NarmerConfig {
@@ -163,8 +240,16 @@ impl NarmerSession {
     }
 
     /// Forces bridge absorption across all layers/heads.
+    ///
+    /// When `gist_residency == ResidencyTier::Nvme`, reloads spilled wells before merging and
+    /// spills the updated gist pool back to NVMe afterwards, releasing host RAM.
     pub fn flush_bridges(&mut self) {
         self.field.flush_bridges();
+        if self.field.config().gist_residency == ResidencyTier::Nvme
+            && let Some(path) = self.field.gist_spill_path().map(Path::to_path_buf)
+        {
+            let _ = self.field.spill_gist_to_nvme(&path);
+        }
     }
 
     /// Materializes the fixed read frame for `(layer, kv_head)`.
@@ -280,7 +365,7 @@ impl NarmerSession {
         } else {
             (cfg.recall_max_records * 6).max(64)
         };
-        let (mut candidates, hybrid_active) = select_candidates_for_rerank(
+        let (mut candidates, hybrid_active) = select_candidates_with_scorer(
             &mut self.orbital,
             query_text,
             q_sig_opt,
@@ -290,6 +375,9 @@ impl NarmerSession {
             self.turn_id,
             &cfg,
             pool,
+            self.dense_scorer
+                .as_deref_mut()
+                .map(|s| s as &mut dyn DenseScorer),
         )?;
 
         if rerank_pool > 0 && candidates.len() > 1 {
@@ -393,7 +481,9 @@ impl NarmerSession {
                     return None;
                 }
                 let s = (unit.byte_start * nlls.len()) / total_bytes;
-                let e = ((unit.byte_end * nlls.len()) / total_bytes).max(s + 1).min(nlls.len());
+                let e = ((unit.byte_end * nlls.len()) / total_bytes)
+                    .max(s + 1)
+                    .min(nlls.len());
                 Some(&nlls[s..e])
             });
 
@@ -422,7 +512,7 @@ impl NarmerSession {
                 key_sig: key_sig.clone(),
             };
             let emb = embeddings.get(idx).map(Vec::as_slice);
-            self.orbital.insert_with_embedding(
+            let rec_id = self.orbital.insert_with_embedding(
                 payload,
                 &unit.content_words,
                 unit.entities,
@@ -433,12 +523,15 @@ impl NarmerSession {
                 false,
                 emb,
             );
+            if let (Some(scorer), Some(norm_emb)) =
+                (self.dense_scorer.as_mut(), self.orbital.embedding(rec_id))
+            {
+                scorer.set_doc(rec_id as usize, norm_emb)?;
+            }
             stored += 1;
         }
 
-        if emit_freq_summary
-            && let Some(summary) = self.freq_sketch.summary_statement(16)
-        {
+        if emit_freq_summary && let Some(summary) = self.freq_sketch.summary_statement(16) {
             let words = crate::orbital::extract_content_words(&summary);
             self.orbital.insert(
                 RecordPayload {
@@ -526,6 +619,11 @@ impl NarmerSession {
             is_summary,
             embedding,
         );
+        if let (Some(scorer), Some(norm_emb)) =
+            (self.dense_scorer.as_mut(), self.orbital.embedding(id))
+        {
+            scorer.set_doc(id as usize, norm_emb)?;
+        }
         self.orbital.enforce_ram_budget()?;
         Ok(Some(id))
     }
@@ -536,6 +634,8 @@ impl NarmerSession {
             true_len: self.field.true_len(),
             turns: self.turn_id,
             field_resident_bytes_fp16: self.field.resident_bytes_fp16_equiv(),
+            gist_spill_bytes: self.field.gist_spill_bytes(),
+            gist_spilled: self.field.is_gist_spilled(),
             orbital_ram_bytes: self.orbital.resident_ram_bytes(),
             orbital_hot_payload_bytes: self.orbital.hot_payload_bytes(),
             orbital_disk_bytes: self.orbital.disk_bytes(),

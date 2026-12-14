@@ -10,7 +10,7 @@ use std::slice;
 
 use narmer_core::{
     NarmerConfig, NarmerSession, OperatingMode, RehydrateJob, RehydratedToken, Rehydrator,
-    RopeLayout,
+    ResidencyTier, RopeLayout,
 };
 
 /// Status codes returned by all `nm_*` C API functions.
@@ -73,6 +73,9 @@ pub struct NmConfig {
     pub recall_max_records: usize,
     pub long_doc_min_tokens: usize,
     pub freq_sketch_capacity: usize,
+
+    pub gist_residency: u32,
+    pub orbital_residency: u32,
 }
 
 impl From<&NarmerConfig> for NmConfig {
@@ -112,6 +115,8 @@ impl From<&NarmerConfig> for NmConfig {
             recall_max_records: c.recall_max_records,
             long_doc_min_tokens: c.long_doc_min_tokens,
             freq_sketch_capacity: c.freq_sketch_capacity,
+            gist_residency: c.gist_residency as u32,
+            orbital_residency: c.orbital_residency as u32,
         }
     }
 }
@@ -130,6 +135,18 @@ impl TryFrom<&NmConfig> for NarmerConfig {
             0 => RopeLayout::RotateHalf,
             1 => RopeLayout::Interleaved,
             2 => RopeLayout::ProportionalHalf,
+            _ => return Err(NmStatus::ErrConfig),
+        };
+        let gist_residency = match c.gist_residency {
+            0 => ResidencyTier::Gpu,
+            1 => ResidencyTier::Sysmem,
+            2 => ResidencyTier::Nvme,
+            _ => return Err(NmStatus::ErrConfig),
+        };
+        let orbital_residency = match c.orbital_residency {
+            0 => ResidencyTier::Gpu,
+            1 => ResidencyTier::Sysmem,
+            2 => ResidencyTier::Nvme,
             _ => return Err(NmStatus::ErrConfig),
         };
         Ok(Self {
@@ -168,6 +185,8 @@ impl TryFrom<&NmConfig> for NarmerConfig {
             recall_max_records: c.recall_max_records,
             long_doc_min_tokens: c.long_doc_min_tokens,
             freq_sketch_capacity: c.freq_sketch_capacity,
+            gist_residency,
+            orbital_residency,
             ..Self::default()
         })
     }
@@ -204,6 +223,8 @@ pub struct NmStats {
     pub true_len: u64,
     pub turns: u64,
     pub field_resident_bytes_fp16: usize,
+    pub gist_spill_bytes: u64,
+    pub gist_spilled: bool,
     pub orbital_ram_bytes: usize,
     pub orbital_hot_payload_bytes: usize,
     pub orbital_disk_bytes: u64,
@@ -286,7 +307,9 @@ impl Rehydrator for CRehydrator {
             (&mut state as *mut CEmitterState).cast::<c_void>(),
         );
         if rc != NmStatus::Ok as i32 {
-            return Err(io::Error::other(format!("rehydrate callback returned {rc}")));
+            return Err(io::Error::other(format!(
+                "rehydrate callback returned {rc}"
+            )));
         }
         Ok(state.tokens)
     }
@@ -635,12 +658,57 @@ pub unsafe extern "C" fn nm_session_record_attention_mass(
     NmStatus::Ok
 }
 
+/// Spills Tier 1 gist wells to NVMe and releases host RAM (requires `gist_residency == NVME`).
+///
+/// # Safety
+/// `session` must be valid. `out_bytes` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_spill_gist(
+    session: *mut NmSession,
+    out_bytes: *mut u64,
+) -> NmStatus {
+    if session.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let s = unsafe { &mut *session };
+    match s.inner.spill_gist_to_nvme() {
+        Ok(bytes) => {
+            if !out_bytes.is_null() {
+                unsafe {
+                    *out_bytes = bytes;
+                }
+            }
+            NmStatus::Ok
+        }
+        Err(_) => NmStatus::ErrIo,
+    }
+}
+
+/// Reloads Tier 1 gist wells from NVMe into host RAM if currently spilled.
+///
+/// # Safety
+/// `session` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_ensure_gist_resident(session: *mut NmSession) -> NmStatus {
+    if session.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let s = unsafe { &mut *session };
+    match s.inner.ensure_gist_resident() {
+        Ok(()) => NmStatus::Ok,
+        Err(_) => NmStatus::ErrIo,
+    }
+}
+
 /// Reads current session memory footprint and counters.
 ///
 /// # Safety
 /// `session` and `out` must be valid, aligned, non-null pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nm_session_stats(session: *const NmSession, out: *mut NmStats) -> NmStatus {
+pub unsafe extern "C" fn nm_session_stats(
+    session: *const NmSession,
+    out: *mut NmStats,
+) -> NmStatus {
     if session.is_null() || out.is_null() {
         return NmStatus::ErrNull;
     }
@@ -650,6 +718,8 @@ pub unsafe extern "C" fn nm_session_stats(session: *const NmSession, out: *mut N
             true_len: st.true_len,
             turns: st.turns,
             field_resident_bytes_fp16: st.field_resident_bytes_fp16,
+            gist_spill_bytes: st.gist_spill_bytes,
+            gist_spilled: st.gist_spilled,
             orbital_ram_bytes: st.orbital_ram_bytes,
             orbital_hot_payload_bytes: st.orbital_hot_payload_bytes,
             orbital_disk_bytes: st.orbital_disk_bytes,

@@ -31,6 +31,7 @@ pub mod kernel_names {
     pub const MATERIALIZE_FRAME_ROPE_BATCHED: &str = "nm_materialize_frame_rope_batched";
     pub const INIT_SIM_TILED64_BATCHED: &str = "nm_init_sim_tiled64_batched";
     pub const MERGE_LOOP_FUSED: &str = "nm_merge_loop_fused";
+    pub const DENSE_SCORE_BATCH: &str = "nm_dense_score_batch";
 }
 
 /// Device launch grid dimensions `(grid_x, block_x)` for each Tier 1 GPU op.

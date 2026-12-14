@@ -1,6 +1,7 @@
 //! Configuration and validation for `narmer`.
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// Rotary position embedding memory layout.
 #[repr(u32)]
@@ -29,14 +30,58 @@ pub enum OperatingMode {
     StreamingBaseline = 2,
 }
 
+/// Storage / compute residency tier for gist pools and orbital notebooks.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ResidencyTier {
+    /// Device VRAM / GPU-accelerated residency (`narmer-gpu` HIP/CUDA).
+    Gpu = 0,
+    /// Host system RAM residency (lowest CPU latency, zero disk I/O).
+    #[default]
+    Sysmem = 1,
+    /// NVMe / disk-backed residency with spill/reload to minimize host RAM.
+    Nvme = 2,
+}
+
+impl ResidencyTier {
+    /// Parses `"gpu"`/`"vram"`, `"sysmem"`/`"ram"`/`"memory"`, or `"nvme"`/`"disk"`.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gpu" | "vram" => Ok(Self::Gpu),
+            "sysmem" | "ram" | "memory" => Ok(Self::Sysmem),
+            "nvme" | "disk" => Ok(Self::Nvme),
+            other => Err(ConfigError::InvalidResidencyTier(other.to_string())),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gpu => "gpu",
+            Self::Sysmem => "sysmem",
+            Self::Nvme => "nvme",
+        }
+    }
+}
+
 /// Configuration validation errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     ZeroDimension(&'static str),
-    InvalidRotaryDim { rotary_dim: usize, head_dim: usize },
-    InvalidFrameBudget { frame_span: usize, min_required: usize },
-    InvalidInvFreqLen { got: usize, expected: usize },
+    InvalidRotaryDim {
+        rotary_dim: usize,
+        head_dim: usize,
+    },
+    InvalidFrameBudget {
+        frame_span: usize,
+        min_required: usize,
+    },
+    InvalidInvFreqLen {
+        got: usize,
+        expected: usize,
+    },
     InvalidWeight(&'static str),
+    InvalidResidencyTier(String),
+    MissingSpillPath(&'static str),
 }
 
 impl fmt::Display for ConfigError {
@@ -62,6 +107,15 @@ impl fmt::Display for ConfigError {
                 "custom inv_freq length ({got}) must equal rotary_dim / 2 ({expected})"
             ),
             Self::InvalidWeight(name) => write!(f, "weight `{name}` must be finite and >= 0"),
+            Self::InvalidResidencyTier(raw) => {
+                write!(
+                    f,
+                    "invalid residency tier `{raw}` (expected gpu, sysmem, or nvme)"
+                )
+            }
+            Self::MissingSpillPath(what) => {
+                write!(f, "{what} requires an NVMe spill path")
+            }
         }
     }
 }
@@ -167,6 +221,15 @@ pub struct NarmerConfig {
     pub recall_mmr_lambda: f32,
     /// When true, bypass the surprisal/entity write gate and index every non-empty statement.
     pub orbital_store_all: bool,
+
+    // --- Memory residency tiers (GPU / sysmem / NVMe) ---
+    /// Residency tier for Tier 1 gist wells (`Gpu`, `Sysmem`, or `Nvme`).
+    pub gist_residency: ResidencyTier,
+    /// Residency tier for Tier 2 orbital notebooks & dense scoring (`Gpu`, `Sysmem`, or `Nvme`).
+    pub orbital_residency: ResidencyTier,
+    /// Optional explicit file path for NVMe gist-pool spill when `gist_residency == ResidencyTier::Nvme`.
+    /// When `None`, `NarmerSession::new` derives a sibling `<spill_path>.gist` file.
+    pub gist_spill_path: Option<PathBuf>,
 }
 
 impl Default for NarmerConfig {
@@ -218,6 +281,9 @@ impl Default for NarmerConfig {
             recall_min_semantic_cosine: 0.22,
             recall_mmr_lambda: 0.78,
             orbital_store_all: false,
+            gist_residency: ResidencyTier::Sysmem,
+            orbital_residency: ResidencyTier::Nvme,
+            gist_spill_path: None,
         }
     }
 }
@@ -229,7 +295,12 @@ impl NarmerConfig {
     }
 
     /// Preset sized for Qwen4-35B-A3B hybrid (global GQA layers only; Gated DeltaNet layers untouched).
-    pub fn qwen4_35b_global(num_global_layers: usize, num_kv_heads: usize, head_dim: usize, rotary_dim: usize) -> Self {
+    pub fn qwen4_35b_global(
+        num_global_layers: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+    ) -> Self {
         Self {
             num_global_layers,
             num_kv_heads,

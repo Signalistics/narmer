@@ -5,9 +5,12 @@
 //! with the active query pinned at `anchor_len + frame_span` once `true_len` exceeds the frame.
 
 use std::collections::{HashSet, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::codebook::{TopicCodebook, dot_slice, l2_norm};
 use crate::config::{NarmerConfig, OperatingMode};
+use crate::field_spill::{HeadGistSnapshot, load_gist_pools, save_gist_pools};
 use crate::frame::{FramePlan, compute_frame_plan};
 use crate::rope::RopeTable;
 
@@ -186,6 +189,77 @@ impl HeadField {
 
     pub fn wells(&self) -> &[Well] {
         &self.wells
+    }
+
+    pub(crate) fn spill_tuple(&self) -> (&[Well], u64, u64, u64) {
+        (
+            &self.wells,
+            self.total_merges,
+            self.total_filtered_sinks,
+            self.total_monopoly_releases,
+        )
+    }
+
+    /// Releases gist wells and Gram scratch buffers from host RAM after spilling to NVMe.
+    pub(crate) fn release_gist_ram(&mut self) {
+        self.wells = Vec::new();
+        self.k_unit_flat = Vec::new();
+        self.well_mass = Vec::new();
+        self.well_read_ema = Vec::new();
+        self.well_topic = Vec::new();
+        self.well_gram_updates = Vec::new();
+        self.sim_cache = Vec::new();
+        self.sim_stride = 0;
+        self.row_best_cost = Vec::new();
+        self.row_best_j = Vec::new();
+        self.vec_pool = Vec::new();
+        self.sim_cache_valid = false;
+        self.row_best_valid = false;
+    }
+
+    /// Restores gist wells from an NVMe snapshot and rebuilds unit-key metadata.
+    pub(crate) fn restore_gist_wells(&mut self, snap: HeadGistSnapshot) {
+        let n = snap.wells.len();
+        self.wells = snap.wells;
+        self.total_merges = snap.total_merges;
+        self.total_filtered_sinks = snap.total_filtered_sinks;
+        self.total_monopoly_releases = snap.total_monopoly_releases;
+
+        self.k_unit_flat.clear();
+        self.k_unit_flat.reserve(n * self.head_dim);
+        self.well_mass.clear();
+        self.well_mass.reserve(n);
+        self.well_read_ema.clear();
+        self.well_read_ema.reserve(n);
+        self.well_topic.clear();
+        self.well_topic.reserve(n);
+        self.well_gram_updates.clear();
+        self.well_gram_updates.resize(n, 0);
+        self.has_nonzero_read = false;
+
+        for i in 0..n {
+            let k_norm = self.wells[i].k_norm;
+            let mass = self.wells[i].mass;
+            let read_ema = self.wells[i].read_ema;
+            let topic = self.wells[i].topic_id;
+            let start = self.k_unit_flat.len();
+            self.k_unit_flat.resize(start + self.head_dim, 0.0);
+            let dst = &mut self.k_unit_flat[start..start + self.head_dim];
+            if k_norm > 1e-8 {
+                let inv = 1.0 / k_norm;
+                for (o, &x) in dst.iter_mut().zip(self.wells[i].k_pre.iter()) {
+                    *o = x * inv;
+                }
+            }
+            self.well_mass.push(mass);
+            self.well_read_ema.push(read_ema);
+            self.well_topic.push(topic);
+            if read_ema > 0.0 {
+                self.has_nonzero_read = true;
+            }
+        }
+        self.sim_cache_valid = false;
+        self.row_best_valid = false;
     }
 
     /// Appends one exact anchor token (system prompt), de-rotated to `k_pre`.
@@ -381,9 +455,9 @@ impl HeadField {
             self.push_k_unit(&k_pre_vec, k_norm);
             let k_unit_slice =
                 &self.k_unit_flat[new_idx * self.head_dim..(new_idx + 1) * self.head_dim];
-            let topic_id = self
-                .codebook
-                .assign_and_update_unit(k_unit_slice, k_norm, entry.true_pos);
+            let topic_id =
+                self.codebook
+                    .assign_and_update_unit(k_unit_slice, k_norm, entry.true_pos);
             self.wells.push(Well {
                 k_pre: k_pre_vec,
                 v: entry.v,
@@ -532,10 +606,11 @@ impl HeadField {
             let k_norm = l2_norm(&k_pre_vec);
             let new_idx = self.wells.len();
             self.push_k_unit(&k_pre_vec, k_norm);
-            let k_unit_slice = &self.k_unit_flat[new_idx * self.head_dim..(new_idx + 1) * self.head_dim];
-            let topic_id = self
-                .codebook
-                .assign_and_update_unit(k_unit_slice, k_norm, entry.true_pos);
+            let k_unit_slice =
+                &self.k_unit_flat[new_idx * self.head_dim..(new_idx + 1) * self.head_dim];
+            let topic_id =
+                self.codebook
+                    .assign_and_update_unit(k_unit_slice, k_norm, entry.true_pos);
             self.wells.push(Well {
                 k_pre: k_pre_vec,
                 v: entry.v,
@@ -593,7 +668,13 @@ impl HeadField {
         self.codebook.decay_focus();
         self.row_best_valid = false;
 
-        for (i, (well, &gw)) in self.wells.iter_mut().zip(gist_weights.iter()).take(n).enumerate() {
+        for (i, (well, &gw)) in self
+            .wells
+            .iter_mut()
+            .zip(gist_weights.iter())
+            .take(n)
+            .enumerate()
+        {
             let w_att = gw.max(0.0);
             well.read_ema = decay * well.read_ema + one_minus_decay * w_att;
             self.codebook.record_focus(well.topic_id, w_att, step);
@@ -969,7 +1050,9 @@ impl HeadField {
             } else if beta == 0.0 {
                 self.well_gram_updates[best_i]
             } else {
-                self.well_gram_updates[best_i].max(src_gram_updates).saturating_add(1)
+                self.well_gram_updates[best_i]
+                    .max(src_gram_updates)
+                    .saturating_add(1)
             };
 
             if next_updates >= GRAM_REFRESH_INTERVAL {
@@ -1305,8 +1388,11 @@ impl HeadField {
 
     /// Exact resident RAM bytes for this head's field state (fp16-equivalent KV storage + metadata).
     pub fn resident_bytes_fp16_equiv(&self) -> usize {
-        let kv_slots =
-            self.anchor.len() + self.wells.len() + self.recalled.len() + self.bridge.len() + self.window.len();
+        let kv_slots = self.anchor.len()
+            + self.wells.len()
+            + self.recalled.len()
+            + self.bridge.len()
+            + self.window.len();
         // K + V in fp16 (2 bytes/elem) + per-well bookkeeping (~32 B) + codebook.
         kv_slots * self.head_dim * 2 * 2 + self.wells.len() * 32 + self.codebook.resident_bytes()
     }
@@ -1335,7 +1421,8 @@ fn fast_exact_mass_ln(m_sum: f32) -> f32 {
 /// `O(N)` bilinear Gram-matrix updates.
 pub(crate) fn merge_wells_in_place(dst: &mut Well, src: &Well, cfg: &NarmerConfig) -> (f32, f32) {
     let m_total = dst.mass + src.mass;
-    let new_pos = (f64::from(dst.mass) * dst.pos + f64::from(src.mass) * src.pos) / f64::from(m_total);
+    let new_pos =
+        (f64::from(dst.mass) * dst.pos + f64::from(src.mass) * src.pos) / f64::from(m_total);
 
     // Sharpness rule (§3.1 Maintenance): when merging a heavy blurred well with a sharp young well,
     // retain the sharper young content rather than smearing it out.
@@ -1394,6 +1481,12 @@ pub struct SemanticField {
     sink_tokens: HashSet<u32>,
     /// True sequence length ingested into the field.
     true_len: u64,
+    /// Optional NVMe spill file path for gist wells (`ResidencyTier::Nvme`).
+    gist_spill_path: Option<PathBuf>,
+    /// True when gist wells have been spilled to `gist_spill_path` and freed from host RAM.
+    gist_spilled: bool,
+    /// Size in bytes of the most recent NVMe gist spill file.
+    gist_spill_bytes: u64,
 }
 
 impl SemanticField {
@@ -1409,13 +1502,75 @@ impl SemanticField {
         );
         let total = cfg.num_global_layers * cfg.num_kv_heads;
         let heads = (0..total).map(|_| HeadField::new(&cfg)).collect();
+        let gist_spill_path = cfg.gist_spill_path.clone();
         Ok(Self {
             cfg,
             rope,
             heads,
             sink_tokens: HashSet::new(),
             true_len: 0,
+            gist_spill_path,
+            gist_spilled: false,
+            gist_spill_bytes: 0,
         })
+    }
+
+    /// Configures the NVMe spill file path for gist wells.
+    pub fn set_gist_spill_path(&mut self, path: Option<PathBuf>) {
+        self.gist_spill_path = path;
+    }
+
+    pub fn gist_spill_path(&self) -> Option<&Path> {
+        self.gist_spill_path.as_deref()
+    }
+
+    pub fn is_gist_spilled(&self) -> bool {
+        self.gist_spilled
+    }
+
+    pub fn gist_spill_bytes(&self) -> u64 {
+        self.gist_spill_bytes
+    }
+
+    /// Spills all per-head gist wells to `path` on NVMe and releases host RAM for wells + Gram caches.
+    pub fn spill_gist_to_nvme(&mut self, path: &Path) -> io::Result<u64> {
+        if self.gist_spilled {
+            if self.gist_spill_path.as_deref() == Some(path) {
+                return Ok(self.gist_spill_bytes);
+            }
+            self.load_gist_from_nvme()?;
+        }
+        let tuples: Vec<(&[Well], u64, u64, u64)> =
+            self.heads.iter().map(HeadField::spill_tuple).collect();
+        let bytes = save_gist_pools(path, self.cfg.head_dim, &tuples)?;
+        for head in &mut self.heads {
+            head.release_gist_ram();
+        }
+        self.gist_spill_path = Some(path.to_path_buf());
+        self.gist_spilled = true;
+        self.gist_spill_bytes = bytes;
+        Ok(bytes)
+    }
+
+    /// Reloads gist wells from NVMe into host RAM when currently spilled. No-op if already resident.
+    pub fn load_gist_from_nvme(&mut self) -> io::Result<()> {
+        if !self.gist_spilled {
+            return Ok(());
+        }
+        let path = self.gist_spill_path.as_deref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "gist spill path not configured")
+        })?;
+        let snaps = load_gist_pools(path, self.cfg.head_dim, self.heads.len())?;
+        for (head, snap) in self.heads.iter_mut().zip(snaps) {
+            head.restore_gist_wells(snap);
+        }
+        self.gist_spilled = false;
+        Ok(())
+    }
+
+    /// Ensures gist wells are resident in host RAM (reloading from NVMe if spilled).
+    pub fn ensure_gist_resident(&mut self) -> io::Result<()> {
+        self.load_gist_from_nvme()
     }
 
     pub fn config(&self) -> &NarmerConfig {
@@ -1477,6 +1632,9 @@ impl SemanticField {
     /// `k_post` and `v` are laid out `[num_global_layers * num_kv_heads * head_dim]`.
     #[allow(clippy::too_many_arguments)]
     pub fn push_token(&mut self, k_post: &[f32], v: &[f32], stored_pos: f32, token_id: u32) {
+        if self.gist_spilled {
+            let _ = self.load_gist_from_nvme();
+        }
         let d = self.cfg.head_dim;
         let true_pos = self.true_len;
         let is_sink = self.sink_tokens.contains(&token_id);
@@ -1513,6 +1671,9 @@ impl SemanticField {
         debug_assert_eq!(stored_positions.len(), count);
         if count == 0 {
             return;
+        }
+        if self.gist_spilled {
+            let _ = self.load_gist_from_nvme();
         }
         let d = self.cfg.head_dim;
         let base_true_pos = self.true_len;
@@ -1580,6 +1741,9 @@ impl SemanticField {
         debug_assert_eq!(stored_positions.len(), count);
         if count == 0 {
             return;
+        }
+        if self.gist_spilled {
+            let _ = self.load_gist_from_nvme();
         }
         let d = self.cfg.head_dim;
         let kv_heads = self.cfg.num_kv_heads;
@@ -1720,6 +1884,9 @@ impl SemanticField {
 
     /// Drains pending `[bridge]` tokens into `[wells]` across all heads without CPU merge.
     pub fn drain_bridges_unmerged(&mut self) {
+        if self.gist_spilled {
+            let _ = self.load_gist_from_nvme();
+        }
         if self.heads.len() > 1 && self.heads.iter().any(|h| !h.bridge.is_empty()) {
             let cfg = &self.cfg;
             let rope = &self.rope;
@@ -1747,6 +1914,9 @@ impl SemanticField {
         &mut self.heads
     }
     pub fn flush_bridges(&mut self) {
+        if self.gist_spilled {
+            let _ = self.load_gist_from_nvme();
+        }
         if self.heads.len() > 1 && self.heads.iter().any(|h| !h.bridge.is_empty()) {
             let cfg = &self.cfg;
             let rope = &self.rope;
@@ -1774,7 +1944,13 @@ impl SemanticField {
     }
 
     /// Injects one rehydrated token across all `(layer, kv_head)` slices.
-    pub fn push_recalled_token(&mut self, k_post: &[f32], v: &[f32], rehydrate_pos: f32, true_pos: u64) {
+    pub fn push_recalled_token(
+        &mut self,
+        k_post: &[f32],
+        v: &[f32],
+        rehydrate_pos: f32,
+        true_pos: u64,
+    ) {
         let d = self.cfg.head_dim;
         let cap = self.cfg.recalled_cap;
         for (h_idx, head) in self.heads.iter_mut().enumerate() {
@@ -1885,6 +2061,9 @@ impl SemanticField {
 
     /// Reports per-gist-slot attention weights for `(layer, kv_head)` to maintain read protection.
     pub fn record_attention_mass(&mut self, layer: usize, kv_head: usize, gist_weights: &[f32]) {
+        if self.gist_spilled {
+            let _ = self.load_gist_from_nvme();
+        }
         let step = self.true_len;
         let i = self.idx(layer, kv_head);
         self.heads[i].record_attention_mass(gist_weights, step, &self.cfg);
@@ -1897,7 +2076,10 @@ impl SemanticField {
 
     /// Total resident FP16-equivalent memory across all managed global layers and heads.
     pub fn resident_bytes_fp16_equiv(&self) -> usize {
-        self.heads.iter().map(HeadField::resident_bytes_fp16_equiv).sum()
+        self.heads
+            .iter()
+            .map(HeadField::resident_bytes_fp16_equiv)
+            .sum()
     }
 
     /// Total merges performed across all heads.

@@ -13,7 +13,8 @@ pub use gate::{
     split_statements,
 };
 pub use recall::{
-    RehydrateJob, fuse_rerank_scores, pack_reranked_jobs, select_candidates_for_rerank,
-    select_for_recall, select_for_recall_hybrid, select_for_recall_multi_query,
+    DenseScorer, RehydrateJob, fuse_rerank_scores, pack_reranked_jobs,
+    select_candidates_for_rerank, select_candidates_with_scorer, select_for_recall,
+    select_for_recall_hybrid, select_for_recall_multi_query,
 };
 pub use store::{OrbitalRecord, OrbitalStore, RecordMeta, RecordPayload};

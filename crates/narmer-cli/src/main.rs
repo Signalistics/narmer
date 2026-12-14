@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use narmer_core::{
     NarmerConfig, NarmerSession, OperatingMode, RehydrateJob, RehydratedToken, Rehydrator,
+    ResidencyTier,
 };
 
 struct SyntheticRehydrator {
@@ -41,6 +42,8 @@ fn main() {
     let mut layers: usize = 3;
     let mut head_dim: usize = 128;
     let mut gist_cap: usize = 128;
+    let mut gist_residency = ResidencyTier::Sysmem;
+    let mut orbital_residency = ResidencyTier::Nvme;
 
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
@@ -62,11 +65,25 @@ fn main() {
                 gist_cap = args[i + 1].parse().expect("valid --gist-cap");
                 i += 2;
             }
+            "--gist-residency" if i + 1 < args.len() => {
+                gist_residency =
+                    ResidencyTier::parse(&args[i + 1]).expect("valid --gist-residency");
+                i += 2;
+            }
+            "--orbital-residency" if i + 1 < args.len() => {
+                orbital_residency =
+                    ResidencyTier::parse(&args[i + 1]).expect("valid --orbital-residency");
+                i += 2;
+            }
             _ => i += 1,
         }
     }
 
-    println!("narmer-bench: tokens={tokens}, global_layers={layers}, head_dim={head_dim}, gist_cap={gist_cap}");
+    println!(
+        "narmer-bench: tokens={tokens}, global_layers={layers}, head_dim={head_dim}, gist_cap={gist_cap}, gist={}, orbital={}",
+        gist_residency.as_str(),
+        orbital_residency.as_str()
+    );
     println!("---------------------------------------------------------------------");
 
     for (label, mode) in [
@@ -87,11 +104,19 @@ fn main() {
             bridge_cap: 32,
             window_cap: 128,
             orbital_ram_budget_bytes: 32 * 1024,
+            gist_residency,
+            orbital_residency,
             ..NarmerConfig::default()
         };
 
         let spill = std::env::temp_dir().join(format!("narmer_bench_{}.bin", mode as u32));
-        let mut session = NarmerSession::new(cfg.clone(), Some(&spill)).expect("session init");
+        let spill_opt =
+            if gist_residency == ResidencyTier::Nvme || orbital_residency == ResidencyTier::Nvme {
+                Some(spill.as_path())
+            } else {
+                None
+            };
+        let mut session = NarmerSession::new(cfg.clone(), spill_opt).expect("session init");
         let kv_len = cfg.num_global_layers * cfg.num_kv_heads * cfg.head_dim;
 
         let mut k = vec![0.0_f32; kv_len];
@@ -142,6 +167,7 @@ fn main() {
                 Some(&mut reh),
             )
             .expect("begin turn");
+        session.ensure_gist_resident().expect("reload gist");
         let frame = session.materialize_head(0, 0);
         let st = session.stats();
 
@@ -149,7 +175,7 @@ fn main() {
         let tok_s = tokens as f64 / elapsed.as_secs_f64().max(1e-6);
 
         println!(
-            "{label} | {:7.0} tok/s | field={:6.1} KB (fullKV={:6.1} MB) | merges={:6} | frame_qpos={:5.0} | recalled_recs={} ({} toks) | disk={} B",
+            "{label} | {:7.0} tok/s | field={:6.1} KB (fullKV={:6.1} MB) | merges={:6} | frame_qpos={:5.0} | recalled_recs={} ({} toks) | disk={} B | gist_spill={} B",
             tok_s,
             st.field_resident_bytes_fp16 as f64 / 1024.0,
             full_kv_bytes as f64 / (1024.0 * 1024.0),
@@ -157,9 +183,13 @@ fn main() {
             frame.plan.query_pos,
             prep.recalled_jobs.len(),
             prep.rehydrated_tokens,
-            st.orbital_disk_bytes
+            st.orbital_disk_bytes,
+            st.gist_spill_bytes
         );
 
         let _ = std::fs::remove_file(&spill);
+        let mut gist_file = spill.into_os_string();
+        gist_file.push(".gist");
+        let _ = std::fs::remove_file(gist_file);
     }
 }

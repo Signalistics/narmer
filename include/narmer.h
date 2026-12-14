@@ -35,6 +35,12 @@ typedef enum NmRopeLayout {
     NM_ROPE_PROPORTIONAL_HALF = 2,
 } NmRopeLayout;
 
+typedef enum NmResidencyTier {
+    NM_RESIDENCY_GPU = 0,
+    NM_RESIDENCY_SYSMEM = 1,
+    NM_RESIDENCY_NVME = 2,
+} NmResidencyTier;
+
 typedef enum NmSlotKind {
     NM_SLOT_ANCHOR = 0,
     NM_SLOT_GIST = 1,
@@ -84,6 +90,9 @@ typedef struct NmConfig {
     size_t recall_max_records;
     size_t long_doc_min_tokens;
     size_t freq_sketch_capacity;
+
+    uint32_t gist_residency;
+    uint32_t orbital_residency;
 } NmConfig;
 
 typedef struct NmFrameMeta {
@@ -108,6 +117,8 @@ typedef struct NmStats {
     uint64_t true_len;
     uint64_t turns;
     size_t field_resident_bytes_fp16;
+    uint64_t gist_spill_bytes;
+    bool gist_spilled;
     size_t orbital_ram_bytes;
     size_t orbital_hot_payload_bytes;
     uint64_t orbital_disk_bytes;
@@ -206,6 +217,9 @@ NmStatus nm_session_record_attention_mass(
     const float* gist_weights,
     size_t count
 );
+
+NmStatus nm_session_spill_gist(NmSession* session, uint64_t* out_bytes);
+NmStatus nm_session_ensure_gist_resident(NmSession* session);
 
 NmStatus nm_session_stats(const NmSession* session, NmStats* out);
 
