@@ -136,8 +136,8 @@ impl RopeTable {
                 }
             }
             RopeLayout::Interleaved => {
-                for k in 0..half {
-                    let angle = pos * self.inv_freq[k];
+                for (k, &inv_f) in self.inv_freq.iter().enumerate().take(half) {
+                    let angle = pos * inv_f;
                     let (sin_a, cos_a) = angle.sin_cos();
                     let i0 = 2 * k;
                     let x0 = src[i0];
@@ -169,8 +169,8 @@ impl RopeTable {
                 }
             }
             RopeLayout::Interleaved => {
-                for k in 0..half {
-                    let angle = pos * self.inv_freq[k];
+                for (k, &inv_f) in self.inv_freq.iter().enumerate().take(half) {
+                    let angle = pos * inv_f;
                     let (sin_a, cos_a) = angle.sin_cos();
                     let i0 = 2 * k;
                     let x0 = vec[i0];

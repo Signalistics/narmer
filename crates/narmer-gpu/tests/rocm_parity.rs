@@ -1,10 +1,15 @@
 #![cfg(feature = "rocm")]
+#![allow(clippy::needless_range_loop)]
+
+use std::ptr;
 
 use narmer_core::{NarmerConfig, RopeLayout, RopeTable};
 use narmer_gpu::hip::{
-    HipBuf, NmPairResult, launch_inv_rope_bridge, launch_inv_rope_bridge_batched,
-    launch_materialize_frame, launch_materialize_frame_batched, launch_merge_to_budget,
-    launch_merge_to_budget_batched,
+    HipBuf, NmPairResult, device_synchronize, launch_inv_rope_bridge,
+    launch_inv_rope_bridge_batched, launch_inv_rope_bridge_batched_on_stream,
+    launch_materialize_frame, launch_materialize_frame_batched,
+    launch_materialize_frame_batched_on_stream, launch_merge_to_budget,
+    launch_merge_to_budget_batched, launch_merge_to_budget_batched_on_stream,
 };
 
 #[test]
@@ -622,4 +627,112 @@ fn rocm_high_pos_sincosf_and_all_tied_keys_parity() {
         );
     }
     eprintln!("ROCm high-pos sincosf (max_err={max_high_pos_err:.2e}) + all-tied 20-head parity PASS");
+}
+
+#[test]
+fn rocm_batched_async_on_stream_pipeline_parity() {
+    let num_heads = 4usize;
+    let n_start = 96usize;
+    let target_cap = 64usize;
+    let cfg = NarmerConfig {
+        head_dim: 128,
+        rotary_dim: 64,
+        rope_layout: RopeLayout::RotateHalf,
+        gist_cap: target_cap,
+        ..NarmerConfig::default()
+    };
+    let rope = RopeTable::new(
+        cfg.head_dim,
+        cfg.rotary_dim,
+        cfg.rope_layout,
+        cfg.rope_theta,
+        cfg.rope_scale,
+        None,
+    );
+    let stored_pos: Vec<f32> = (0..n_start).map(|i| 100.0 + i as f32).collect();
+    let mut k_post = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut v_init = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    for h in 0..num_heads {
+        for i in 0..n_start {
+            let off = (h * n_start + i) * cfg.head_dim;
+            for d in 0..cfg.head_dim {
+                k_post[off + d] = ((h + i) as f32 * 0.13 + d as f32 * 0.029).sin();
+                v_init[off + d] = ((h + i) as f32 * 0.11 + d as f32 * 0.017).cos();
+            }
+        }
+    }
+    let d_kp = HipBuf::from_slice(&k_post).unwrap();
+    let d_pos = HipBuf::from_slice(&stored_pos).unwrap();
+    let d_inv = HipBuf::from_slice(rope.inv_freq()).unwrap();
+    let mut d_pre = HipBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_kn = HipBuf::<f32>::alloc(num_heads * n_start).unwrap();
+    let mut d_v = HipBuf::from_slice(&v_init).unwrap();
+    let mut d_m = HipBuf::from_slice(&vec![1.0_f32; num_heads * n_start]).unwrap();
+    let mut d_tp = HipBuf::from_slice(&vec![1.0_f64; num_heads * n_start]).unwrap();
+    let mut d_r = HipBuf::from_slice(&vec![0.0_f32; num_heads * n_start]).unwrap();
+    let mut d_t = HipBuf::from_slice(&vec![0_u16; num_heads * n_start]).unwrap();
+    let mut d_rb = HipBuf::<NmPairResult>::alloc(num_heads * n_start).unwrap();
+    let mut d_gb = HipBuf::<NmPairResult>::alloc(num_heads).unwrap();
+    let mut d_kf = HipBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_vf = HipBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_bf = HipBuf::<f32>::alloc(num_heads * n_start).unwrap();
+
+    // Chain all 3 batched stages asynchronously on the stream with a single final device_synchronize.
+    unsafe {
+        launch_inv_rope_bridge_batched_on_stream(
+            &d_kp,
+            &d_pos,
+            &d_inv,
+            &mut d_pre,
+            &mut d_kn,
+            num_heads,
+            n_start,
+            0,
+            &cfg,
+            ptr::null_mut(),
+        )
+        .expect("async inv_rope");
+        launch_merge_to_budget_batched_on_stream(
+            &mut d_pre,
+            &mut d_v,
+            &mut d_kn,
+            &mut d_m,
+            &mut d_tp,
+            &mut d_r,
+            &mut d_t,
+            &mut d_rb,
+            &mut d_gb,
+            num_heads,
+            n_start,
+            target_cap,
+            &cfg,
+            None,
+            ptr::null_mut(),
+        )
+        .expect("async merge");
+        launch_materialize_frame_batched_on_stream(
+            &d_pre,
+            &d_v,
+            &d_pos,
+            &d_m,
+            &d_inv,
+            &mut d_kf,
+            &mut d_vf,
+            &mut d_bf,
+            num_heads,
+            n_start,
+            0,
+            &cfg,
+            ptr::null_mut(),
+        )
+        .expect("async materialize");
+    }
+    device_synchronize().expect("device_synchronize");
+
+    let mut h_m = vec![0.0_f32; num_heads * n_start];
+    d_m.download(&mut h_m).unwrap();
+    for h in 0..num_heads {
+        let sum: f32 = h_m[h * n_start..h * n_start + target_cap].iter().sum();
+        assert!((sum - n_start as f32).abs() < 1e-3);
+    }
 }

@@ -1,4 +1,5 @@
 #![cfg(feature = "cuda")]
+#![allow(clippy::needless_range_loop)]
 
 use narmer_core::{NarmerConfig, RopeLayout, RopeTable};
 use narmer_gpu::cuda::{

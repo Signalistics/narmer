@@ -155,7 +155,7 @@ impl<T> HipBuf<T> {
         if src.is_empty() {
             return Ok(());
         }
-        let bytes = src.len() * std::mem::size_of::<T>();
+        let bytes = std::mem::size_of_val(src);
         let rc = unsafe {
             hipMemcpy(
                 self.ptr.cast::<c_void>(),
@@ -172,7 +172,7 @@ impl<T> HipBuf<T> {
         if dst.is_empty() {
             return Ok(());
         }
-        let bytes = dst.len() * std::mem::size_of::<T>();
+        let bytes = std::mem::size_of_val(dst);
         let rc = unsafe {
             hipMemcpy(
                 dst.as_mut_ptr().cast::<c_void>(),
@@ -203,9 +203,19 @@ impl<T> Drop for HipBuf<T> {
     }
 }
 
-/// Runs `nm_inv_rope_bridge` on GPU for `batch_count` flushed bridge keys.
+/// Synchronizes the active HIP device.
+pub fn device_synchronize() -> Result<(), i32> {
+    let sync = unsafe { hipDeviceSynchronize() };
+    if sync != 0 { Err(sync) } else { Ok(()) }
+}
+
+/// Enqueues `nm_inv_rope_bridge` on `stream` without host synchronization.
+///
+/// # Safety
+/// `stream` must be null (default stream) or a valid `hipStream_t` handle, and all passed
+/// buffers must remain live until `stream` completes.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_inv_rope_bridge(
+pub unsafe fn launch_inv_rope_bridge_on_stream(
     k_post: &HipBuf<f32>,
     stored_pos: &HipBuf<f32>,
     inv_freq: &HipBuf<f32>,
@@ -213,6 +223,7 @@ pub fn launch_inv_rope_bridge(
     k_norm_out: &mut HipBuf<f32>,
     batch_count: usize,
     cfg: &NarmerConfig,
+    stream: *mut c_void,
 ) -> Result<(), i32> {
     let rc = unsafe {
         nm_hip_launch_inv_rope_bridge(
@@ -225,19 +236,45 @@ pub fn launch_inv_rope_bridge(
             cfg.head_dim as u32,
             cfg.rotary_dim as u32,
             cfg.rope_layout as u32,
-            ptr::null_mut(),
+            stream,
         )
     };
-    if rc != 0 {
-        return Err(rc);
-    }
-    let sync = unsafe { hipDeviceSynchronize() };
-    if sync != 0 { Err(sync) } else { Ok(()) }
+    if rc != 0 { Err(rc) } else { Ok(()) }
 }
 
-/// Runs `n_start -> target_cap` asynchronous merge steps entirely on GPU with zero host sync.
+/// Runs `nm_inv_rope_bridge` on GPU for `batch_count` flushed bridge keys.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_merge_to_budget(
+pub fn launch_inv_rope_bridge(
+    k_post: &HipBuf<f32>,
+    stored_pos: &HipBuf<f32>,
+    inv_freq: &HipBuf<f32>,
+    k_pre_out: &mut HipBuf<f32>,
+    k_norm_out: &mut HipBuf<f32>,
+    batch_count: usize,
+    cfg: &NarmerConfig,
+) -> Result<(), i32> {
+    unsafe {
+        launch_inv_rope_bridge_on_stream(
+            k_post,
+            stored_pos,
+            inv_freq,
+            k_pre_out,
+            k_norm_out,
+            batch_count,
+            cfg,
+            ptr::null_mut(),
+        )?;
+    }
+    device_synchronize()
+}
+
+/// Enqueues `n_start -> target_cap` compaction on `stream` without host synchronization.
+///
+/// # Safety
+/// `stream` must be null (default stream) or a valid `hipStream_t` handle, and all passed
+/// buffers must remain live until `stream` completes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_merge_to_budget_on_stream(
     k_pre: &mut HipBuf<f32>,
     v_gist: &mut HipBuf<f32>,
     k_norm: &mut HipBuf<f32>,
@@ -251,6 +288,7 @@ pub fn launch_merge_to_budget(
     target_cap: usize,
     cfg: &NarmerConfig,
     focus_topic: Option<u16>,
+    stream: *mut c_void,
 ) -> Result<(), i32> {
     let params = NmMergeParams::from_config(cfg, focus_topic);
     let rc = unsafe {
@@ -268,19 +306,57 @@ pub fn launch_merge_to_budget(
             target_cap as u32,
             cfg.head_dim as u32,
             params,
-            ptr::null_mut(),
+            stream,
         )
     };
-    if rc != 0 {
-        return Err(rc);
-    }
-    let sync = unsafe { hipDeviceSynchronize() };
-    if sync != 0 { Err(sync) } else { Ok(()) }
+    if rc != 0 { Err(rc) } else { Ok(()) }
 }
 
-/// Runs `nm_materialize_frame_rope` on GPU producing rotated `(K_frame, V_frame)` and `attn_bias`.
+/// Runs `n_start -> target_cap` merge steps on GPU and synchronizes the device.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_materialize_frame(
+pub fn launch_merge_to_budget(
+    k_pre: &mut HipBuf<f32>,
+    v_gist: &mut HipBuf<f32>,
+    k_norm: &mut HipBuf<f32>,
+    mass: &mut HipBuf<f32>,
+    true_pos: &mut HipBuf<f64>,
+    read_ema: &mut HipBuf<f32>,
+    topics: &mut HipBuf<u16>,
+    row_best: &mut HipBuf<NmPairResult>,
+    global_best: &mut HipBuf<NmPairResult>,
+    n_start: usize,
+    target_cap: usize,
+    cfg: &NarmerConfig,
+    focus_topic: Option<u16>,
+) -> Result<(), i32> {
+    unsafe {
+        launch_merge_to_budget_on_stream(
+            k_pre,
+            v_gist,
+            k_norm,
+            mass,
+            true_pos,
+            read_ema,
+            topics,
+            row_best,
+            global_best,
+            n_start,
+            target_cap,
+            cfg,
+            focus_topic,
+            ptr::null_mut(),
+        )?;
+    }
+    device_synchronize()
+}
+
+/// Enqueues `nm_materialize_frame_rope` on `stream` without host synchronization.
+///
+/// # Safety
+/// `stream` must be null (default stream) or a valid `hipStream_t` handle, and all passed
+/// buffers must remain live until `stream` completes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_materialize_frame_on_stream(
     k_src: &HipBuf<f32>,
     v_src: &HipBuf<f32>,
     delta_pos: &HipBuf<f32>,
@@ -291,6 +367,7 @@ pub fn launch_materialize_frame(
     attn_bias_out: &mut HipBuf<f32>,
     n_slots: usize,
     cfg: &NarmerConfig,
+    stream: *mut c_void,
 ) -> Result<(), i32> {
     let rc = unsafe {
         nm_hip_launch_materialize_frame(
@@ -307,14 +384,79 @@ pub fn launch_materialize_frame(
             cfg.rotary_dim as u32,
             cfg.rope_layout as u32,
             cfg.mass_bias_alpha,
-            ptr::null_mut(),
+            stream,
         )
     };
-    if rc != 0 {
-        return Err(rc);
+    if rc != 0 { Err(rc) } else { Ok(()) }
+}
+
+/// Runs `nm_materialize_frame_rope` on GPU producing rotated `(K_frame, V_frame)` and `attn_bias`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_materialize_frame(
+    k_src: &HipBuf<f32>,
+    v_src: &HipBuf<f32>,
+    delta_pos: &HipBuf<f32>,
+    slot_mass: &HipBuf<f32>,
+    inv_freq: &HipBuf<f32>,
+    k_frame_out: &mut HipBuf<f32>,
+    v_frame_out: &mut HipBuf<f32>,
+    attn_bias_out: &mut HipBuf<f32>,
+    n_slots: usize,
+    cfg: &NarmerConfig,
+) -> Result<(), i32> {
+    unsafe {
+        launch_materialize_frame_on_stream(
+            k_src,
+            v_src,
+            delta_pos,
+            slot_mass,
+            inv_freq,
+            k_frame_out,
+            v_frame_out,
+            attn_bias_out,
+            n_slots,
+            cfg,
+            ptr::null_mut(),
+        )?;
     }
-    let sync = unsafe { hipDeviceSynchronize() };
-    if sync != 0 { Err(sync) } else { Ok(()) }
+    device_synchronize()
+}
+
+/// Enqueues batched multi-head `nm_inv_rope_bridge_batched` on `stream` without host sync.
+///
+/// # Safety
+/// `stream` must be null (default stream) or a valid `hipStream_t` handle, and all passed
+/// buffers must remain live until `stream` completes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_inv_rope_bridge_batched_on_stream(
+    k_post: &HipBuf<f32>,
+    stored_pos: &HipBuf<f32>,
+    inv_freq: &HipBuf<f32>,
+    k_pre_out: &mut HipBuf<f32>,
+    k_norm_out: &mut HipBuf<f32>,
+    num_heads: usize,
+    batch_count: usize,
+    pos_stride: usize,
+    cfg: &NarmerConfig,
+    stream: *mut c_void,
+) -> Result<(), i32> {
+    let rc = unsafe {
+        nm_hip_launch_inv_rope_bridge_batched(
+            k_post.as_ptr(),
+            stored_pos.as_ptr(),
+            inv_freq.as_ptr(),
+            k_pre_out.as_mut_ptr(),
+            k_norm_out.as_mut_ptr(),
+            num_heads as u32,
+            batch_count as u32,
+            pos_stride as u32,
+            cfg.head_dim as u32,
+            cfg.rotary_dim as u32,
+            cfg.rope_layout as u32,
+            stream,
+        )
+    };
+    if rc != 0 { Err(rc) } else { Ok(()) }
 }
 
 /// Runs batched multi-head `nm_inv_rope_bridge_batched` across `num_heads` heads in one launch.
@@ -332,27 +474,67 @@ pub fn launch_inv_rope_bridge_batched(
     pos_stride: usize,
     cfg: &NarmerConfig,
 ) -> Result<(), i32> {
-    let rc = unsafe {
-        nm_hip_launch_inv_rope_bridge_batched(
-            k_post.as_ptr(),
-            stored_pos.as_ptr(),
-            inv_freq.as_ptr(),
-            k_pre_out.as_mut_ptr(),
-            k_norm_out.as_mut_ptr(),
-            num_heads as u32,
-            batch_count as u32,
-            pos_stride as u32,
-            cfg.head_dim as u32,
-            cfg.rotary_dim as u32,
-            cfg.rope_layout as u32,
+    unsafe {
+        launch_inv_rope_bridge_batched_on_stream(
+            k_post,
+            stored_pos,
+            inv_freq,
+            k_pre_out,
+            k_norm_out,
+            num_heads,
+            batch_count,
+            pos_stride,
+            cfg,
             ptr::null_mut(),
+        )?;
+    }
+    device_synchronize()
+}
+
+/// Enqueues batched multi-head compaction on `stream` without host synchronization.
+///
+/// # Safety
+/// `stream` must be null (default stream) or a valid `hipStream_t` handle, and all passed
+/// buffers must remain live until `stream` completes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_merge_to_budget_batched_on_stream(
+    k_pre: &mut HipBuf<f32>,
+    v_gist: &mut HipBuf<f32>,
+    k_norm: &mut HipBuf<f32>,
+    mass: &mut HipBuf<f32>,
+    true_pos: &mut HipBuf<f64>,
+    read_ema: &mut HipBuf<f32>,
+    topics: &mut HipBuf<u16>,
+    row_best: &mut HipBuf<NmPairResult>,
+    global_best: &mut HipBuf<NmPairResult>,
+    num_heads: usize,
+    n_start: usize,
+    target_cap: usize,
+    cfg: &NarmerConfig,
+    focus_topic: Option<u16>,
+    stream: *mut c_void,
+) -> Result<(), i32> {
+    let params = NmMergeParams::from_config(cfg, focus_topic);
+    let rc = unsafe {
+        nm_hip_launch_merge_to_budget_batched(
+            k_pre.as_mut_ptr(),
+            v_gist.as_mut_ptr(),
+            k_norm.as_mut_ptr(),
+            mass.as_mut_ptr(),
+            true_pos.as_mut_ptr(),
+            read_ema.as_mut_ptr(),
+            topics.as_mut_ptr(),
+            row_best.as_mut_ptr(),
+            global_best.as_mut_ptr(),
+            num_heads as u32,
+            n_start as u32,
+            target_cap as u32,
+            cfg.head_dim as u32,
+            params,
+            stream,
         )
     };
-    if rc != 0 {
-        return Err(rc);
-    }
-    let sync = unsafe { hipDeviceSynchronize() };
-    if sync != 0 { Err(sync) } else { Ok(()) }
+    if rc != 0 { Err(rc) } else { Ok(()) }
 }
 
 /// Runs batched multi-head `n_start -> target_cap` compaction across `num_heads` heads in parallel.
@@ -373,31 +555,70 @@ pub fn launch_merge_to_budget_batched(
     cfg: &NarmerConfig,
     focus_topic: Option<u16>,
 ) -> Result<(), i32> {
-    let params = NmMergeParams::from_config(cfg, focus_topic);
-    let rc = unsafe {
-        nm_hip_launch_merge_to_budget_batched(
-            k_pre.as_mut_ptr(),
-            v_gist.as_mut_ptr(),
-            k_norm.as_mut_ptr(),
-            mass.as_mut_ptr(),
-            true_pos.as_mut_ptr(),
-            read_ema.as_mut_ptr(),
-            topics.as_mut_ptr(),
-            row_best.as_mut_ptr(),
-            global_best.as_mut_ptr(),
-            num_heads as u32,
-            n_start as u32,
-            target_cap as u32,
-            cfg.head_dim as u32,
-            params,
+    unsafe {
+        launch_merge_to_budget_batched_on_stream(
+            k_pre,
+            v_gist,
+            k_norm,
+            mass,
+            true_pos,
+            read_ema,
+            topics,
+            row_best,
+            global_best,
+            num_heads,
+            n_start,
+            target_cap,
+            cfg,
+            focus_topic,
             ptr::null_mut(),
+        )?;
+    }
+    device_synchronize()
+}
+
+/// Enqueues batched multi-head `nm_materialize_frame_rope_batched` on `stream` without host sync.
+///
+/// # Safety
+/// `stream` must be null (default stream) or a valid `hipStream_t` handle, and all passed
+/// buffers must remain live until `stream` completes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_materialize_frame_batched_on_stream(
+    k_src: &HipBuf<f32>,
+    v_src: &HipBuf<f32>,
+    delta_pos: &HipBuf<f32>,
+    slot_mass: &HipBuf<f32>,
+    inv_freq: &HipBuf<f32>,
+    k_frame_out: &mut HipBuf<f32>,
+    v_frame_out: &mut HipBuf<f32>,
+    attn_bias_out: &mut HipBuf<f32>,
+    num_heads: usize,
+    n_slots: usize,
+    delta_stride: usize,
+    cfg: &NarmerConfig,
+    stream: *mut c_void,
+) -> Result<(), i32> {
+    let rc = unsafe {
+        nm_hip_launch_materialize_frame_batched(
+            k_src.as_ptr(),
+            v_src.as_ptr(),
+            delta_pos.as_ptr(),
+            slot_mass.as_ptr(),
+            inv_freq.as_ptr(),
+            k_frame_out.as_mut_ptr(),
+            v_frame_out.as_mut_ptr(),
+            attn_bias_out.as_mut_ptr(),
+            num_heads as u32,
+            n_slots as u32,
+            delta_stride as u32,
+            cfg.head_dim as u32,
+            cfg.rotary_dim as u32,
+            cfg.rope_layout as u32,
+            cfg.mass_bias_alpha,
+            stream,
         )
     };
-    if rc != 0 {
-        return Err(rc);
-    }
-    let sync = unsafe { hipDeviceSynchronize() };
-    if sync != 0 { Err(sync) } else { Ok(()) }
+    if rc != 0 { Err(rc) } else { Ok(()) }
 }
 
 /// Runs batched multi-head `nm_materialize_frame_rope_batched` across `num_heads` heads in one launch.
@@ -417,29 +638,22 @@ pub fn launch_materialize_frame_batched(
     delta_stride: usize,
     cfg: &NarmerConfig,
 ) -> Result<(), i32> {
-    let rc = unsafe {
-        nm_hip_launch_materialize_frame_batched(
-            k_src.as_ptr(),
-            v_src.as_ptr(),
-            delta_pos.as_ptr(),
-            slot_mass.as_ptr(),
-            inv_freq.as_ptr(),
-            k_frame_out.as_mut_ptr(),
-            v_frame_out.as_mut_ptr(),
-            attn_bias_out.as_mut_ptr(),
-            num_heads as u32,
-            n_slots as u32,
-            delta_stride as u32,
-            cfg.head_dim as u32,
-            cfg.rotary_dim as u32,
-            cfg.rope_layout as u32,
-            cfg.mass_bias_alpha,
+    unsafe {
+        launch_materialize_frame_batched_on_stream(
+            k_src,
+            v_src,
+            delta_pos,
+            slot_mass,
+            inv_freq,
+            k_frame_out,
+            v_frame_out,
+            attn_bias_out,
+            num_heads,
+            n_slots,
+            delta_stride,
+            cfg,
             ptr::null_mut(),
-        )
-    };
-    if rc != 0 {
-        return Err(rc);
+        )?;
     }
-    let sync = unsafe { hipDeviceSynchronize() };
-    if sync != 0 { Err(sync) } else { Ok(()) }
+    device_synchronize()
 }
