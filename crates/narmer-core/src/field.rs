@@ -353,31 +353,67 @@ impl HeadField {
     }
 
     /// Merges lowest-cost pairs until `self.wells.len() <= cfg.gist_cap`,
-    /// using the persistent incremental cosine-distance cache (`O(N * D)` per merge).
+    /// using the persistent incremental cosine-distance cache and an exact
+    /// per-row minimum cache (`O(N)` per merge instead of `O(N^2)`).
     fn merge_to_budget(&mut self, cfg: &NarmerConfig) {
+        if self.wells.len() <= cfg.gist_cap {
+            return;
+        }
         let focus_topic = self.codebook.active_focus_topic();
         let s = self.dist_stride;
+        let n_init = self.wells.len();
+
+        let mut row_best_cost = vec![f32::INFINITY; n_init];
+        let mut row_best_j = vec![0usize; n_init];
+
+        let compute_row = |i: usize,
+                           n: usize,
+                           wells: &[Well],
+                           dist_cache: &[f32],
+                           row_best_cost: &mut [f32],
+                           row_best_j: &mut [usize]| {
+            let mut bc = f32::INFINITY;
+            let mut bj = i + 1;
+            if i + 1 < n {
+                let wi = &wells[i];
+                let row = &dist_cache[i * s..i * s + n];
+                let i_focus = focus_topic == Some(wi.topic_id);
+                for j in (i + 1)..n {
+                    let wj = &wells[j];
+                    let cost = merge_cost_from_dist(row[j], wi, wj, focus_topic, i_focus, cfg);
+                    if cost < bc {
+                        bc = cost;
+                        bj = j;
+                    }
+                }
+            }
+            row_best_cost[i] = bc;
+            row_best_j[i] = bj;
+        };
+
+        for i in 0..n_init {
+            compute_row(
+                i,
+                n_init,
+                &self.wells,
+                &self.dist_cache,
+                &mut row_best_cost,
+                &mut row_best_j,
+            );
+        }
 
         while self.wells.len() > cfg.gist_cap {
             let n = self.wells.len();
             let mut best_i = 0usize;
-            let mut best_j = 1usize;
             let mut best_cost = f32::INFINITY;
-
-            for i in 0..n {
-                let wi = &self.wells[i];
-                let row = &self.dist_cache[i * s..i * s + n];
-                let i_focus = focus_topic == Some(wi.topic_id);
-                for j in (i + 1)..n {
-                    let wj = &self.wells[j];
-                    let cost = merge_cost_from_dist(row[j], wi, wj, focus_topic, i_focus, cfg);
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_i = i;
-                        best_j = j;
-                    }
+            for i in 0..(n - 1) {
+                let c = row_best_cost[i];
+                if c < best_cost {
+                    best_cost = c;
+                    best_i = i;
                 }
             }
+            let best_j = row_best_j[best_i];
 
             let last_idx = n - 1;
             let wj = self.wells.swap_remove(best_j);
@@ -387,6 +423,87 @@ impl HeadField {
             merge_wells_in_place(wi, &wj, cfg);
             self.recompute_dist_row(best_i);
             self.total_merges += 1;
+
+            let new_n = n - 1;
+            if new_n <= cfg.gist_cap {
+                break;
+            }
+
+            // Recompute the merged row `best_i` and the swapped-in row `best_j`.
+            compute_row(
+                best_i,
+                new_n,
+                &self.wells,
+                &self.dist_cache,
+                &mut row_best_cost,
+                &mut row_best_j,
+            );
+            if best_j < new_n {
+                compute_row(
+                    best_j,
+                    new_n,
+                    &self.wells,
+                    &self.dist_cache,
+                    &mut row_best_cost,
+                    &mut row_best_j,
+                );
+            }
+
+            // Incrementally update every other row `r < new_n`.
+            let w_bi = &self.wells[best_i];
+            let bi_focus = focus_topic == Some(w_bi.topic_id);
+            let has_bj = best_j < new_n;
+            let bj_focus = has_bj && focus_topic == Some(self.wells[best_j].topic_id);
+
+            for r in 0..new_n {
+                if r == best_i || r == best_j {
+                    continue;
+                }
+                let old_j = row_best_j[r];
+                if old_j == best_i || old_j == best_j || old_j == last_idx {
+                    compute_row(
+                        r,
+                        new_n,
+                        &self.wells,
+                        &self.dist_cache,
+                        &mut row_best_cost,
+                        &mut row_best_j,
+                    );
+                } else {
+                    let wr = &self.wells[r];
+                    let r_focus = focus_topic == Some(wr.topic_id);
+                    let row_off = r * s;
+                    if best_i > r {
+                        let c = merge_cost_from_dist(
+                            self.dist_cache[row_off + best_i],
+                            wr,
+                            w_bi,
+                            focus_topic,
+                            r_focus || bi_focus,
+                            cfg,
+                        );
+                        if c < row_best_cost[r] || (c == row_best_cost[r] && best_i < row_best_j[r]) {
+                            row_best_cost[r] = c;
+                            row_best_j[r] = best_i;
+                        }
+                    }
+                    if has_bj && best_j > r {
+                        let w_bj = &self.wells[best_j];
+                        let c = merge_cost_from_dist(
+                            self.dist_cache[row_off + best_j],
+                            wr,
+                            w_bj,
+                            focus_topic,
+                            r_focus || bj_focus,
+                            cfg,
+                        );
+                        if c < row_best_cost[r] || (c == row_best_cost[r] && best_j < row_best_j[r]) {
+                            row_best_cost[r] = c;
+                            row_best_j[r] = best_j;
+                        }
+                    }
+                }
+            }
         }
     }
 
