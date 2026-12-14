@@ -891,4 +891,229 @@ mod tests {
         // With char-aware budgeting (~172 est tokens each), only 1 fits inside recalled_cap=200.
         assert_eq!(hits.len(), 1);
     }
+
+    #[test]
+    fn okapi_bm25_prefers_concise_fact_over_verbose_boilerplate() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let cfg = NarmerConfig {
+            recall_max_records: 1,
+            recalled_cap: 512,
+            ..NarmerConfig::default()
+        };
+
+        let verbose = format!(
+            "Meeting notes about turbine calibration. {} General facility background.",
+            "routine inspection log entry ".repeat(60)
+        );
+        store.insert(
+            RecordPayload {
+                statement: verbose.clone(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(&verbose),
+            Vec::new(),
+            None,
+            100,
+            1,
+            1,
+            false,
+        );
+
+        let concise = "Turbine calibration limit is 4200 RPM.";
+        store.insert(
+            RecordPayload {
+                statement: concise.into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(concise),
+            Vec::new(),
+            None,
+            200,
+            1,
+            2,
+            false,
+        );
+
+        let hits = select_for_recall(
+            &mut store,
+            "turbine calibration",
+            None,
+            4000,
+            512,
+            5,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].statement.contains("4200 RPM"));
+    }
+
+    #[test]
+    fn mmr_diversity_replaces_near_duplicate_with_distinct_evidence() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let cfg = NarmerConfig {
+            recall_max_records: 2,
+            recalled_cap: 512,
+            recall_mmr_lambda: 0.70,
+            ..NarmerConfig::default()
+        };
+
+        // Two near-identical chunks along [0.80, 0.0, 0.60, 0.0] and one distinct chunk along
+        // [0.0, 0.80, 0.60, 0.0] (low inter-chunk similarity 0.36 vs duplicate similarity ~1.0).
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "Primary evidence A: rate limit is 100 req/s.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("Primary evidence A: rate limit is 100 req/s."),
+            Vec::new(),
+            None,
+            100,
+            1,
+            1,
+            false,
+            Some(&[0.80, 0.0, 0.60, 0.0]),
+        );
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "Overlapping duplicate A2: rate limit is 100 req/s.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("Overlapping duplicate A2: rate limit is 100 req/s."),
+            Vec::new(),
+            None,
+            150,
+            1,
+            2,
+            false,
+            Some(&[0.79, 0.0, 0.61, 0.0]),
+        );
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "Distinct evidence B: burst window resets every 60s.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("Distinct evidence B: burst window resets every 60s."),
+            Vec::new(),
+            None,
+            500,
+            1,
+            10,
+            false,
+            Some(&[0.0, 0.80, 0.60, 0.0]),
+        );
+
+        // Without MMR (lambda=1.0), both near-duplicate "rate limit" chunks fill the 2 slots.
+        let no_mmr_cfg = NarmerConfig {
+            recall_mmr_lambda: 1.0,
+            ..cfg.clone()
+        };
+        let dup_hits = select_for_recall_hybrid(
+            &mut store,
+            "rate limit policy",
+            None,
+            Some(&[0.65, 0.55, 0.52, 0.0]),
+            4000,
+            512,
+            5,
+            &no_mmr_cfg,
+        )
+        .unwrap();
+        assert_eq!(dup_hits.len(), 2);
+        assert!(dup_hits.iter().all(|h| h.statement.contains("rate limit")));
+
+        // With MMR (lambda=0.70), the second near-duplicate yields its slot to Distinct evidence B.
+        let hits = select_for_recall_hybrid(
+            &mut store,
+            "rate limit policy",
+            None,
+            Some(&[0.65, 0.55, 0.52, 0.0]),
+            4000,
+            512,
+            5,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|h| h.statement.contains("rate limit")));
+        assert!(hits.iter().any(|h| h.statement.contains("Distinct evidence B")));
+    }
+
+    #[test]
+    fn document_centroid_hubness_removal_surfaces_buried_needle() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let cfg = NarmerConfig {
+            recall_max_records: 3,
+            recalled_cap: 512,
+            ..NarmerConfig::default()
+        };
+
+        // 24 generic background prose chunks tightly clustered around the corpus mean [1, 0, 0, 0].
+        for i in 0..24u64 {
+            let s = format!("Generic story paragraph #{i} describing the afternoon weather.");
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: s.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&s),
+                Vec::new(),
+                None,
+                100 + i * 20,
+                1,
+                1 + i as i32,
+                false,
+                Some(&[0.99, 0.05, 0.05, 0.0]),
+            );
+        }
+
+        // Buried zero-keyword-overlap needle orthogonal to the prose hub on dim 1.
+        let needle = "Mandy works near the Kiasma art museum.";
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: needle.into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(needle),
+            vec!["mandy".into(), "kiasma".into()],
+            None,
+            900,
+            1,
+            30,
+            false,
+            Some(&[0.10, 0.99, 0.0, 0.0]),
+        );
+
+        // Query has moderate projection on prose hub (0.45) and modest projection on needle dim (0.35),
+        // so raw cosine slightly favors hubs (0.46 > 0.39) while centered cosine strongly favors the needle.
+        let hits = select_for_recall_hybrid(
+            &mut store,
+            "Which person visited Helsinki?",
+            None,
+            Some(&[0.45, 0.35, 0.0, 0.82]),
+            4000,
+            512,
+            5,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            hits.iter().any(|h| h.statement.contains("Kiasma")),
+            "buried needle should surface via dual-channel centered cosine: {hits:?}"
+        );
+    }
 }
