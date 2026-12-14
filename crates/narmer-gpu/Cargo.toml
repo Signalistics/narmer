@@ -9,6 +9,7 @@ description = "HIP (ROCm) and CUDA kernels for fixed-frame KV field absorption, 
 [features]
 default = []
 rocm = []
+cuda = []
 
 [dependencies]
 narmer-core.workspace = true
