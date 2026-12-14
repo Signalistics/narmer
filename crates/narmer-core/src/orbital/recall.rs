@@ -135,7 +135,7 @@ pub fn select_for_recall_multi_query(
     let mut matched_terms: HashMap<u64, usize> = HashMap::new();
     let mut matched_idf: HashMap<u64, f32> = HashMap::new();
     let max_term_idf = ((n_docs + 0.5) / 0.5 + 1.0).ln().max(0.1);
-    let mut query_total_idf = 0.0_f32;
+    let mut query_term_idfs: Vec<f32> = Vec::new();
     let mut seen_q_words: HashSet<&str> = HashSet::new();
 
     for word in &query_words {
@@ -143,14 +143,14 @@ pub fn select_for_recall_multi_query(
             continue;
         }
         let Some(postings) = store.inverted_postings(word) else {
-            // Unmatched query terms still count toward total query IDF (at a capped weight)
+            // Unmatched query terms still count toward top-K query IDF (at a capped weight)
             // so a partial match on one generic word ("character", "drink") gets low coverage.
-            query_total_idf += max_term_idf * 0.75;
+            query_term_idfs.push(max_term_idf * 0.75);
             continue;
         };
         let df = postings.len() as f32;
         let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
-        query_total_idf += idf;
+        query_term_idfs.push(idf);
         for &(rec_id, tf) in postings {
             let Some(meta) = store.meta(rec_id) else {
                 continue;
@@ -167,7 +167,11 @@ pub fn select_for_recall_multi_query(
             *matched_idf.entry(rec_id).or_insert(0.0) += idf;
         }
     }
-    let query_total_idf = query_total_idf.max(1.0);
+    // Cap the IDF coverage denominator to the top-6 highest-IDF query terms so long
+    // multi-choice or paragraph queries don't dilute genuine 5-6 term technical hits while
+    // short zero-overlap queries still damp single-common-word distractors.
+    query_term_idfs.sort_by(|a, b| b.total_cmp(a));
+    let query_total_idf = query_term_idfs.iter().take(6).sum::<f32>().max(1.0);
 
     // Include frequency summary records directly on whole-document aggregation queries (§3.5).
     if asks_frequency {
@@ -388,7 +392,14 @@ pub fn select_for_recall_multi_query(
         store.ensure_loaded(id, current_turn)?;
     }
 
-    // Stage 4: Rerank with model-native key signature dot product, update priority, and recency.
+    // Stage 4: Rerank with model-native key signature dot product, exact bigram/phrase bonus,
+    // update priority, and recency.
+    let query_bigrams: HashSet<(&str, &str)> = query_words
+        .windows(2)
+        .filter(|w| w[0] != w[1])
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+
     let mut ranked: Vec<RehydrateJob> = Vec::with_capacity(candidates.len());
     for (id, base_score) in candidates {
         let Some(rec) = store.get_loaded(id) else {
@@ -399,11 +410,32 @@ pub fn select_for_recall_multi_query(
         // Multi-term coverage bonus (confidence-gated under hybrid RRF so weak common-word
         // matches cannot swamp a rank-1 zero-keyword semantic match).
         let coverage = matched_terms.get(&id).copied().unwrap_or(0) as f32;
+        let lex_conf = lex_conf_map.get(&id).copied().unwrap_or(0.0);
         if hybrid_active {
-            let lex_conf = lex_conf_map.get(&id).copied().unwrap_or(0.0);
             final_score += 0.12 * lex_conf * coverage;
         } else {
             final_score += 0.35 * coverage;
+        }
+
+        // Exact content-word bigram/phrase match bonus (rewards contiguous multi-word concepts
+        // and technical phrases while staying confidence-gated in hybrid mode).
+        if !query_bigrams.is_empty() && coverage >= 2.0 {
+            let doc_words = extract_content_words(&rec.payload.statement);
+            let mut matched_bigrams = HashSet::new();
+            for pair in doc_words.windows(2) {
+                let key = (pair[0].as_str(), pair[1].as_str());
+                if query_bigrams.contains(&key) {
+                    matched_bigrams.insert(key);
+                }
+            }
+            let bg = (matched_bigrams.len() as f32).min(6.0);
+            if bg > 0.0 {
+                final_score += if hybrid_active {
+                    0.35 * lex_conf * bg
+                } else {
+                    0.60 * bg
+                };
+            }
         }
 
         // Current vs retired update bonus.
