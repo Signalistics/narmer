@@ -128,16 +128,29 @@ pub fn select_for_recall_multi_query(
     let bm25_b = 0.65_f32;
     let window_floor = true_len.saturating_sub(live_recent_span);
 
-    // Stage 1A: True Okapi BM25 lexical matching (with document-length normalization).
+    // Stage 1A: True Okapi BM25 lexical matching (with document-length normalization)
+    // plus query-IDF coverage tracking so partial single-common-word matches don't overpower
+    // Rank-#1 zero-keyword dense semantic matches.
     let mut lex_scores: HashMap<u64, f32> = HashMap::new();
     let mut matched_terms: HashMap<u64, usize> = HashMap::new();
+    let mut matched_idf: HashMap<u64, f32> = HashMap::new();
+    let max_term_idf = ((n_docs + 0.5) / 0.5 + 1.0).ln().max(0.1);
+    let mut query_total_idf = 0.0_f32;
+    let mut seen_q_words: HashSet<&str> = HashSet::new();
 
     for word in &query_words {
+        if !seen_q_words.insert(word.as_str()) {
+            continue;
+        }
         let Some(postings) = store.inverted_postings(word) else {
+            // Unmatched query terms still count toward total query IDF (at a capped weight)
+            // so a partial match on one generic word ("character", "drink") gets low coverage.
+            query_total_idf += max_term_idf * 0.75;
             continue;
         };
         let df = postings.len() as f32;
         let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
+        query_total_idf += idf;
         for &(rec_id, tf) in postings {
             let Some(meta) = store.meta(rec_id) else {
                 continue;
@@ -151,8 +164,10 @@ pub fn select_for_recall_multi_query(
                 / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
             *lex_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
             *matched_terms.entry(rec_id).or_insert(0) += 1;
+            *matched_idf.entry(rec_id).or_insert(0.0) += idf;
         }
     }
+    let query_total_idf = query_total_idf.max(1.0);
 
     // Include frequency summary records directly on whole-document aggregation queries (§3.5).
     if asks_frequency {
@@ -164,7 +179,7 @@ pub fn select_for_recall_multi_query(
     }
 
     // Stage 1B: Optional dense semantic cosine search over resident embeddings (single or multi-query).
-    let pool_cap = (cfg.recall_max_records * 4).max(48);
+    let pool_cap = (cfg.recall_max_records * 8).max(128);
     let mut sem_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
     for (q_vec, q_weight) in &q_embs_norm {
         let mut ranked_q: Vec<(u64, f32)> = Vec::new();
@@ -193,7 +208,7 @@ pub fn select_for_recall_multi_query(
     // Stage 1C: Combine via confidence-gated Reciprocal Rank Fusion when dense semantic hits exist;
     // preserve exact legacy lexical scores otherwise.
     let hybrid_active = !sem_lists.is_empty();
-    let mut lex_raw_map: HashMap<u64, f32> = HashMap::new();
+    let mut lex_conf_map: HashMap<u64, f32> = HashMap::new();
     let mut scores: HashMap<u64, f32> = if !hybrid_active {
         lex_scores
     } else {
@@ -203,16 +218,18 @@ pub fn select_for_recall_multi_query(
 
         let mut fused: HashMap<u64, f32> = HashMap::new();
         for (rank, &(id, lex_raw)) in lex_ranked.iter().enumerate() {
-            lex_raw_map.insert(id, lex_raw);
-            // Smooth BM25 confidence gate: single weak common-word hits (e.g. "character",
-            // "drink" in prose) are damped so they cannot swamp a Rank-#1 zero-keyword-overlap
-            // semantic match, while rare identifiers / multi-term hits retain full lexical weight.
-            let lex_conf = (lex_raw / (lex_raw + 4.5)).clamp(0.0, 1.0);
+            let idf_cov = (matched_idf.get(&id).copied().unwrap_or(0.0) / query_total_idf)
+                .clamp(0.0, 1.0);
+            // Smooth BM25 + query-IDF coverage gate: single generic word matches ("character",
+            // "drink") get low coverage and are damped cleanly, while rare identifiers and
+            // high-coverage technical queries retain full lexical authority.
+            let lex_conf = (lex_raw / (lex_raw + 3.5)).clamp(0.0, 1.0) * (0.15 + 0.85 * idf_cov);
+            lex_conf_map.insert(id, lex_conf);
             let rrf = lex_conf
                 * cfg.recall_lexical_weight
                 * 100.0
                 / (cfg.recall_rrf_k + rank as f32 + 1.0);
-            let exact_bonus = 0.05 * lex_raw.min(20.0);
+            let exact_bonus = 0.08 * lex_conf * lex_raw.min(24.0);
             *fused.entry(id).or_insert(0.0) += rrf + exact_bonus;
         }
         // Normalize total semantic query weight so multi-query RRF stays balanced with lexical RRF.
@@ -221,7 +238,8 @@ pub fn select_for_recall_multi_query(
             let norm_w = (*q_weight / total_qw) * (sem_lists.len() as f32).sqrt().min(1.6);
             for (rank, &(id, cos)) in sem_ranked.iter().enumerate() {
                 let rrf = cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
-                *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 1.2 * cos);
+                let cos_margin = (cos - cfg.recall_min_semantic_cosine).max(0.0);
+                *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * cos_margin);
             }
         }
         fused
@@ -339,9 +357,8 @@ pub fn select_for_recall_multi_query(
         // matches cannot swamp a rank-1 zero-keyword semantic match).
         let coverage = matched_terms.get(&id).copied().unwrap_or(0) as f32;
         if hybrid_active {
-            let lex_raw = lex_raw_map.get(&id).copied().unwrap_or(0.0);
-            let lex_conf = (lex_raw / (lex_raw + 4.5)).clamp(0.0, 1.0);
-            final_score += 0.08 * lex_conf * coverage;
+            let lex_conf = lex_conf_map.get(&id).copied().unwrap_or(0.0);
+            final_score += 0.12 * lex_conf * coverage;
         } else {
             final_score += 0.35 * coverage;
         }
