@@ -10,7 +10,7 @@ use crate::config::{ConfigError, NarmerConfig, OperatingMode};
 use crate::field::{MaterializedFrame, SemanticField};
 use crate::orbital::{
     FrequencySketch, OrbitalStore, RecordPayload, RehydrateJob, passes_write_gate,
-    select_for_recall_hybrid, split_long_document, split_statements,
+    select_for_recall_multi_query, split_long_document, split_statements,
 };
 
 /// One rehydrated KV token returned by the engine's scratch-context forward pass.
@@ -196,6 +196,22 @@ impl NarmerSession {
         &mut self,
         user_text: &str,
         query_embedding: Option<&[f32]>,
+        rehydrator: Option<&mut dyn Rehydrator>,
+    ) -> io::Result<TurnPrep> {
+        let single = query_embedding.map(|e| [(e, 1.0_f32)]);
+        let slice: &[(&[f32], f32)] = match &single {
+            Some(arr) => arr.as_slice(),
+            None => &[],
+        };
+        self.begin_user_turn_with_embeddings(user_text, slice, rehydrator)
+    }
+
+    /// Multi-query hybrid variant of [`Self::begin_user_turn`] fusing multiple weighted dense query
+    /// embeddings (e.g., main question + multiple-choice options) with BM25 via RRF.
+    pub fn begin_user_turn_with_embeddings(
+        &mut self,
+        user_text: &str,
+        query_embeddings: &[(&[f32], f32)],
         mut rehydrator: Option<&mut dyn Rehydrator>,
     ) -> io::Result<TurnPrep> {
         self.turn_id += 1;
@@ -223,11 +239,11 @@ impl NarmerSession {
         let q_sig = self.field.pooled_signature(32);
         let q_sig_opt = q_sig.iter().any(|&x| x != 0.0).then_some(q_sig.as_slice());
 
-        let jobs = select_for_recall_hybrid(
+        let jobs = select_for_recall_multi_query(
             &mut self.orbital,
             query_text,
             q_sig_opt,
-            query_embedding,
+            query_embeddings,
             self.field.true_len(),
             live_span,
             self.turn_id,

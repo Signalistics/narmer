@@ -61,15 +61,52 @@ pub fn select_for_recall_hybrid(
     current_turn: u64,
     cfg: &NarmerConfig,
 ) -> io::Result<Vec<RehydrateJob>> {
+    let single = query_embedding.map(|e| [(e, 1.0_f32)]);
+    let slice: &[(&[f32], f32)] = match &single {
+        Some(arr) => arr.as_slice(),
+        None => &[],
+    };
+    select_for_recall_multi_query(
+        store,
+        query_text,
+        query_key_sig,
+        slice,
+        true_len,
+        live_recent_span,
+        current_turn,
+        cfg,
+    )
+}
+
+/// Multi-query hybrid orbital recall fusing lexical BM25 with one or more weighted dense query
+/// embeddings via Reciprocal Rank Fusion, plus multi-hop entity/supersede & adjacent-excerpt
+/// continuity expansion.
+#[allow(clippy::too_many_arguments)]
+pub fn select_for_recall_multi_query(
+    store: &mut OrbitalStore,
+    query_text: &str,
+    query_key_sig: Option<&[f32]>,
+    query_embeddings: &[(&[f32], f32)],
+    true_len: u64,
+    live_recent_span: u64,
+    current_turn: u64,
+    cfg: &NarmerConfig,
+) -> io::Result<Vec<RehydrateJob>> {
     if store.is_empty() || is_followup_only(query_text) {
         return Ok(Vec::new());
     }
 
     let query_words = extract_content_words(query_text);
-    let q_emb_norm = query_embedding
-        .filter(|_| store.has_embeddings())
-        .and_then(normalize_l2_vec);
-    if query_words.is_empty() && q_emb_norm.is_none() {
+    let q_embs_norm: Vec<(Vec<f32>, f32)> = if store.has_embeddings() {
+        query_embeddings
+            .iter()
+            .filter(|(_, w)| w.is_finite() && *w > 0.0)
+            .filter_map(|(v, w)| normalize_l2_vec(v).map(|nv| (nv, *w)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if query_words.is_empty() && q_embs_norm.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -120,10 +157,11 @@ pub fn select_for_recall_hybrid(
         }
     }
 
-    // Stage 1B: Optional dense semantic cosine search over resident embeddings.
-    let mut sem_ranked: Vec<(u64, f32)> = Vec::new();
-    if let Some(ref q_vec) = q_emb_norm {
-        let pool_cap = (cfg.recall_max_records * 4).max(48);
+    // Stage 1B: Optional dense semantic cosine search over resident embeddings (single or multi-query).
+    let pool_cap = (cfg.recall_max_records * 4).max(48);
+    let mut sem_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
+    for (q_vec, q_weight) in &q_embs_norm {
+        let mut ranked_q: Vec<(u64, f32)> = Vec::new();
         for meta in store.metas() {
             if meta.true_pos >= window_floor && !meta.is_summary {
                 continue;
@@ -136,20 +174,22 @@ pub fn select_for_recall_hybrid(
             }
             let cos = dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0);
             if cos >= cfg.recall_min_semantic_cosine {
-                sem_ranked.push((meta.id, cos));
+                ranked_q.push((meta.id, cos));
             }
         }
-        sem_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        sem_ranked.truncate(pool_cap);
+        ranked_q.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked_q.truncate(pool_cap);
+        if !ranked_q.is_empty() {
+            sem_lists.push((*q_weight, ranked_q));
+        }
     }
 
     // Stage 1C: Combine via Reciprocal Rank Fusion when dense semantic hits exist;
     // preserve exact legacy lexical scores otherwise.
-    let hybrid_active = !sem_ranked.is_empty();
+    let hybrid_active = !sem_lists.is_empty();
     let mut scores: HashMap<u64, f32> = if !hybrid_active {
         lex_scores
     } else {
-        let pool_cap = (cfg.recall_max_records * 4).max(48);
         let mut lex_ranked: Vec<(u64, f32)> = lex_scores.into_iter().collect();
         lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         lex_ranked.truncate(pool_cap);
@@ -161,9 +201,14 @@ pub fn select_for_recall_hybrid(
             let exact_bonus = 0.05 * lex_raw.min(20.0);
             *fused.entry(id).or_insert(0.0) += rrf + exact_bonus;
         }
-        for (rank, &(id, cos)) in sem_ranked.iter().enumerate() {
-            let rrf = cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
-            *fused.entry(id).or_insert(0.0) += rrf + 1.2 * cos;
+        // Normalize total semantic query weight so multi-query RRF stays balanced with lexical RRF.
+        let total_qw: f32 = sem_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
+        for (q_weight, sem_ranked) in &sem_lists {
+            let norm_w = (*q_weight / total_qw) * (sem_lists.len() as f32).sqrt().min(1.6);
+            for (rank, &(id, cos)) in sem_ranked.iter().enumerate() {
+                let rrf = cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
+                *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 1.2 * cos);
+            }
         }
         fused
     };
@@ -231,6 +276,31 @@ pub fn select_for_recall_hybrid(
         frontier = next_frontier;
         if frontier.is_empty() {
             break;
+        }
+    }
+
+    // Stage 2B: Gentle adjacent-excerpt continuity boost for top-4 primary hits in contiguous
+    // document streams (e.g., table headers, multi-line code functions, or dialogue replies)
+    // without ever displacing higher-ranked primary hits (max-capped).
+    let mut top_seeds: Vec<(u64, f32)> = scores.iter().map(|(&id, &s)| (id, s)).collect();
+    top_seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(seed_id, seed_score) in top_seeds.iter().take(4) {
+        let Some(seed_meta) = store.meta(seed_id).cloned() else {
+            continue;
+        };
+        for nbr_id in [seed_id.saturating_sub(1), seed_id.saturating_add(1)] {
+            if nbr_id == seed_id {
+                continue;
+            }
+            if let Some(nm) = store.meta(nbr_id)
+                && (nm.true_pos < window_floor || nm.is_summary)
+                && (nm.timestamp_day - seed_meta.timestamp_day).abs() == 1
+                && nm.turn_id == seed_meta.turn_id
+            {
+                let boost = seed_score * 0.42;
+                let entry = scores.entry(nbr_id).or_insert(0.0);
+                *entry = entry.max(boost);
+            }
         }
     }
 
@@ -304,13 +374,17 @@ pub fn select_for_recall_hybrid(
     });
 
     // Stage 5: Pack up to `recall_max_records` and `recalled_cap` estimated tokens.
+    // Use max(char/3, word*4/3) + chat-wrapper overhead so dense code/JSON/table chunks
+    // never underestimate BPE length and get truncated downstream after chronological sorting.
     let mut selected = Vec::new();
     let mut est_tokens = 0usize;
     for job in ranked {
         if selected.len() >= cfg.recall_max_records {
             break;
         }
-        let job_tokens = (job.statement.split_whitespace().count() * 4 / 3).max(4);
+        let char_toks = job.statement.len().div_ceil(3);
+        let word_toks = job.statement.split_whitespace().count() * 4 / 3;
+        let job_tokens = char_toks.max(word_toks).saturating_add(16);
         if est_tokens + job_tokens > cfg.recalled_cap && !selected.is_empty() {
             continue;
         }
@@ -508,5 +582,128 @@ mod tests {
             hits.iter().any(|j| j.statement.contains("Kiasma") && j.statement.contains("Yuki")),
             "unique Rank-#1 semantic needle was displaced by recurring entity cluster: {hits:?}"
         );
+    }
+
+    #[test]
+    fn multi_query_rrf_retrieves_distinct_choice_evidence_and_adjacent_context() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let cfg = NarmerConfig {
+            recall_max_records: 4,
+            recalled_cap: 512,
+            ..NarmerConfig::default()
+        };
+
+        // Two orthogonal evidence passages + one adjacent continuation passage (same turn_id, day+1).
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "Module Alpha computes tax rate as 7.5%.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("Module Alpha computes tax rate as 7.5%."),
+            Vec::new(),
+            None,
+            100,
+            1,
+            1,
+            false,
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+        );
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "Module Alpha continuation: exempts educational books.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("Module Alpha continuation: exempts educational books."),
+            Vec::new(),
+            None,
+            200,
+            1,
+            2,
+            false,
+            Some(&[0.0, 0.0, 1.0, 0.0]),
+        );
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: "Module Beta caps shipping weight at 20 kg.".into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words("Module Beta caps shipping weight at 20 kg."),
+            Vec::new(),
+            None,
+            600,
+            1,
+            10,
+            false,
+            Some(&[0.0, 1.0, 0.0, 0.0]),
+        );
+
+        let q_main = [1.0_f32, 0.0, 0.0, 0.0];
+        let q_choice = [0.0_f32, 1.0, 0.0, 0.0];
+        let hits = select_for_recall_multi_query(
+            &mut store,
+            "Which statement is correct?",
+            None,
+            &[(&q_main, 1.0), (&q_choice, 0.5)],
+            4000,
+            512,
+            5,
+            &cfg,
+        )
+        .unwrap();
+        assert!(hits.iter().any(|h| h.statement.contains("7.5%")));
+        assert!(hits.iter().any(|h| h.statement.contains("20 kg")));
+        assert!(hits.iter().any(|h| h.statement.contains("exempts educational books")));
+    }
+
+    #[test]
+    fn code_and_json_budget_uses_char_aware_token_estimate() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let cfg = NarmerConfig {
+            recall_max_records: 8,
+            recalled_cap: 200,
+            ..NarmerConfig::default()
+        };
+        // Dense zero-whitespace JSON chunk: 450 chars (~150 BPE tokens, only 1 whitespace word!).
+        let dense_json = format!(
+            "{{\"key\":\"alpha\",\"payload\":\"{}\"}}",
+            "x".repeat(420)
+        );
+        for i in 0..4u64 {
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: format!("{dense_json}{i}"),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words("alpha payload"),
+                Vec::new(),
+                None,
+                100 + i * 200,
+                1,
+                1 + i as i32,
+                false,
+                Some(&[1.0, 0.0, 0.0, 0.0]),
+            );
+        }
+        let hits = select_for_recall_hybrid(
+            &mut store,
+            "alpha payload",
+            None,
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            4000,
+            512,
+            5,
+            &cfg,
+        )
+        .unwrap();
+        // With char-aware budgeting (~172 est tokens each), only 1 fits inside recalled_cap=200.
+        assert_eq!(hits.len(), 1);
     }
 }

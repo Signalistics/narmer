@@ -10,5 +10,7 @@ pub use gate::{
     StatementUnit, extract_content_words, is_followup_only, passes_write_gate, split_long_document,
     split_statements,
 };
-pub use recall::{RehydrateJob, select_for_recall, select_for_recall_hybrid};
+pub use recall::{
+    RehydrateJob, select_for_recall, select_for_recall_hybrid, select_for_recall_multi_query,
+};
 pub use store::{OrbitalRecord, OrbitalStore, RecordMeta, RecordPayload};
