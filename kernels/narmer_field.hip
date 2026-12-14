@@ -9,6 +9,9 @@
 #include "narmer_common.h"
 
 #include <string.h>
+#if !defined(__HIPCC_RTC__)
+#include <mutex>
+#endif
 
 namespace {
 struct NmHipGraphKey {
@@ -41,6 +44,9 @@ struct NmHipScratch {
 };
 
 static NmHipScratch g_nm_hip_scratch;
+#if !defined(__HIPCC_RTC__)
+static std::mutex g_nm_hip_scratch_mu;
+#endif
 
 static void nm_hip_invalidate_graph() {
     if (g_nm_hip_scratch.has_graph && g_nm_hip_scratch.graph_exec) {
@@ -52,6 +58,9 @@ static void nm_hip_invalidate_graph() {
 
 static hipError_t nm_hip_ensure_scratch(size_t k_elems, size_t d_elems) {
     if (k_elems > g_nm_hip_scratch.k_unit_elems) {
+        if (g_nm_hip_scratch.k_unit || g_nm_hip_scratch.has_graph) {
+            (void)hipDeviceSynchronize();
+        }
         nm_hip_invalidate_graph();
         if (g_nm_hip_scratch.k_unit) (void)hipFree(g_nm_hip_scratch.k_unit);
         g_nm_hip_scratch.k_unit = nullptr;
@@ -61,6 +70,9 @@ static hipError_t nm_hip_ensure_scratch(size_t k_elems, size_t d_elems) {
         g_nm_hip_scratch.k_unit_elems = k_elems;
     }
     if (d_elems > g_nm_hip_scratch.dist_elems) {
+        if (g_nm_hip_scratch.dist_mat || g_nm_hip_scratch.has_graph) {
+            (void)hipDeviceSynchronize();
+        }
         nm_hip_invalidate_graph();
         if (g_nm_hip_scratch.dist_mat) (void)hipFree(g_nm_hip_scratch.dist_mat);
         g_nm_hip_scratch.dist_mat = nullptr;
@@ -350,6 +362,9 @@ hipError_t nm_hip_launch_merge_to_budget(
     hipStream_t stream
 ) {
     if (n_start <= target_cap) return hipSuccess;
+#if !defined(__HIPCC_RTC__)
+    std::lock_guard<std::mutex> scratch_lock(g_nm_hip_scratch_mu);
+#endif
     size_t d_elems = (size_t)n_start * n_start;
 
     // Fast path: 2-kernel launch (fused-norm tiled Gram init + single persistent-workgroup
@@ -521,6 +536,9 @@ hipError_t nm_hip_launch_merge_to_budget_batched(
 ) {
     if (num_heads == 0u || n_start <= target_cap) return hipSuccess;
     if (n_start <= NM_FUSED_MAX_WELLS) {
+#if !defined(__HIPCC_RTC__)
+        std::lock_guard<std::mutex> scratch_lock(g_nm_hip_scratch_mu);
+#endif
         size_t d_elems = (size_t)num_heads * n_start * n_start;
         hipError_t err = nm_hip_ensure_scratch(0u, d_elems);
         if (err != hipSuccess) return err;

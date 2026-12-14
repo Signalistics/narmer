@@ -3,9 +3,9 @@
 
 use std::ptr;
 
-use narmer_core::{NarmerConfig, RopeLayout, RopeTable};
+use narmer_core::{NarmerConfig, RopeLayout, RopeTable, SemanticField};
 use narmer_gpu::cuda::{
-    CudaBuf, NmPairResult, device_synchronize, launch_inv_rope_bridge,
+    CudaBuf, CudaFieldCompactor, NmPairResult, device_synchronize, launch_inv_rope_bridge,
     launch_inv_rope_bridge_batched, launch_inv_rope_bridge_batched_on_stream,
     launch_materialize_frame, launch_materialize_frame_batched,
     launch_materialize_frame_batched_on_stream, launch_merge_to_budget,
@@ -808,5 +808,73 @@ fn cuda_proportional_half_gemma4_parity() {
     );
     eprintln!(
         "CUDA Gemma 4 ProportionalHalf (8x512d, rot=128) parity PASS: inv_err={max_inv_err:.2e}, mat_err={max_mat_err:.2e}"
+    );
+}
+
+#[test]
+fn cuda_field_compactor_end_to_end_parity() {
+    let cfg = NarmerConfig {
+        num_global_layers: 4,
+        num_kv_heads: 2,
+        head_dim: 512,
+        rotary_dim: 128,
+        rope_layout: RopeLayout::ProportionalHalf,
+        rope_theta: 1_000_000.0,
+        anchor_cap: 32,
+        gist_cap: 128,
+        recalled_cap: 64,
+        bridge_cap: 64,
+        window_cap: 64,
+        frame_span: 512,
+        ..NarmerConfig::default()
+    };
+    let mut field = SemanticField::new(cfg.clone()).expect("SemanticField::new");
+    let num_heads = cfg.num_global_layers * cfg.num_kv_heads;
+    let mut compactor =
+        CudaFieldCompactor::new(num_heads, 1024, cfg.head_dim).expect("CudaFieldCompactor::new");
+
+    // Push 1,400 tokens (> 1024 wells to exercise multi-round GPU splitting too!)
+    let batch = 1400usize;
+    let row_w = cfg.num_kv_heads * cfg.head_dim;
+    let mut layer_ks = vec![vec![0.0_f32; batch * row_w]; cfg.num_global_layers];
+    let mut layer_vs = vec![vec![0.0_f32; batch * row_w]; cfg.num_global_layers];
+    for l in 0..cfg.num_global_layers {
+        for i in 0..batch {
+            for h in 0..cfg.num_kv_heads {
+                let off = i * row_w + h * cfg.head_dim;
+                for d in 0..cfg.head_dim {
+                    layer_ks[l][off + d] =
+                        ((l * 13 + h * 7 + (i % 29)) as f32 * 0.17 + d as f32 * 0.011).sin();
+                    layer_vs[l][off + d] =
+                        ((l * 11 + h * 5 + (i % 23)) as f32 * 0.13 + d as f32 * 0.019).cos();
+                }
+            }
+        }
+    }
+    let ks_refs: Vec<&[f32]> = layer_ks.iter().map(Vec::as_slice).collect();
+    let vs_refs: Vec<&[f32]> = layer_vs.iter().map(Vec::as_slice).collect();
+    let pos: Vec<f32> = (0..batch).map(|i| 32.0 + i as f32).collect();
+    let toks: Vec<u32> = (0..batch).map(|i| 100 + i as u32).collect();
+
+    field.push_token_batch_planar_deferred(&ks_refs, &vs_refs, &pos, &toks);
+    let merges = compactor.compact_field(&mut field).expect("compact_field");
+    let expected_evicted = batch - cfg.window_cap;
+    let expected_merges = ((expected_evicted - cfg.gist_cap) * num_heads) as u64;
+    assert_eq!(merges, expected_merges);
+
+    for head in field.heads() {
+        assert_eq!(head.gist_len(), cfg.gist_cap);
+        let mass_sum: f32 = head.wells().iter().map(|w| w.mass).sum();
+        assert!(
+            (mass_sum - expected_evicted as f32).abs() < 1e-2,
+            "mass conservation failed: got {mass_sum}, expected {expected_evicted}"
+        );
+    }
+    let (n_slots, mat_k, mat_v) = field.materialize_layers_dense_interleaved();
+    assert_eq!(n_slots, cfg.gist_cap + cfg.window_cap);
+    assert_eq!(mat_k.len(), cfg.num_global_layers);
+    assert_eq!(mat_v.len(), cfg.num_global_layers);
+    eprintln!(
+        "CudaFieldCompactor end-to-end (4x2x512d Gemma4, {batch} toks -> {n_slots} slots, {merges} GPU merges): PASS"
     );
 }

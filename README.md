@@ -29,7 +29,8 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 | `narmer-core` parallel ingest (`NEON` + `O(N)` Gram) | ARM64 Cortex-X925 | **34,342 tok/s** |
 | `narmer-core` 20-head frame materialize | x86-64 / ARM64 | **1.15 ms** / **1.26 ms** |
 | `narmer-gpu` fused bilinear-Gram compaction (HIP) | AMD Radeon AI PRO R9700 (`gfx1201`) | **700 µs** (`0` spills / `0` scratch) |
-| `narmer-gpu` fused bilinear-Gram compaction (CUDA) | NVIDIA GB10 (`sm_121`) | **580 µs** (`1.79e-7` max error) |
+| `narmer-gpu` fused bilinear-Gram compaction (CUDA) | NVIDIA GB10 (`sm_121`, Linux) | **580 µs** (`1.79e-7` max error) |
+| `narmer-gpu` fused batched 20-head compaction (CUDA) | NVIDIA GeForce RTX 5070 Ti (`sm_120`, Windows 11) | **669 µs** (`725 µs` full 3-stage async pipeline) |
 
 `narmer-gpu` also provides **batched multi-head kernels** (`grid = num_heads`, 1 workgroup per head) and **async `*_on_stream` 3-stage pipelines** (`inv_rope_batched` → `merge_to_budget_batched` → `materialize_batched`) for both ROCm/HIP (`gfx1151`, `gfx1201`) and CUDA (Linux `sm_121` and Windows 11 MSVC `sm_120`).
 
@@ -66,6 +67,20 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 | NVIDIA GB10 (CUDA) | **4M** | **4,922.9×** | **17.92 GiB** | 4,049.5 s* | 1,010 tok/s* | 152.4 ms* | **6 / 6** |
 
 *\*4M sweep measured prior to the v0.2.0 ingestion and I/O optimizations.*
+
+### NVIDIA GeForce RTX 5070 Ti (`sm_120`, 16 GiB, Windows 11 CUDA 13.5) — Tessera `Gemma-4-E4B` (`ProportionalHalf` RoPE + `CudaFieldCompactor`)
+
+6-task `narmer-eval` suite (`BF16` KV, `4` global `512d` layers + `35` sliding-window layers, fused GPU compaction):
+
+| Context | Mode | KV Cache Size | VRAM | End-to-End Wall | Effective Ingest | Recall Latency | Decode Speed | Score |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 8K | Full-KV Baseline (`12,288` ctx) | 128.3 MB (1.0×) | 3.25 GiB | 4.7 s | 1,747 tok/s | — | 67.9 tok/s | **6 / 6** |
+| 8K | Streaming Baseline (`2,048` ctx) | 5.4 MB (23.9×) | 3.19 GiB | 3.5 s | 2,341 tok/s | — | 105.5 tok/s | 0 / 6 |
+| 8K | **narmer (`2,048` frame)** | **13.0 MB (9.9× smaller)** | **3.19 GiB** | **4.2 s** | **1,959 tok/s** | **52.8 ms** | **120.2 tok/s (+77%)** | **6 / 6** |
+| 64K | **narmer (`4,096` frame, CUDA compact)** | **12.4 MB (80.2× smaller)** | **3.29 GiB** | **19.4 s** | **3,277 tok/s** | **52.1 ms** | **116.7 tok/s** | **6 / 6** |
+| 256K | **narmer (`4,096` frame)** | **13.0 MB (306.9× smaller)** | **3.29 GiB** | **70.4 s** | **3,616 tok/s** | **53.7 ms** | **118.5 tok/s** | **6 / 6** |
+| **1M** | Full-KV Baseline | ~15.95 GB | **OOM (16 GiB GPU)** | — | — | — | — | — |
+| **1M** | **narmer (`4,096` frame, CUDA compact)** | **12.4 MB (1,288.7× smaller)** | **3.29 GiB** | **286.7 s** | **3,562 tok/s** | **52.1 ms** | **117.9 tok/s** | **6 / 6** |
 
 ## Quickstart
 
@@ -107,9 +122,9 @@ See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the step-by-step recipe to wi
 - **Fixed KV frame layout:** `[anchor][gist][recalled][bridge][window]` per global attention layer, supporting `RotateHalf`, `Interleaved`, and Gemma 4 `ProportionalHalf` RoPE (including partial rotary / `NOPE` dims), online spherical topic codebook, `O(N)` bilinear Gram + incremental row-minimum merge caching, L1-resident SoA well metadata, and log-mass attention bias (`α · ln(M)`).
 - **Orbital memory:** Statement segmentation with preceding context spans, NLL surprisal gating, automatic update/supersede chain linking, IDF/BM25 + optional multi-query dense RRF + multi-hop entity/variable graph recall, and Space-Saving frequency sketch.
 - **GPU ISA & parity:** Fused persistent-workgroup bilinear-Gram compaction, batched multi-head dispatch, and async `*_on_stream` 3-stage pipelines verified across:
-  - **AMD R9700 (`gfx1201`, ROCm):** 5/5 parity tests pass (`<=2.38e-7` RoPE/mat error, `0.00e0` batched vs single-head diff), `18` kernels, `0` VGPR spills, `0` scratch.
+  - **AMD R9700 (`gfx1201`, ROCm):** 6/6 parity tests (`<=2.38e-7` RoPE/mat error, `0.00e0` batched vs single-head diff, including Gemma 4 `ProportionalHalf`), `18` kernels, `0` VGPR spills, `0` scratch.
   - **AMD Strix Halo (`gfx1151`, ROCm):** Fused persistent-workgroup + 20-WGP batched dispatch verified.
-  - **NVIDIA GB10 (`sm_121`, Linux CUDA) & RTX 5070 Ti (`sm_120`, Windows 11 CUDA 13.5):** 6/6 parity tests pass (`<=2.38e-7` error, including Gemma 4 `ProportionalHalf` `8 × 512d`, unaligned `head_dim`, and async `*_on_stream` batched pipeline).
+  - **NVIDIA GB10 (`sm_121`, Linux CUDA) & RTX 5070 Ti (`sm_120`, Windows 11 CUDA 13.5):** 7/7 parity tests pass (`<=2.38e-7` error, including Gemma 4 `ProportionalHalf` `8 × 512d`, unaligned `head_dim`, async `*_on_stream` batched pipeline, and `CudaFieldCompactor` end-to-end).
 
 ## References and Attribution
 

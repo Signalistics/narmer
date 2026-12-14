@@ -107,6 +107,8 @@ pub struct HeadField {
     row_best_j: Vec<usize>,
     row_best_valid: bool,
     row_best_focus: Option<u16>,
+    /// False after external (GPU) bridge drain/merge until `sim_cache` is rebuilt for CPU fallback.
+    sim_cache_valid: bool,
     /// Per-head recycled `head_dim`-sized `Vec<f32>` pool to eliminate cross-thread allocator contention.
     vec_pool: Vec<Vec<f32>>,
     anchor: Vec<ExactKv>,
@@ -139,6 +141,7 @@ impl HeadField {
             row_best_j: vec![0; max_wells],
             row_best_valid: false,
             row_best_focus: None,
+            sim_cache_valid: true,
             vec_pool: Vec::with_capacity(cfg.bridge_cap * 4),
             anchor: Vec::with_capacity(cfg.anchor_cap),
             anchor_k_post: Vec::with_capacity(cfg.anchor_cap * cfg.head_dim),
@@ -159,6 +162,10 @@ impl HeadField {
 
     pub fn gist_len(&self) -> usize {
         self.wells.len()
+    }
+
+    pub fn active_focus_topic(&self) -> Option<u16> {
+        self.codebook.active_focus_topic()
     }
 
     pub fn recalled_len(&self) -> usize {
@@ -274,6 +281,195 @@ impl HeadField {
         if cfg.mode != OperatingMode::StreamingBaseline && self.bridge.len() >= cfg.bridge_cap {
             self.absorb_bridge(cfg, rope);
         }
+    }
+
+    /// Pushes one token into `[window]` -> `[bridge]` without running CPU merge_to_budget.
+    /// Intended for batched GPU compaction (`drain_bridge_unmerged` + external GPU merge).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_token_deferred(
+        &mut self,
+        k_post: &[f32],
+        v: &[f32],
+        stored_pos: f32,
+        true_pos: u64,
+        token_id: u32,
+        is_sink: bool,
+        cfg: &NarmerConfig,
+    ) {
+        let kv = self.alloc_vec_from(k_post);
+        let vv = self.alloc_vec_from(v);
+        self.window.push_back(WindowEntry {
+            k_post: kv,
+            v: vv,
+            stored_pos,
+            true_pos,
+            token_id,
+            is_sink,
+        });
+
+        while self.window.len() > cfg.window_cap {
+            if let Some(evicted) = self.window.pop_front() {
+                if cfg.mode == OperatingMode::StreamingBaseline {
+                    self.recycle_vec(evicted.k_post);
+                    self.recycle_vec(evicted.v);
+                    continue;
+                }
+                self.bridge.push_back(evicted);
+            }
+        }
+    }
+
+    /// Inverse-RoPEs and appends pending `[bridge]` tokens into `[wells]` without running CPU
+    /// Gram-matrix updates or CPU `merge_to_budget` (ready for GPU batched compaction).
+    pub fn drain_bridge_unmerged(&mut self, cfg: &NarmerConfig, rope: &RopeTable) {
+        if self.bridge.is_empty() || cfg.mode == OperatingMode::StreamingBaseline {
+            while let Some(e) = self.bridge.pop_front() {
+                self.recycle_vec(e.k_post);
+                self.recycle_vec(e.v);
+            }
+            return;
+        }
+
+        let half_rot = rope.rotary_dim() / 2;
+        let mut sin_buf = vec![0.0_f32; half_rot];
+        let mut cos_buf = vec![1.0_f32; half_rot];
+        let mut step_sin = vec![0.0_f32; half_rot];
+        let mut step_cos = vec![1.0_f32; half_rot];
+        if half_rot > 0 {
+            rope.fill_sin_cos(-1.0, &mut step_sin, &mut step_cos);
+        }
+        let mut prev_pos = f32::NAN;
+        let mut run_steps = 0usize;
+
+        while let Some(entry) = self.bridge.pop_front() {
+            if entry.is_sink {
+                self.total_filtered_sinks += 1;
+                self.recycle_vec(entry.k_post);
+                self.recycle_vec(entry.v);
+                continue;
+            }
+            let mut k_pre_vec = if let Some(mut v) = self.vec_pool.pop() {
+                v.resize(self.head_dim, 0.0);
+                v
+            } else {
+                vec![0.0_f32; self.head_dim]
+            };
+            if half_rot > 0 {
+                if entry.stored_pos == prev_pos + 1.0 && run_steps < 64 {
+                    for k in 0..half_rot {
+                        let s = sin_buf[k];
+                        let c = cos_buf[k];
+                        let ss = step_sin[k];
+                        let sc = step_cos[k];
+                        sin_buf[k] = s * sc + c * ss;
+                        cos_buf[k] = c * sc - s * ss;
+                    }
+                    run_steps += 1;
+                } else {
+                    rope.fill_sin_cos(-entry.stored_pos, &mut sin_buf, &mut cos_buf);
+                    run_steps = 0;
+                }
+                prev_pos = entry.stored_pos;
+                rope.rotate_with_sc(&entry.k_post, &mut k_pre_vec, &sin_buf, &cos_buf);
+            } else {
+                k_pre_vec.copy_from_slice(&entry.k_post);
+            }
+            self.recycle_vec(entry.k_post);
+
+            let k_norm = l2_norm(&k_pre_vec);
+            let new_idx = self.wells.len();
+            self.push_k_unit(&k_pre_vec, k_norm);
+            let k_unit_slice =
+                &self.k_unit_flat[new_idx * self.head_dim..(new_idx + 1) * self.head_dim];
+            let topic_id = self
+                .codebook
+                .assign_and_update_unit(k_unit_slice, k_norm, entry.true_pos);
+            self.wells.push(Well {
+                k_pre: k_pre_vec,
+                v: entry.v,
+                k_norm,
+                mass: 1.0,
+                pos: entry.true_pos as f64,
+                read_ema: 0.0,
+                monopoly_steps: 0,
+                topic_id,
+                birth_step: entry.true_pos,
+            });
+            self.well_mass.push(1.0);
+            self.well_read_ema.push(0.0);
+            self.well_topic.push(topic_id);
+            self.well_gram_updates.push(0);
+        }
+        self.sim_cache_valid = false;
+        self.row_best_valid = false;
+    }
+
+    /// Replaces the active gist wells with externally (GPU) compacted results.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_external_merge(
+        &mut self,
+        new_count: usize,
+        k_pre_flat: &[f32],
+        v_flat: &[f32],
+        k_norm: &[f32],
+        mass: &[f32],
+        true_pos: &[f64],
+        read_ema: &[f32],
+        topics: &[u16],
+        merges_done: u64,
+    ) {
+        let d = self.head_dim;
+        debug_assert_eq!(k_pre_flat.len(), new_count * d);
+        debug_assert_eq!(v_flat.len(), new_count * d);
+        while self.wells.len() > new_count {
+            if let Some(w) = self.wells.pop() {
+                self.recycle_vec(w.k_pre);
+                self.recycle_vec(w.v);
+            }
+        }
+        for i in 0..new_count {
+            let off = i * d;
+            if i < self.wells.len() {
+                let w = &mut self.wells[i];
+                w.k_pre.copy_from_slice(&k_pre_flat[off..off + d]);
+                w.v.copy_from_slice(&v_flat[off..off + d]);
+                w.k_norm = k_norm[i];
+                w.mass = mass[i];
+                w.pos = true_pos[i];
+                w.read_ema = read_ema[i];
+                w.topic_id = topics[i];
+            } else {
+                let k_pre = self.alloc_vec_from(&k_pre_flat[off..off + d]);
+                let v = self.alloc_vec_from(&v_flat[off..off + d]);
+                self.wells.push(Well {
+                    k_pre,
+                    v,
+                    k_norm: k_norm[i],
+                    mass: mass[i],
+                    pos: true_pos[i],
+                    read_ema: read_ema[i],
+                    monopoly_steps: 0,
+                    topic_id: topics[i],
+                    birth_step: true_pos[i].max(0.0) as u64,
+                });
+            }
+        }
+        self.well_mass.clear();
+        self.well_mass.extend_from_slice(&mass[..new_count]);
+        self.well_read_ema.clear();
+        self.well_read_ema.extend_from_slice(&read_ema[..new_count]);
+        self.well_topic.clear();
+        self.well_topic.extend_from_slice(&topics[..new_count]);
+        self.well_gram_updates.clear();
+        self.well_gram_updates.resize(new_count, 0);
+        self.k_unit_flat.clear();
+        for (i, &kn) in k_norm.iter().enumerate().take(new_count) {
+            let off = i * d;
+            self.push_k_unit(&k_pre_flat[off..off + d], kn);
+        }
+        self.total_merges = self.total_merges.saturating_add(merges_done);
+        self.sim_cache_valid = false;
+        self.row_best_valid = false;
     }
 
     /// Absorbs all pending `[bridge]` tokens into `[gist wells]` and merges back to `gist_cap`.
@@ -572,6 +768,17 @@ impl HeadField {
         if self.wells.len() <= cfg.gist_cap {
             self.row_best_valid = false;
             return;
+        }
+        let mut old_n = old_n;
+        if !self.sim_cache_valid {
+            let n_cur = self.wells.len();
+            self.ensure_sim_capacity(n_cur);
+            for i in 0..n_cur {
+                self.recompute_sim_row(i);
+            }
+            self.sim_cache_valid = true;
+            self.row_best_valid = false;
+            old_n = 0;
         }
         let focus_topic = self.codebook.active_focus_topic();
         let s = self.sim_stride;
@@ -1436,7 +1643,109 @@ impl SemanticField {
         self.true_len += count as u64;
     }
 
-    /// Forces absorption of any tokens currently queued in `[bridge]` across all heads.
+    /// Ingests a planar batch into `[window]` -> `[bridge]` without running CPU `merge_to_budget`.
+    /// Follow with `drain_bridges_unmerged()` + GPU batched compaction (`narmer-gpu`).
+    pub fn push_token_batch_planar_deferred(
+        &mut self,
+        layer_ks: &[&[f32]],
+        layer_vs: &[&[f32]],
+        stored_positions: &[f32],
+        token_ids: &[u32],
+    ) {
+        let count = token_ids.len();
+        debug_assert_eq!(layer_ks.len(), self.cfg.num_global_layers);
+        debug_assert_eq!(layer_vs.len(), self.cfg.num_global_layers);
+        debug_assert_eq!(stored_positions.len(), count);
+        if count == 0 {
+            return;
+        }
+        let d = self.cfg.head_dim;
+        let kv_heads = self.cfg.num_kv_heads;
+        let row_w = kv_heads * d;
+        let base_true_pos = self.true_len;
+        let sinks: Vec<bool> = token_ids
+            .iter()
+            .map(|id| self.sink_tokens.contains(id))
+            .collect();
+        let cfg = &self.cfg;
+
+        if self.heads.len() > 1 && count >= 16 {
+            std::thread::scope(|s| {
+                for (h_idx, head) in self.heads.iter_mut().enumerate() {
+                    let l_idx = h_idx / kv_heads;
+                    let h = h_idx % kv_heads;
+                    let lk = layer_ks[l_idx];
+                    let lv = layer_vs[l_idx];
+                    let h_off = h * d;
+                    let sinks_ref = &sinks;
+                    s.spawn(move || {
+                        for i in 0..count {
+                            let off = i * row_w + h_off;
+                            head.push_token_deferred(
+                                &lk[off..off + d],
+                                &lv[off..off + d],
+                                stored_positions[i],
+                                base_true_pos + i as u64,
+                                token_ids[i],
+                                sinks_ref[i],
+                                cfg,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for (h_idx, head) in self.heads.iter_mut().enumerate() {
+                let l_idx = h_idx / kv_heads;
+                let h = h_idx % kv_heads;
+                let lk = layer_ks[l_idx];
+                let lv = layer_vs[l_idx];
+                let h_off = h * d;
+                for i in 0..count {
+                    let off = i * row_w + h_off;
+                    head.push_token_deferred(
+                        &lk[off..off + d],
+                        &lv[off..off + d],
+                        stored_positions[i],
+                        base_true_pos + i as u64,
+                        token_ids[i],
+                        sinks[i],
+                        cfg,
+                    );
+                }
+            }
+        }
+        self.true_len += count as u64;
+    }
+
+    /// Drains pending `[bridge]` tokens into `[wells]` across all heads without CPU merge.
+    pub fn drain_bridges_unmerged(&mut self) {
+        if self.heads.len() > 1 && self.heads.iter().any(|h| !h.bridge.is_empty()) {
+            let cfg = &self.cfg;
+            let rope = &self.rope;
+            std::thread::scope(|s| {
+                for head in &mut self.heads {
+                    if !head.bridge.is_empty() {
+                        s.spawn(move || {
+                            head.drain_bridge_unmerged(cfg, rope);
+                        });
+                    }
+                }
+            });
+        } else {
+            for head in &mut self.heads {
+                head.drain_bridge_unmerged(&self.cfg, &self.rope);
+            }
+        }
+    }
+
+    pub fn heads(&self) -> &[HeadField] {
+        &self.heads
+    }
+
+    pub fn heads_mut(&mut self) -> &mut [HeadField] {
+        &mut self.heads
+    }
     pub fn flush_bridges(&mut self) {
         if self.heads.len() > 1 && self.heads.iter().any(|h| !h.bridge.is_empty()) {
             let cfg = &self.cfg;

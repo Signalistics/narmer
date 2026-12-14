@@ -145,6 +145,22 @@ impl NarmerSession {
             .push_token_batch_planar(layer_ks, layer_vs, stored_positions, token_ids);
     }
 
+    /// Feeds a planar batch without running CPU `merge_to_budget` (pair with GPU batched compaction).
+    pub fn push_token_batch_planar_deferred(
+        &mut self,
+        layer_ks: &[&[f32]],
+        layer_vs: &[&[f32]],
+        stored_positions: &[f32],
+        token_ids: &[u32],
+    ) {
+        self.field.push_token_batch_planar_deferred(
+            layer_ks,
+            layer_vs,
+            stored_positions,
+            token_ids,
+        );
+    }
+
     /// Forces bridge absorption across all layers/heads.
     pub fn flush_bridges(&mut self) {
         self.field.flush_bridges();

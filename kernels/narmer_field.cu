@@ -6,6 +6,9 @@
 #include "narmer_common.h"
 
 #include <string.h>
+#if !defined(__CUDACC_RTC__)
+#include <mutex>
+#endif
 
 namespace {
 struct NmCudaGraphKey {
@@ -38,6 +41,9 @@ struct NmCudaScratch {
 };
 
 static NmCudaScratch g_nm_cuda_scratch;
+#if !defined(__CUDACC_RTC__)
+static std::mutex g_nm_cuda_scratch_mu;
+#endif
 
 static void nm_cuda_invalidate_graph() {
     if (g_nm_cuda_scratch.has_graph && g_nm_cuda_scratch.graph_exec) {
@@ -49,6 +55,9 @@ static void nm_cuda_invalidate_graph() {
 
 static cudaError_t nm_cuda_ensure_scratch(size_t k_elems, size_t d_elems) {
     if (k_elems > g_nm_cuda_scratch.k_unit_elems) {
+        if (g_nm_cuda_scratch.k_unit || g_nm_cuda_scratch.has_graph) {
+            (void)cudaDeviceSynchronize();
+        }
         nm_cuda_invalidate_graph();
         if (g_nm_cuda_scratch.k_unit) (void)cudaFree(g_nm_cuda_scratch.k_unit);
         g_nm_cuda_scratch.k_unit = nullptr;
@@ -58,6 +67,9 @@ static cudaError_t nm_cuda_ensure_scratch(size_t k_elems, size_t d_elems) {
         g_nm_cuda_scratch.k_unit_elems = k_elems;
     }
     if (d_elems > g_nm_cuda_scratch.dist_elems) {
+        if (g_nm_cuda_scratch.dist_mat || g_nm_cuda_scratch.has_graph) {
+            (void)cudaDeviceSynchronize();
+        }
         nm_cuda_invalidate_graph();
         if (g_nm_cuda_scratch.dist_mat) (void)cudaFree(g_nm_cuda_scratch.dist_mat);
         g_nm_cuda_scratch.dist_mat = nullptr;
@@ -237,6 +249,9 @@ cudaError_t nm_cuda_launch_merge_to_budget(
     cudaStream_t stream
 ) {
     if (n_start <= target_cap) return cudaSuccess;
+#if !defined(__CUDACC_RTC__)
+    std::lock_guard<std::mutex> scratch_lock(g_nm_cuda_scratch_mu);
+#endif
     size_t d_elems = (size_t)n_start * n_start;
 
     // Fast path: 2-kernel launch (fused-norm tiled Gram init + single persistent-workgroup
@@ -396,6 +411,9 @@ cudaError_t nm_cuda_launch_merge_to_budget_batched(
 ) {
     if (num_heads == 0u || n_start <= target_cap) return cudaSuccess;
     if (n_start <= NM_FUSED_MAX_WELLS) {
+#if !defined(__CUDACC_RTC__)
+        std::lock_guard<std::mutex> scratch_lock(g_nm_cuda_scratch_mu);
+#endif
         size_t d_elems = (size_t)num_heads * n_start * n_start;
         cudaError_t err = nm_cuda_ensure_scratch(0u, d_elems);
         if (err != cudaSuccess) return err;
