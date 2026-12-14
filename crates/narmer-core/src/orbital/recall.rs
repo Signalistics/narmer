@@ -272,13 +272,20 @@ pub fn select_for_recall_multi_query(
                 *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * cos_margin);
             }
         }
-        // Secondary hubness-removed centered-cosine RRF channel (weight 0.55x of primary semantic):
-        // lifts out-of-distribution needles and specific facts without displacing on-topic core
-        // sections that dominate raw cosine.
+        // Secondary hubness-removed centered-cosine RRF channel:
+        // Self-adapts to the primary raw-cosine peak so on-topic manuals/codebases (high raw
+        // cosine peak >= 0.65) keep gentle centering (0.40x) and never displace core passages,
+        // while buried needles in flat background haystacks (low raw peak <= 0.44) get strong
+        // hubness removal (up to 0.95x).
         if !centered_lists.is_empty() {
+            let raw_peak = sem_lists
+                .first()
+                .and_then(|(_, list)| list.first().map(|&(_, c)| c))
+                .unwrap_or(0.5);
+            let hub_weight = (0.95 - 2.2 * (raw_peak - 0.42).max(0.0)).clamp(0.40, 0.95);
             let total_cw: f32 = centered_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
             for (q_weight, ctr_ranked) in &centered_lists {
-                let norm_w = 0.55
+                let norm_w = hub_weight
                     * (*q_weight / total_cw)
                     * (centered_lists.len() as f32).sqrt().min(1.6);
                 for (rank, &(id, ctr_cos)) in ctr_ranked.iter().enumerate() {
