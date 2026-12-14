@@ -100,6 +100,8 @@ pub struct HeadField {
     row_best_j: Vec<usize>,
     row_best_valid: bool,
     row_best_focus: Option<u16>,
+    /// Per-head recycled `head_dim`-sized `Vec<f32>` pool to eliminate cross-thread allocator contention.
+    vec_pool: Vec<Vec<f32>>,
     anchor: Vec<ExactKv>,
     wells: Vec<Well>,
     recalled: Vec<ExactKv>,
@@ -123,6 +125,7 @@ impl HeadField {
             row_best_j: vec![0; max_wells],
             row_best_valid: false,
             row_best_focus: None,
+            vec_pool: Vec::with_capacity(cfg.bridge_cap * 4),
             anchor: Vec::with_capacity(cfg.anchor_cap),
             wells: Vec::with_capacity(max_wells),
             recalled: Vec::with_capacity(cfg.recalled_cap),
@@ -185,6 +188,24 @@ impl HeadField {
         });
     }
 
+    #[inline]
+    fn alloc_vec_from(&mut self, src: &[f32]) -> Vec<f32> {
+        if let Some(mut v) = self.vec_pool.pop() {
+            v.clear();
+            v.extend_from_slice(src);
+            v
+        } else {
+            src.to_vec()
+        }
+    }
+
+    #[inline]
+    fn recycle_vec(&mut self, v: Vec<f32>) {
+        if v.capacity() >= self.head_dim && self.vec_pool.len() < 1024 {
+            self.vec_pool.push(v);
+        }
+    }
+
     /// Pushes one newly decoded/prefilled token into `[window]`.
     /// When `[window]` overflows, the oldest token moves to `[bridge]`.
     /// When `[bridge]` reaches `bridge_cap`, it is batch-absorbed into `[gist wells]`.
@@ -199,9 +220,11 @@ impl HeadField {
         cfg: &NarmerConfig,
         rope: &RopeTable,
     ) {
+        let kv = self.alloc_vec_from(k_post);
+        let vv = self.alloc_vec_from(v);
         self.window.push_back(WindowEntry {
-            k_post: k_post.to_vec(),
-            v: v.to_vec(),
+            k_post: kv,
+            v: vv,
             stored_pos,
             true_pos,
             token_id,
@@ -212,6 +235,8 @@ impl HeadField {
             if let Some(evicted) = self.window.pop_front() {
                 if cfg.mode == OperatingMode::StreamingBaseline {
                     // Equal-memory streaming baseline discards tokens leaving the window.
+                    self.recycle_vec(evicted.k_post);
+                    self.recycle_vec(evicted.v);
                     continue;
                 }
                 self.bridge.push_back(evicted);
@@ -226,27 +251,69 @@ impl HeadField {
     /// Absorbs all pending `[bridge]` tokens into `[gist wells]` and merges back to `gist_cap`.
     pub fn absorb_bridge(&mut self, cfg: &NarmerConfig, rope: &RopeTable) {
         if self.bridge.is_empty() || cfg.mode == OperatingMode::StreamingBaseline {
-            self.bridge.clear();
+            while let Some(e) = self.bridge.pop_front() {
+                self.recycle_vec(e.k_post);
+                self.recycle_vec(e.v);
+            }
             return;
         }
 
         let old_n = self.wells.len();
-        let mut k_pre_buf = vec![0.0; self.head_dim];
+        let half_rot = rope.rotary_dim() / 2;
+        let mut sin_buf = vec![0.0_f32; half_rot];
+        let mut cos_buf = vec![1.0_f32; half_rot];
+        let mut step_sin = vec![0.0_f32; half_rot];
+        let mut step_cos = vec![1.0_f32; half_rot];
+        if half_rot > 0 {
+            rope.fill_sin_cos(-1.0, &mut step_sin, &mut step_cos);
+        }
+        let mut prev_pos = f32::NAN;
+        let mut run_steps = 0usize;
+
         while let Some(entry) = self.bridge.pop_front() {
             if entry.is_sink {
                 self.total_filtered_sinks += 1;
+                self.recycle_vec(entry.k_post);
+                self.recycle_vec(entry.v);
                 continue;
             }
-            rope.inverse_rotate(&entry.k_post, &mut k_pre_buf, entry.stored_pos);
-            let k_norm = l2_norm(&k_pre_buf);
+            let mut k_pre_vec = if let Some(mut v) = self.vec_pool.pop() {
+                v.resize(self.head_dim, 0.0);
+                v
+            } else {
+                vec![0.0_f32; self.head_dim]
+            };
+            if half_rot > 0 {
+                if entry.stored_pos == prev_pos + 1.0 && run_steps < 64 {
+                    for k in 0..half_rot {
+                        let s = sin_buf[k];
+                        let c = cos_buf[k];
+                        let ss = step_sin[k];
+                        let sc = step_cos[k];
+                        sin_buf[k] = s * sc + c * ss;
+                        cos_buf[k] = c * sc - s * ss;
+                    }
+                    run_steps += 1;
+                } else {
+                    rope.fill_sin_cos(-entry.stored_pos, &mut sin_buf, &mut cos_buf);
+                    run_steps = 0;
+                }
+                prev_pos = entry.stored_pos;
+                rope.rotate_with_sc(&entry.k_post, &mut k_pre_vec, &sin_buf, &cos_buf);
+            } else {
+                k_pre_vec.copy_from_slice(&entry.k_post);
+            }
+            self.recycle_vec(entry.k_post);
+
+            let k_norm = l2_norm(&k_pre_vec);
             let new_idx = self.wells.len();
-            self.push_k_unit(&k_pre_buf, k_norm);
+            self.push_k_unit(&k_pre_vec, k_norm);
             let k_unit_slice = &self.k_unit_flat[new_idx * self.head_dim..(new_idx + 1) * self.head_dim];
             let topic_id = self
                 .codebook
                 .assign_and_update_unit(k_unit_slice, k_norm, entry.true_pos);
             self.wells.push(Well {
-                k_pre: k_pre_buf.clone(),
+                k_pre: k_pre_vec,
                 v: entry.v,
                 k_norm,
                 mass: 1.0,
@@ -527,6 +594,8 @@ impl HeadField {
 
             let wi = &mut self.wells[best_i];
             merge_wells_in_place(wi, &wj, cfg);
+            self.recycle_vec(wj.k_pre);
+            self.recycle_vec(wj.v);
             self.update_k_unit(best_i);
             self.recompute_dist_row(best_i);
             self.total_merges += 1;
