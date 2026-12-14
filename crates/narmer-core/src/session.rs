@@ -133,6 +133,18 @@ impl NarmerSession {
             .push_token_batch(ks, vs, stored_positions, token_ids);
     }
 
+    /// Feeds a batch of tokens directly from per-layer contiguous buffers with zero transpose.
+    pub fn push_token_batch_planar(
+        &mut self,
+        layer_ks: &[&[f32]],
+        layer_vs: &[&[f32]],
+        stored_positions: &[f32],
+        token_ids: &[u32],
+    ) {
+        self.field
+            .push_token_batch_planar(layer_ks, layer_vs, stored_positions, token_ids);
+    }
+
     /// Forces bridge absorption across all layers/heads.
     pub fn flush_bridges(&mut self) {
         self.field.flush_bridges();
@@ -151,6 +163,11 @@ impl NarmerSession {
     /// Materializes dense frames across every `(layer, kv_head)` in flat `[layer * num_kv_heads + head]` order.
     pub fn materialize_all_dense(&self) -> Vec<MaterializedFrame> {
         self.field.materialize_all_dense()
+    }
+
+    /// Materializes dense interleaved per-layer KV frames across all global layers in parallel.
+    pub fn materialize_layers_dense_interleaved(&self) -> (usize, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        self.field.materialize_layers_dense_interleaved()
     }
 
     /// Records per-gist-slot attention weights for `(layer, kv_head)`.

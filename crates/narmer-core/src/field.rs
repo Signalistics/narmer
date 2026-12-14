@@ -108,6 +108,8 @@ pub struct HeadField {
     /// Per-head recycled `head_dim`-sized `Vec<f32>` pool to eliminate cross-thread allocator contention.
     vec_pool: Vec<Vec<f32>>,
     anchor: Vec<ExactKv>,
+    /// Pre-rotated anchor keys at positions `0..anchor.len()` (immutable across compactions).
+    anchor_k_post: Vec<f32>,
     wells: Vec<Well>,
     recalled: Vec<ExactKv>,
     bridge: VecDeque<WindowEntry>,
@@ -136,6 +138,7 @@ impl HeadField {
             row_best_focus: None,
             vec_pool: Vec::with_capacity(cfg.bridge_cap * 4),
             anchor: Vec::with_capacity(cfg.anchor_cap),
+            anchor_k_post: Vec::with_capacity(cfg.anchor_cap * cfg.head_dim),
             wells: Vec::with_capacity(max_wells),
             recalled: Vec::with_capacity(cfg.recalled_cap),
             bridge: VecDeque::with_capacity(cfg.bridge_cap + 1),
@@ -188,8 +191,20 @@ impl HeadField {
         if self.anchor.len() >= cap {
             return;
         }
+        let anchor_idx = self.anchor.len();
         let mut k_pre = vec![0.0; self.head_dim];
         rope.inverse_rotate(k_post, &mut k_pre, stored_pos);
+        let start = self.anchor_k_post.len();
+        self.anchor_k_post.resize(start + self.head_dim, 0.0);
+        if stored_pos == anchor_idx as f32 {
+            self.anchor_k_post[start..start + self.head_dim].copy_from_slice(k_post);
+        } else {
+            rope.rotate(
+                &k_pre,
+                &mut self.anchor_k_post[start..start + self.head_dim],
+                anchor_idx as f32,
+            );
+        }
         self.anchor.push(ExactKv {
             k_pre,
             v: v.to_vec(),
@@ -851,12 +866,13 @@ impl HeadField {
             + self.bridge.len()
             + self.window.len();
 
-        let mut k_frame = vec![0.0_f32; total_len * self.head_dim];
-        let mut v_frame = vec![0.0_f32; total_len * self.head_dim];
-        let mut attn_bias = vec![0.0_f32; total_len];
+        let d = self.head_dim;
+        let mut k_frame = Vec::with_capacity(total_len * d);
+        let mut v_frame = Vec::with_capacity(total_len * d);
+        let mut attn_bias = Vec::with_capacity(total_len);
         let mut slot_kinds = Vec::with_capacity(total_len);
 
-        let mut cursor = 0usize;
+        let mut k_tmp = vec![0.0_f32; d];
         let half_rot = rope.rotary_dim() / 2;
         let mut sin_buf = vec![0.0_f32; half_rot];
         let mut cos_buf = vec![1.0_f32; half_rot];
@@ -866,57 +882,39 @@ impl HeadField {
             rope.fill_sin_cos(1.0, &mut step_sin, &mut step_cos);
         }
 
-        // 1. Anchor [0 .. anchor_len) — integer positions 0, 1, 2, ...
-        for (i, a) in self.anchor.iter().enumerate() {
-            let off = cursor * self.head_dim;
-            if half_rot > 0 {
-                if i % 64 == 0 {
-                    rope.fill_sin_cos(i as f32, &mut sin_buf, &mut cos_buf);
-                } else {
-                    for k in 0..half_rot {
-                        let s = sin_buf[k];
-                        let c = cos_buf[k];
-                        let ss = step_sin[k];
-                        let sc = step_cos[k];
-                        sin_buf[k] = s * sc + c * ss;
-                        cos_buf[k] = c * sc - s * ss;
-                    }
-                }
-                rope.rotate_with_sc(&a.k_pre, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
-            } else {
-                k_frame[off..off + self.head_dim].copy_from_slice(&a.k_pre);
+        // 1. Anchor [0 .. anchor_len) — reuse pre-rotated keys directly!
+        if !self.anchor.is_empty() {
+            k_frame.extend_from_slice(&self.anchor_k_post);
+            for a in &self.anchor {
+                v_frame.extend_from_slice(&a.v);
             }
-            v_frame[off..off + self.head_dim].copy_from_slice(&a.v);
-            attn_bias[cursor] = 0.0;
-            slot_kinds.push(SlotKind::Anchor);
-            cursor += 1;
+            attn_bias.resize(self.anchor.len(), 0.0);
+            slot_kinds.resize(self.anchor.len(), SlotKind::Anchor);
         }
 
         // 2. Gist wells at mapped frame positions with log-mass additive bias
-        let gist_offset = cursor;
+        let gist_offset = self.anchor.len();
         let gist_count = self.wells.len();
         for (i, w) in self.wells.iter().enumerate() {
-            let off = cursor * self.head_dim;
-            let pos = plan.gist_positions[i];
             if half_rot > 0 {
+                let pos = plan.gist_positions[i];
                 rope.fill_sin_cos(pos, &mut sin_buf, &mut cos_buf);
-                rope.rotate_with_sc(&w.k_pre, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+                rope.rotate_with_sc(&w.k_pre, &mut k_tmp, &sin_buf, &cos_buf);
+                k_frame.extend_from_slice(&k_tmp);
             } else {
-                k_frame[off..off + self.head_dim].copy_from_slice(&w.k_pre);
+                k_frame.extend_from_slice(&w.k_pre);
             }
-            v_frame[off..off + self.head_dim].copy_from_slice(&w.v);
-            attn_bias[cursor] = if w.mass > 1.0 {
-                cfg.mass_bias_alpha * w.mass.ln()
+            v_frame.extend_from_slice(&w.v);
+            attn_bias.push(if w.mass > 1.0 {
+                cfg.mass_bias_alpha * fast_exact_mass_ln(w.mass)
             } else {
                 0.0
-            };
+            });
             slot_kinds.push(SlotKind::Gist);
-            cursor += 1;
         }
 
         // 3. Ephemeral recalled pool immediately behind bridge/window (unit-step positions)
         for (i, r) in self.recalled.iter().enumerate() {
-            let off = cursor * self.head_dim;
             if half_rot > 0 {
                 if i % 64 == 0 {
                     rope.fill_sin_cos(plan.recalled_start + i as f32, &mut sin_buf, &mut cos_buf);
@@ -930,53 +928,51 @@ impl HeadField {
                         cos_buf[k] = c * sc - s * ss;
                     }
                 }
-                rope.rotate_with_sc(&r.k_pre, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+                rope.rotate_with_sc(&r.k_pre, &mut k_tmp, &sin_buf, &cos_buf);
+                k_frame.extend_from_slice(&k_tmp);
             } else {
-                k_frame[off..off + self.head_dim].copy_from_slice(&r.k_pre);
+                k_frame.extend_from_slice(&r.k_pre);
             }
-            v_frame[off..off + self.head_dim].copy_from_slice(&r.v);
-            attn_bias[cursor] = 0.0;
+            v_frame.extend_from_slice(&r.v);
+            attn_bias.push(0.0);
             slot_kinds.push(SlotKind::Recalled);
-            cursor += 1;
         }
 
         // 4. Bridge via composed RoPE shift R(x_frame - x_stored) — reuse trig across constant-delta runs
         let mut last_delta = f32::NAN;
         for (i, b) in self.bridge.iter().enumerate() {
-            let off = cursor * self.head_dim;
-            let delta = (plan.bridge_start + i as f32) - b.stored_pos;
             if half_rot > 0 {
+                let delta = (plan.bridge_start + i as f32) - b.stored_pos;
                 if delta != last_delta {
                     rope.fill_sin_cos(delta, &mut sin_buf, &mut cos_buf);
                     last_delta = delta;
                 }
-                rope.rotate_with_sc(&b.k_post, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+                rope.rotate_with_sc(&b.k_post, &mut k_tmp, &sin_buf, &cos_buf);
+                k_frame.extend_from_slice(&k_tmp);
             } else {
-                k_frame[off..off + self.head_dim].copy_from_slice(&b.k_post);
+                k_frame.extend_from_slice(&b.k_post);
             }
-            v_frame[off..off + self.head_dim].copy_from_slice(&b.v);
-            attn_bias[cursor] = 0.0;
+            v_frame.extend_from_slice(&b.v);
+            attn_bias.push(0.0);
             slot_kinds.push(SlotKind::Bridge);
-            cursor += 1;
         }
 
         // 5. Recent exact window via composed RoPE shift R(x_frame - x_stored) — reuse trig across constant-delta runs
         for (i, w) in self.window.iter().enumerate() {
-            let off = cursor * self.head_dim;
-            let delta = (plan.window_start + i as f32) - w.stored_pos;
             if half_rot > 0 {
+                let delta = (plan.window_start + i as f32) - w.stored_pos;
                 if delta != last_delta {
                     rope.fill_sin_cos(delta, &mut sin_buf, &mut cos_buf);
                     last_delta = delta;
                 }
-                rope.rotate_with_sc(&w.k_post, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+                rope.rotate_with_sc(&w.k_post, &mut k_tmp, &sin_buf, &cos_buf);
+                k_frame.extend_from_slice(&k_tmp);
             } else {
-                k_frame[off..off + self.head_dim].copy_from_slice(&w.k_post);
+                k_frame.extend_from_slice(&w.k_post);
             }
-            v_frame[off..off + self.head_dim].copy_from_slice(&w.v);
-            attn_bias[cursor] = 0.0;
+            v_frame.extend_from_slice(&w.v);
+            attn_bias.push(0.0);
             slot_kinds.push(SlotKind::Window);
-            cursor += 1;
         }
 
         MaterializedFrame {
@@ -1310,6 +1306,85 @@ impl SemanticField {
         self.true_len += count as u64;
     }
 
+    /// Ingests a batch of tokens directly from per-layer contiguous GPU downloads
+    /// (`layer_ks[l]` and `layer_vs[l]` each have shape `[count * num_kv_heads * head_dim]`)
+    /// with zero intermediate per-token transpose allocations.
+    pub fn push_token_batch_planar(
+        &mut self,
+        layer_ks: &[&[f32]],
+        layer_vs: &[&[f32]],
+        stored_positions: &[f32],
+        token_ids: &[u32],
+    ) {
+        let count = token_ids.len();
+        debug_assert_eq!(layer_ks.len(), self.cfg.num_global_layers);
+        debug_assert_eq!(layer_vs.len(), self.cfg.num_global_layers);
+        debug_assert_eq!(stored_positions.len(), count);
+        if count == 0 {
+            return;
+        }
+        let d = self.cfg.head_dim;
+        let kv_heads = self.cfg.num_kv_heads;
+        let row_w = kv_heads * d;
+        let base_true_pos = self.true_len;
+        let sinks: Vec<bool> = token_ids
+            .iter()
+            .map(|id| self.sink_tokens.contains(id))
+            .collect();
+        let cfg = &self.cfg;
+        let rope = &self.rope;
+
+        if self.heads.len() > 1 && count >= 16 {
+            std::thread::scope(|s| {
+                for (h_idx, head) in self.heads.iter_mut().enumerate() {
+                    let l_idx = h_idx / kv_heads;
+                    let h = h_idx % kv_heads;
+                    let lk = layer_ks[l_idx];
+                    let lv = layer_vs[l_idx];
+                    let h_off = h * d;
+                    let sinks_ref = &sinks;
+                    s.spawn(move || {
+                        for i in 0..count {
+                            let off = i * row_w + h_off;
+                            head.push_token(
+                                &lk[off..off + d],
+                                &lv[off..off + d],
+                                stored_positions[i],
+                                base_true_pos + i as u64,
+                                token_ids[i],
+                                sinks_ref[i],
+                                cfg,
+                                rope,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for (h_idx, head) in self.heads.iter_mut().enumerate() {
+                let l_idx = h_idx / kv_heads;
+                let h = h_idx % kv_heads;
+                let lk = layer_ks[l_idx];
+                let lv = layer_vs[l_idx];
+                let h_off = h * d;
+                for i in 0..count {
+                    let off = i * row_w + h_off;
+                    head.push_token(
+                        &lk[off..off + d],
+                        &lv[off..off + d],
+                        stored_positions[i],
+                        base_true_pos + i as u64,
+                        token_ids[i],
+                        sinks[i],
+                        cfg,
+                        rope,
+                    );
+                }
+            }
+        }
+        self.true_len += count as u64;
+    }
+
     /// Forces absorption of any tokens currently queued in `[bridge]` across all heads.
     pub fn flush_bridges(&mut self) {
         if self.heads.len() > 1 && self.heads.iter().any(|h| !h.bridge.is_empty()) {
@@ -1390,6 +1465,62 @@ impl SemanticField {
                 .map(|h| h.join().expect("materialize worker panicked"))
                 .collect()
         })
+    }
+
+    /// Materializes dense frames across all global layers in parallel, returning
+    /// `(n_slots, per_layer_k_interleaved, per_layer_v_interleaved)` ready for direct GPU upload.
+    pub fn materialize_layers_dense_interleaved(&self) -> (usize, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let frames = self.materialize_all_dense();
+        let num_layers = self.cfg.num_global_layers;
+        let kv_heads = self.cfg.num_kv_heads;
+        let d = self.cfg.head_dim;
+        let row_w = kv_heads * d;
+        let n_slots = frames.first().map_or(0, |f| f.len);
+
+        if num_layers <= 1 {
+            let mut k_inter = Vec::with_capacity(n_slots * row_w);
+            let mut v_inter = Vec::with_capacity(n_slots * row_w);
+            for pos in 0..n_slots {
+                for h in 0..kv_heads {
+                    let off = pos * d;
+                    k_inter.extend_from_slice(&frames[h].k_frame[off..off + d]);
+                    v_inter.extend_from_slice(&frames[h].v_frame[off..off + d]);
+                }
+            }
+            return (n_slots, vec![k_inter], vec![v_inter]);
+        }
+
+        let pairs: Vec<(Vec<f32>, Vec<f32>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..num_layers)
+                .map(|l_idx| {
+                    let layer_frames = &frames[l_idx * kv_heads..(l_idx + 1) * kv_heads];
+                    s.spawn(move || {
+                        let mut k_inter = Vec::with_capacity(n_slots * row_w);
+                        let mut v_inter = Vec::with_capacity(n_slots * row_w);
+                        for pos in 0..n_slots {
+                            let off = pos * d;
+                            for f in layer_frames {
+                                k_inter.extend_from_slice(&f.k_frame[off..off + d]);
+                                v_inter.extend_from_slice(&f.v_frame[off..off + d]);
+                            }
+                        }
+                        (k_inter, v_inter)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("interleave worker panicked"))
+                .collect()
+        });
+
+        let mut layer_k = Vec::with_capacity(num_layers);
+        let mut layer_v = Vec::with_capacity(num_layers);
+        for (k, v) in pairs {
+            layer_k.push(k);
+            layer_v.push(v);
+        }
+        (n_slots, layer_k, layer_v)
     }
 
     /// Reports per-gist-slot attention weights for `(layer, kv_head)` to maintain read protection.
