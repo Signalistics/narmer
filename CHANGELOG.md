@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.1] - 2026-12-14
+
+### Added
+- `narmer-core`, `narmer-gpu`: Added deferred bridge-drain + external merge hooks in `narmer-core` and reusable `CudaFieldCompactor` in `narmer-gpu` (with automatic `>1024`-well round splitting), plus `rocm_proportional_half_gemma4_parity` and `cuda_field_compactor_end_to_end_parity` tests, verified on RTX 5070 Ti (`sm_120`, Windows 11 CUDA 13.5) with Gemma 4 E4B up to 1M tokens (`3.29 GiB` VRAM, `6/6`).
+- `narmer-core`: Added true Okapi BM25 document-length normalization (`content_word_count` on `RecordMeta`, `OrbitalStore::avg_content_words`, `k1 = 1.2`, `b = 0.65`).
+- `narmer-core`: Added Stage-5 Maximal Marginal Relevance (`NarmerConfig::recall_mmr_lambda`, default `0.78`) diversity reranking using resident L2 embeddings.
+- `narmer-core`: Added running corpus embedding centroid tracking (`OrbitalStore::embedding_centroid_unit`) and peak-adaptive dual-channel raw + document-centroid hubness-removed cosine RRF (`0.35×`–`1.15×` secondary channel, `beta = 0.95`).
+- `narmer-core`: Added Stage-4 bounded content-word bigram/phrase matching bonus and unit test coverage for BM25 length normalization, MMR diversity, and centroid hubness removal.
+
+### Changed
+- `narmer-core`: Added top-6 query-IDF coverage gating for lexical RRF, tightened default `recall_rrf_k` (`60.0 → 24.0`), raised above-floor cosine margin contrast, widened the semantic candidate pool (`48 → 192`), and damped Stage-2 entity fanout (`0.55 → 0.35`) when hybrid dense recall is active.
+- End-to-end R9700 qualification (`Swift-Qwen4-35B-A3B` + DFlash2): NoLiMa 64K retrieval Recall@12 rose from `73.5%` to **`95.6%`** (`65/68`; **`85.3%`** live LLM end-to-end across all 68 cases at `25.18 GiB`, zero VRAM growth from 16K's **`91.2%`**), and LongBench v2 (`<=64K`, 24 stratified items) reached **`50.0%` (`12/24`, `6/12` dev + `6/12` unseen held-out)** at `268.6 tok/s` vs Full-KV control `60.9%` (`14/23`, `238.9 tok/s`), beating Full-KV on Code Repository (`5/5` vs `4/5`) and Single-Document QA (`3/4` vs `2/4`).
+
+### Fixed
+- `narmer-gpu`: Fixed multi-threaded GPU scratch reallocation race in `narmer_field.cu` and `narmer_field.hip` with `std::mutex` + pre-free device synchronization.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

@@ -50,8 +50,11 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 
 ### Zero-Keyword & Real-World Document Benchmarks (R9700, Hybrid `Qwen3-Embedding-0.6B-Q` + BM25)
 
-- **NoLiMa 16K** (zero lexical overlap between question and needle, 10-case stratified slice including 2-hop hard): Full-KV + DFlash2 scored **`9/10` (90%)**; lexical-only `narmer` scored `0/10`; **Hybrid `narmer` + DFlash2 scored `10/10` (100%)** in `33.7 s` (`128.0 ms` avg recall, `232.5 tok/s` decode, `25.18 GiB` VRAM).
-- **LongBench v2 (`<=64K`, 12-item 6-domain slice, `max_new=2048`):** On the 11 items fitting inside `72K` Full-KV, Full-KV + DFlash2 scored **`5/11` (45.5%)** and Hybrid `narmer` (`10,240` physical ctx, `3,584` recalled cap) scored **`4/11` (36.4%)**, matching Full-KV on 5 of 6 domains (`2/2` Code Repository, `1/2` Structured Data, `1/2` Multi-Document QA) while also running the `88.6K`-token item that exceeded Full-KV context.
+Evaluated end-to-end with unmodified `Swift-Qwen4-35B-A3B` + DFlash2 (`Qwen/Qwen3-Embedding-0.6B-Q` on CPU, `0` VRAM):
+
+- **NoLiMa `16K` (all 68 official cases, standard + hard, 1-hop + 2-hop):** **`62/68` (`91.2%`)** live end-to-end (`100%` retrieval Recall@12, `127.9 ms` avg recall, `231.0 tok/s` decode, `25.18 GiB` VRAM).
+- **NoLiMa `64K` (all 68 official cases, standard + hard, 1-hop + 2-hop):** **`58/68` (`85.3%`)** live end-to-end (`95.6%` retrieval Recall@12, `131.6 ms` avg recall, `239.6 tok/s` decode, **`25.18 GiB` VRAM** — `0.00 GiB` growth from `16K` to `64K`).
+- **LongBench v2 (`<=64K`, 24-item 6-domain stratified slice, `max_new = 2048`):** Full-KV + DFlash2 (`73,728` ctx) scored **`14/23` (`60.9%`)** at `238.9 tok/s` (`26.65 GiB`, 1 item skipped at `88.6K` tokens); Hybrid `narmer` (`10,240` physical ctx, `3,584` recalled cap) scored **`12/24` (`50.0%`)** at **`268.6 tok/s`** (`26.22 GiB`), outperforming Full-KV on **Code Repository Understanding (`5/5` vs `4/5`)** and **Single-Document QA (`3/4` vs `2/4`)**.
 
 ### NVIDIA GB10 (`sm_121`, CUDA) & AMD R9700 (`gfx1201`, ROCm) — Tessera `Swift-Qwen4-35B-A3B`
 
