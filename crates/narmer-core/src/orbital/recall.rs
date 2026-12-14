@@ -187,9 +187,9 @@ pub fn select_for_recall_multi_query(
     // core sections in manuals/codebases) AND a secondary All-But-The-Top document-centroid
     // centered cosine channel (removes corpus-style hubness so unique out-of-distribution needles
     // and buried facts surface cleanly) and fuse both via RRF.
-    let pool_cap = (cfg.recall_max_records * 8).max(128);
+    let pool_cap = (cfg.recall_max_records * 12).max(192);
     let centroid = store.embedding_centroid_unit();
-    let hub_beta = 0.90_f32;
+    let hub_beta = 0.95_f32;
     let mut sem_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
     let mut centered_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
     for (q_vec, q_weight) in &q_embs_norm {
@@ -282,7 +282,7 @@ pub fn select_for_recall_multi_query(
                 .first()
                 .and_then(|(_, list)| list.first().map(|&(_, c)| c))
                 .unwrap_or(0.5);
-            let hub_weight = (0.95 - 2.2 * (raw_peak - 0.42).max(0.0)).clamp(0.40, 0.95);
+            let hub_weight = (1.15 - 3.2 * (raw_peak - 0.42).max(0.0)).clamp(0.35, 1.15);
             let total_cw: f32 = centered_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
             for (q_weight, ctr_ranked) in &centered_lists {
                 let norm_w = hub_weight
@@ -292,7 +292,7 @@ pub fn select_for_recall_multi_query(
                     let rrf =
                         cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
                     let ctr_margin = (ctr_cos - 0.14).max(0.0);
-                    *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 3.5 * ctr_margin);
+                    *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * ctr_margin);
                 }
             }
         }
@@ -333,6 +333,9 @@ pub fn select_for_recall_multi_query(
             }
 
             // Follow shared entities (solves multi-hop variable tracking and HotpotQA bridges).
+            // Under hybrid dense recall, damp recurring entity fanout slightly so frequent
+            // character/module mentions do not crowd out unique zero-overlap evidence.
+            let ent_scale = if hybrid_active { 0.35 } else { 0.55 };
             for ent in &meta.entities {
                 if let Some(neighbors) = store.entity_records(ent) {
                     // Cap fanout on very common entities.
@@ -347,7 +350,7 @@ pub fn select_for_recall_multi_query(
                         if nm.true_pos >= window_floor && !nm.is_summary {
                             continue;
                         }
-                        let boost = seed_score * 0.55 * decay * fanout_scale;
+                        let boost = seed_score * ent_scale * decay * fanout_scale;
                         let entry = scores.entry(nbr_id).or_insert(0.0);
                         *entry = entry.max(boost);
                         if visited.insert(nbr_id) {
