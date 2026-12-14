@@ -179,10 +179,22 @@ pub fn select_for_recall_multi_query(
     }
 
     // Stage 1B: Optional dense semantic cosine search over resident embeddings (single or multi-query).
+    // On multi-passage documents (>=16 embeddings), compute BOTH raw cosine (preserves on-topic
+    // core sections in manuals/codebases) AND a secondary All-But-The-Top document-centroid
+    // centered cosine channel (removes corpus-style hubness so unique out-of-distribution needles
+    // and buried facts surface cleanly) and fuse both via RRF.
     let pool_cap = (cfg.recall_max_records * 8).max(128);
+    let centroid = store.embedding_centroid_unit();
+    let hub_beta = 0.90_f32;
     let mut sem_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
+    let mut centered_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
     for (q_vec, q_weight) in &q_embs_norm {
-        let mut ranked_q: Vec<(u64, f32)> = Vec::new();
+        let use_centroid = centroid.as_ref().filter(|c| c.len() == q_vec.len());
+        let h_q = use_centroid.map_or(0.0, |c| dot_slice(q_vec, c).clamp(-1.0, 1.0));
+        let q_denom = (1.0 - hub_beta * h_q * h_q).max(1e-4).sqrt();
+
+        let mut ranked_raw: Vec<(u64, f32)> = Vec::new();
+        let mut ranked_ctr: Vec<(u64, f32)> = Vec::new();
         for meta in store.metas() {
             if meta.true_pos >= window_floor && !meta.is_summary {
                 continue;
@@ -193,15 +205,29 @@ pub fn select_for_recall_multi_query(
             if rec_emb.len() != q_vec.len() {
                 continue;
             }
-            let cos = dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0);
-            if cos >= cfg.recall_min_semantic_cosine {
-                ranked_q.push((meta.id, cos));
+            let raw_cos = dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0);
+            if raw_cos >= cfg.recall_min_semantic_cosine {
+                ranked_raw.push((meta.id, raw_cos));
+            }
+            if let Some(c) = use_centroid {
+                let h_e = dot_slice(rec_emb, c).clamp(-1.0, 1.0);
+                let e_denom = (1.0 - hub_beta * h_e * h_e).max(1e-4).sqrt();
+                let centered = ((raw_cos - hub_beta * h_q * h_e) / (q_denom * e_denom))
+                    .clamp(-1.0, 1.0);
+                if raw_cos >= cfg.recall_min_semantic_cosine || centered >= 0.14 {
+                    ranked_ctr.push((meta.id, centered));
+                }
             }
         }
-        ranked_q.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ranked_q.truncate(pool_cap);
-        if !ranked_q.is_empty() {
-            sem_lists.push((*q_weight, ranked_q));
+        ranked_raw.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked_raw.truncate(pool_cap);
+        if !ranked_raw.is_empty() {
+            sem_lists.push((*q_weight, ranked_raw));
+        }
+        if !ranked_ctr.is_empty() {
+            ranked_ctr.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked_ctr.truncate(pool_cap);
+            centered_lists.push((*q_weight, ranked_ctr));
         }
     }
 
@@ -240,6 +266,23 @@ pub fn select_for_recall_multi_query(
                 let rrf = cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
                 let cos_margin = (cos - cfg.recall_min_semantic_cosine).max(0.0);
                 *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * cos_margin);
+            }
+        }
+        // Secondary hubness-removed centered-cosine RRF channel (weight 0.55x of primary semantic):
+        // lifts out-of-distribution needles and specific facts without displacing on-topic core
+        // sections that dominate raw cosine.
+        if !centered_lists.is_empty() {
+            let total_cw: f32 = centered_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
+            for (q_weight, ctr_ranked) in &centered_lists {
+                let norm_w = 0.55
+                    * (*q_weight / total_cw)
+                    * (centered_lists.len() as f32).sqrt().min(1.6);
+                for (rank, &(id, ctr_cos)) in ctr_ranked.iter().enumerate() {
+                    let rrf =
+                        cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
+                    let ctr_margin = (ctr_cos - 0.14).max(0.0);
+                    *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 3.5 * ctr_margin);
+                }
             }
         }
         fused
@@ -339,7 +382,7 @@ pub fn select_for_recall_multi_query(
     // Stage 3: Fault candidate payloads in from disk BEFORE final reranking (§3.3).
     let mut candidates: Vec<(u64, f32)> = scores.into_iter().collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    candidates.truncate((cfg.recall_max_records * 4).max(32));
+    candidates.truncate((cfg.recall_max_records * 6).max(64));
 
     for &(id, _) in &candidates {
         store.ensure_loaded(id, current_turn)?;

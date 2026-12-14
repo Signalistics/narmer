@@ -145,6 +145,8 @@ pub struct OrbitalStore {
     embeddings: Vec<Option<Vec<f32>>>,
     embedding_count: usize,
     embedding_bytes: usize,
+    /// Running unnormalized sum of resident L2 embeddings for O(1) document-centroid hubness removal.
+    embedding_sum: Vec<f64>,
     /// Running sum of `content_word_count` across all records for O(1) BM25 `avgdl`.
     total_content_words: u64,
 }
@@ -190,6 +192,7 @@ impl OrbitalStore {
             embeddings: Vec::new(),
             embedding_count: 0,
             embedding_bytes: 0,
+            embedding_sum: Vec::new(),
             total_content_words: 0,
         })
     }
@@ -236,6 +239,26 @@ impl OrbitalStore {
         self.embedding_count > 0
     }
 
+    /// Number of records currently carrying a dense semantic embedding.
+    pub fn embedding_count(&self) -> usize {
+        self.embedding_count
+    }
+
+    /// Returns the L2-normalized mean direction of all resident embeddings (for
+    /// All-But-The-Top / document-centroid hubness removal), if at least 16 embeddings
+    /// of uniform dimension are stored.
+    pub fn embedding_centroid_unit(&self) -> Option<Vec<f32>> {
+        if self.embedding_count < 16 || self.embedding_sum.is_empty() {
+            return None;
+        }
+        let mean: Vec<f32> = self
+            .embedding_sum
+            .iter()
+            .map(|&s| (s / self.embedding_count as f64) as f32)
+            .collect();
+        normalize_l2_vec(&mean)
+    }
+
     /// Returns the L2-normalized dense semantic embedding for `id`, if present.
     pub fn embedding(&self, id: u64) -> Option<&[f32]> {
         self.embeddings
@@ -255,8 +278,23 @@ impl OrbitalStore {
             self.embedding_bytes = self
                 .embedding_bytes
                 .saturating_sub(prev.len() * std::mem::size_of::<f32>());
+            if self.embedding_sum.len() == prev.len() {
+                for (acc, &v) in self.embedding_sum.iter_mut().zip(prev.iter()) {
+                    *acc -= f64::from(v);
+                }
+            }
         }
         if let Some(normed) = normalize_l2_vec(embedding) {
+            if self.embedding_count == 0 {
+                self.embedding_sum = normed.iter().map(|&v| f64::from(v)).collect();
+            } else if self.embedding_sum.len() == normed.len() {
+                for (acc, &v) in self.embedding_sum.iter_mut().zip(normed.iter()) {
+                    *acc += f64::from(v);
+                }
+            } else {
+                // Mixed embedding dimensions: disable centroid tracking safely.
+                self.embedding_sum.clear();
+            }
             self.embedding_bytes += normed.len() * std::mem::size_of::<f32>();
             self.embedding_count += 1;
             self.embeddings[idx] = Some(normed);
