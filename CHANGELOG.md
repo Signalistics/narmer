@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-14
 
 ### Added
 - `narmer-core`, `narmer-ffi`, `narmer-gpu`: Added `RopeLayout::ProportionalHalf` (`NM_ROPE_PROPORTIONAL_HALF = 2`) for Gemma 4 global attention (`(k, k + head_dim/2)` pairs with `head_dim` frequency denominator and split NOPE bands).
