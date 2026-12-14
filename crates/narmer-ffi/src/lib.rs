@@ -129,6 +129,7 @@ impl TryFrom<&NmConfig> for NarmerConfig {
         let rope_layout = match c.rope_layout {
             0 => RopeLayout::RotateHalf,
             1 => RopeLayout::Interleaved,
+            2 => RopeLayout::ProportionalHalf,
             _ => return Err(NmStatus::ErrConfig),
         };
         Ok(Self {

@@ -1,11 +1,15 @@
 #![cfg(feature = "cuda")]
 #![allow(clippy::needless_range_loop)]
 
+use std::ptr;
+
 use narmer_core::{NarmerConfig, RopeLayout, RopeTable};
 use narmer_gpu::cuda::{
-    CudaBuf, NmPairResult, launch_inv_rope_bridge, launch_inv_rope_bridge_batched,
-    launch_materialize_frame, launch_materialize_frame_batched, launch_merge_to_budget,
-    launch_merge_to_budget_batched,
+    CudaBuf, NmPairResult, device_synchronize, launch_inv_rope_bridge,
+    launch_inv_rope_bridge_batched, launch_inv_rope_bridge_batched_on_stream,
+    launch_materialize_frame, launch_materialize_frame_batched,
+    launch_materialize_frame_batched_on_stream, launch_merge_to_budget,
+    launch_merge_to_budget_batched, launch_merge_to_budget_batched_on_stream,
 };
 
 #[test]
@@ -480,4 +484,329 @@ fn cuda_high_pos_sincosf_and_all_tied_keys_parity() {
         assert!((sum - n_start as f32).abs() < 1e-3);
     }
     eprintln!("CUDA high-pos sincosf (max_err={max_high_pos_err:.2e}) + all-tied 20-head parity PASS");
+}
+
+#[test]
+fn cuda_unaligned_head_dim_parity() {
+    let cfg = NarmerConfig {
+        head_dim: 200,
+        rotary_dim: 64,
+        rope_layout: RopeLayout::RotateHalf,
+        gist_cap: 24,
+        ..NarmerConfig::default()
+    };
+    let n_start = 40usize;
+    let mut k_pre = vec![0.0_f32; n_start * cfg.head_dim];
+    let mut v_gist = vec![0.0_f32; n_start * cfg.head_dim];
+    let mut k_norm = vec![0.0_f32; n_start];
+    for i in 0..n_start {
+        let mut sq = 0.0_f64;
+        for d in 0..cfg.head_dim {
+            let x = (i as f32 * 0.27 + d as f32 * 0.13).sin();
+            k_pre[i * cfg.head_dim + d] = x;
+            v_gist[i * cfg.head_dim + d] = (i as f32 * 0.19 + d as f32 * 0.07).cos();
+            sq += (x as f64) * (x as f64);
+        }
+        k_norm[i] = sq.sqrt() as f32;
+    }
+    let mut d_k = CudaBuf::from_slice(&k_pre).unwrap();
+    let mut d_v = CudaBuf::from_slice(&v_gist).unwrap();
+    let mut d_kn = CudaBuf::from_slice(&k_norm).unwrap();
+    let mut d_m = CudaBuf::from_slice(&vec![1.0_f32; n_start]).unwrap();
+    let mut d_tp = CudaBuf::from_slice(&(0..n_start).map(|i| i as f64).collect::<Vec<_>>()).unwrap();
+    let mut d_r = CudaBuf::from_slice(&vec![0.0_f32; n_start]).unwrap();
+    let mut d_t = CudaBuf::from_slice(&(0..n_start).map(|i| (i % 3) as u16).collect::<Vec<_>>()).unwrap();
+    let mut d_rb = CudaBuf::<NmPairResult>::alloc(n_start).unwrap();
+    let mut d_gb = CudaBuf::<NmPairResult>::alloc(1).unwrap();
+
+    launch_merge_to_budget(
+        &mut d_k,
+        &mut d_v,
+        &mut d_kn,
+        &mut d_m,
+        &mut d_tp,
+        &mut d_r,
+        &mut d_t,
+        &mut d_rb,
+        &mut d_gb,
+        n_start,
+        cfg.gist_cap,
+        &cfg,
+        None,
+    )
+    .expect("unaligned head_dim merge launch");
+
+    let mut h_m = vec![0.0_f32; cfg.gist_cap];
+    d_m.download(&mut h_m).unwrap();
+    let total_mass: f32 = h_m.iter().sum();
+    assert!((total_mass - n_start as f32).abs() < 1e-3);
+}
+
+#[test]
+fn cuda_batched_async_on_stream_pipeline_parity() {
+    let num_heads = 4usize;
+    let n_start = 96usize;
+    let target_cap = 64usize;
+    let cfg = NarmerConfig {
+        head_dim: 128,
+        rotary_dim: 64,
+        rope_layout: RopeLayout::RotateHalf,
+        gist_cap: target_cap,
+        ..NarmerConfig::default()
+    };
+    let rope = RopeTable::new(
+        cfg.head_dim,
+        cfg.rotary_dim,
+        cfg.rope_layout,
+        cfg.rope_theta,
+        cfg.rope_scale,
+        None,
+    );
+    let stored_pos: Vec<f32> = (0..n_start).map(|i| 100.0 + i as f32).collect();
+    let mut k_post = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut v_init = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    for h in 0..num_heads {
+        for i in 0..n_start {
+            let off = (h * n_start + i) * cfg.head_dim;
+            for d in 0..cfg.head_dim {
+                k_post[off + d] = ((h + i) as f32 * 0.13 + d as f32 * 0.029).sin();
+                v_init[off + d] = ((h + i) as f32 * 0.11 + d as f32 * 0.017).cos();
+            }
+        }
+    }
+    let d_kp = CudaBuf::from_slice(&k_post).unwrap();
+    let d_pos = CudaBuf::from_slice(&stored_pos).unwrap();
+    let d_inv = CudaBuf::from_slice(rope.inv_freq()).unwrap();
+    let mut d_pre = CudaBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_kn = CudaBuf::<f32>::alloc(num_heads * n_start).unwrap();
+    let mut d_v = CudaBuf::from_slice(&v_init).unwrap();
+    let mut d_m = CudaBuf::from_slice(&vec![1.0_f32; num_heads * n_start]).unwrap();
+    let mut d_tp = CudaBuf::from_slice(&vec![1.0_f64; num_heads * n_start]).unwrap();
+    let mut d_r = CudaBuf::from_slice(&vec![0.0_f32; num_heads * n_start]).unwrap();
+    let mut d_t = CudaBuf::from_slice(&vec![0_u16; num_heads * n_start]).unwrap();
+    let mut d_rb = CudaBuf::<NmPairResult>::alloc(num_heads * n_start).unwrap();
+    let mut d_gb = CudaBuf::<NmPairResult>::alloc(num_heads).unwrap();
+    let mut d_kf = CudaBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_vf = CudaBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_bf = CudaBuf::<f32>::alloc(num_heads * n_start).unwrap();
+
+    unsafe {
+        launch_inv_rope_bridge_batched_on_stream(
+            &d_kp,
+            &d_pos,
+            &d_inv,
+            &mut d_pre,
+            &mut d_kn,
+            num_heads,
+            n_start,
+            0,
+            &cfg,
+            ptr::null_mut(),
+        )
+        .expect("async inv_rope");
+        launch_merge_to_budget_batched_on_stream(
+            &mut d_pre,
+            &mut d_v,
+            &mut d_kn,
+            &mut d_m,
+            &mut d_tp,
+            &mut d_r,
+            &mut d_t,
+            &mut d_rb,
+            &mut d_gb,
+            num_heads,
+            n_start,
+            target_cap,
+            &cfg,
+            None,
+            ptr::null_mut(),
+        )
+        .expect("async merge");
+        launch_materialize_frame_batched_on_stream(
+            &d_pre,
+            &d_v,
+            &d_pos,
+            &d_m,
+            &d_inv,
+            &mut d_kf,
+            &mut d_vf,
+            &mut d_bf,
+            num_heads,
+            n_start,
+            0,
+            &cfg,
+            ptr::null_mut(),
+        )
+        .expect("async materialize");
+    }
+    device_synchronize().expect("device_synchronize");
+
+    let mut h_m = vec![0.0_f32; num_heads * n_start];
+    d_m.download(&mut h_m).unwrap();
+    for h in 0..num_heads {
+        let sum: f32 = h_m[h * n_start..h * n_start + target_cap].iter().sum();
+        assert!((sum - n_start as f32).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn cuda_proportional_half_gemma4_parity() {
+    let num_heads = 8usize;
+    let n_start = 128usize;
+    let target_cap = 64usize;
+    let cfg = NarmerConfig {
+        head_dim: 512,
+        rotary_dim: 128,
+        rope_layout: RopeLayout::ProportionalHalf,
+        rope_theta: 1_000_000.0,
+        gist_cap: target_cap,
+        ..NarmerConfig::default()
+    };
+    let rope = RopeTable::new(
+        cfg.head_dim,
+        cfg.rotary_dim,
+        cfg.rope_layout,
+        cfg.rope_theta,
+        cfg.rope_scale,
+        None,
+    );
+    let stored_pos: Vec<f32> = (0..n_start).map(|i| 2048.0 + i as f32 * 7.5).collect();
+    let delta_pos: Vec<f32> = (0..target_cap).map(|i| 128.0 + i as f32).collect();
+    let mut k_orig = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut k_post = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut v_init = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    for h in 0..num_heads {
+        for i in 0..n_start {
+            let off = (h * n_start + i) * cfg.head_dim;
+            for d in 0..cfg.head_dim {
+                k_orig[off + d] = ((h * 19 + i) as f32 * 0.17 + d as f32 * 0.011).sin();
+                v_init[off + d] = ((h * 13 + i) as f32 * 0.09 + d as f32 * 0.023).cos();
+            }
+            rope.rotate(
+                &k_orig[off..off + cfg.head_dim],
+                &mut k_post[off..off + cfg.head_dim],
+                stored_pos[i],
+            );
+        }
+    }
+
+    let d_kp = CudaBuf::from_slice(&k_post).unwrap();
+    let d_pos = CudaBuf::from_slice(&stored_pos).unwrap();
+    let d_delta = CudaBuf::from_slice(&delta_pos).unwrap();
+    let d_inv = CudaBuf::from_slice(rope.inv_freq()).unwrap();
+    let mut d_pre = CudaBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_kn = CudaBuf::<f32>::alloc(num_heads * n_start).unwrap();
+    let mut d_v = CudaBuf::from_slice(&v_init).unwrap();
+    let mut d_m = CudaBuf::from_slice(&vec![1.0_f32; num_heads * n_start]).unwrap();
+    let mut d_tp = CudaBuf::from_slice(&vec![1.0_f64; num_heads * n_start]).unwrap();
+    let mut d_r = CudaBuf::from_slice(&vec![0.0_f32; num_heads * n_start]).unwrap();
+    let mut d_t = CudaBuf::from_slice(&vec![0_u16; num_heads * n_start]).unwrap();
+    let mut d_rb = CudaBuf::<NmPairResult>::alloc(num_heads * n_start).unwrap();
+    let mut d_gb = CudaBuf::<NmPairResult>::alloc(num_heads).unwrap();
+    let mut d_kf = CudaBuf::<f32>::alloc(num_heads * target_cap * cfg.head_dim).unwrap();
+    let mut d_vf = CudaBuf::<f32>::alloc(num_heads * target_cap * cfg.head_dim).unwrap();
+    let mut d_bf = CudaBuf::<f32>::alloc(num_heads * target_cap).unwrap();
+
+    launch_inv_rope_bridge_batched(
+        &d_kp,
+        &d_pos,
+        &d_inv,
+        &mut d_pre,
+        &mut d_kn,
+        num_heads,
+        n_start,
+        0,
+        &cfg,
+    )
+    .expect("proportional inv_rope launch");
+
+    let mut h_pre = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    d_pre.download(&mut h_pre).unwrap();
+    let max_inv_err = k_orig
+        .iter()
+        .zip(&h_pre)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_inv_err < 1e-4,
+        "Gemma 4 ProportionalHalf inv_rope parity error too large: {max_inv_err}"
+    );
+
+    launch_merge_to_budget_batched(
+        &mut d_pre,
+        &mut d_v,
+        &mut d_kn,
+        &mut d_m,
+        &mut d_tp,
+        &mut d_r,
+        &mut d_t,
+        &mut d_rb,
+        &mut d_gb,
+        num_heads,
+        n_start,
+        target_cap,
+        &cfg,
+        None,
+    )
+    .expect("proportional merge launch");
+
+    let mut k_compact = vec![0.0_f32; num_heads * target_cap * cfg.head_dim];
+    let mut v_compact = vec![0.0_f32; num_heads * target_cap * cfg.head_dim];
+    let mut m_compact = vec![0.0_f32; num_heads * target_cap];
+    let mut h_k_all = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut h_v_all = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut h_m_all = vec![0.0_f32; num_heads * n_start];
+    d_pre.download(&mut h_k_all).unwrap();
+    d_v.download(&mut h_v_all).unwrap();
+    d_m.download(&mut h_m_all).unwrap();
+    for h in 0..num_heads {
+        let src_k = h * n_start * cfg.head_dim;
+        let dst_k = h * target_cap * cfg.head_dim;
+        k_compact[dst_k..dst_k + target_cap * cfg.head_dim]
+            .copy_from_slice(&h_k_all[src_k..src_k + target_cap * cfg.head_dim]);
+        v_compact[dst_k..dst_k + target_cap * cfg.head_dim]
+            .copy_from_slice(&h_v_all[src_k..src_k + target_cap * cfg.head_dim]);
+        m_compact[h * target_cap..(h + 1) * target_cap]
+            .copy_from_slice(&h_m_all[h * n_start..h * n_start + target_cap]);
+    }
+    let d_kc = CudaBuf::from_slice(&k_compact).unwrap();
+    let d_vc = CudaBuf::from_slice(&v_compact).unwrap();
+    let d_mc = CudaBuf::from_slice(&m_compact).unwrap();
+
+    launch_materialize_frame_batched(
+        &d_kc,
+        &d_vc,
+        &d_delta,
+        &d_mc,
+        &d_inv,
+        &mut d_kf,
+        &mut d_vf,
+        &mut d_bf,
+        num_heads,
+        target_cap,
+        0,
+        &cfg,
+    )
+    .expect("proportional materialize launch");
+
+    let mut h_kf = vec![0.0_f32; num_heads * target_cap * cfg.head_dim];
+    d_kf.download(&mut h_kf).unwrap();
+    let mut max_mat_err = 0.0_f32;
+    let mut cpu_rot = vec![0.0_f32; cfg.head_dim];
+    for h in 0..num_heads {
+        for s in 0..target_cap {
+            let off = (h * target_cap + s) * cfg.head_dim;
+            rope.rotate(&k_compact[off..off + cfg.head_dim], &mut cpu_rot, delta_pos[s]);
+            for d in 0..cfg.head_dim {
+                max_mat_err = max_mat_err.max((h_kf[off + d] - cpu_rot[d]).abs());
+            }
+        }
+    }
+    assert!(
+        max_mat_err < 1e-4,
+        "Gemma 4 ProportionalHalf materialize parity error too large: {max_mat_err}"
+    );
+    eprintln!(
+        "CUDA Gemma 4 ProportionalHalf (8x512d, rot=128) parity PASS: inv_err={max_inv_err:.2e}, mat_err={max_mat_err:.2e}"
+    );
 }

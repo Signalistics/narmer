@@ -120,6 +120,8 @@ fn main() {
                 .args([
                     &format!("-arch={arch}"),
                     "-O3",
+                    "-Xcompiler",
+                    "/MD",
                     "-c",
                     cu_src.to_str().expect("utf8 path"),
                     "-o",

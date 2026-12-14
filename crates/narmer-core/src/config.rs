@@ -11,6 +11,9 @@ pub enum RopeLayout {
     RotateHalf = 0,
     /// Interleaved pair convention (`[x_0, x_1, x_2, x_3, ...]`), used by RoFormer, GPT-J, GLM.
     Interleaved = 1,
+    /// Proportional split-half convention (`(k, k + head_dim/2)` for `k < rotary_dim/2` with
+    /// frequency denominator `head_dim`), used by Gemma 4 full-attention layers.
+    ProportionalHalf = 2,
 }
 
 /// Operating mode for ablation and baseline comparison.

@@ -32,6 +32,7 @@ typedef enum NmMode {
 typedef enum NmRopeLayout {
     NM_ROPE_ROTATE_HALF = 0,
     NM_ROPE_INTERLEAVED = 1,
+    NM_ROPE_PROPORTIONAL_HALF = 2,
 } NmRopeLayout;
 
 typedef enum NmSlotKind {

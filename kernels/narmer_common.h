@@ -30,6 +30,7 @@
 // RoPE layout codes matching Rust `RopeLayout`.
 #define NM_ROPE_ROTATE_HALF 0u
 #define NM_ROPE_INTERLEAVED 1u
+#define NM_ROPE_PROPORTIONAL_HALF 2u
 
 struct NmMergeParams {
     float lambda_mass;
@@ -85,19 +86,21 @@ NM_DEVICE float nm_apply_rope_pair(
     const float* __restrict__ inv_freq,
     uint32_t k,
     uint32_t half_rotary,
+    uint32_t head_dim,
     uint32_t rope_layout,
     float pos
 ) {
     float angle = pos * inv_freq[k];
     float s, c;
     sincosf(angle, &s, &c);
-    if (rope_layout == NM_ROPE_ROTATE_HALF) {
+    if (rope_layout == NM_ROPE_ROTATE_HALF || rope_layout == NM_ROPE_PROPORTIONAL_HALF) {
+        uint32_t stride = (rope_layout == NM_ROPE_PROPORTIONAL_HALF) ? (head_dim >> 1) : half_rotary;
         float lo = src[k];
-        float hi = src[k + half_rotary];
+        float hi = src[k + stride];
         float r0 = lo * c - hi * s;
         float r1 = hi * c + lo * s;
         dst[k] = r0;
-        dst[k + half_rotary] = r1;
+        dst[k + stride] = r1;
         return r0 * r0 + r1 * r1;
     } else {
         uint32_t i0 = 2u * k;
@@ -109,6 +112,15 @@ NM_DEVICE float nm_apply_rope_pair(
         dst[i0 + 1u] = r1;
         return r0 * r0 + r1 * r1;
     }
+}
+
+NM_DEVICE bool nm_is_nope_dim(uint32_t d, uint32_t head_dim, uint32_t rotary_dim, uint32_t rope_layout) {
+    if (rope_layout == NM_ROPE_PROPORTIONAL_HALF) {
+        uint32_t half_rot = rotary_dim >> 1;
+        uint32_t half_head = head_dim >> 1;
+        return (d >= half_rot && d < half_head) || (d >= half_head + half_rot);
+    }
+    return d >= rotary_dim;
 }
 
 NM_DEVICE void nm_inv_rope_bridge_one(
@@ -130,10 +142,10 @@ NM_DEVICE void nm_inv_rope_bridge_one(
 
     float local_sq = 0.0f;
     for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
-        local_sq += nm_apply_rope_pair(src, dst, inv_freq, k, half_rot, rope_layout, neg_pos);
+        local_sq += nm_apply_rope_pair(src, dst, inv_freq, k, half_rot, head_dim, rope_layout, neg_pos);
     }
     for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
-        if (d >= rotary_dim) {
+        if (nm_is_nope_dim(d, head_dim, rotary_dim, rope_layout)) {
             float x = src[d];
             dst[d] = x;
             local_sq += x * x;
@@ -546,10 +558,10 @@ NM_DEVICE void nm_materialize_frame_one(
     float dpos = delta_pos[slot];
 
     for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
-        (void)nm_apply_rope_pair(ks, kd, inv_freq, k, half_rot, rope_layout, dpos);
+        (void)nm_apply_rope_pair(ks, kd, inv_freq, k, half_rot, head_dim, rope_layout, dpos);
     }
     for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
-        if (d >= rotary_dim) {
+        if (nm_is_nope_dim(d, head_dim, rotary_dim, rope_layout)) {
             kd[d] = ks[d];
         }
     }
