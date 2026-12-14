@@ -1059,33 +1059,6 @@ fn fast_exact_mass_ln(m_sum: f32) -> f32 {
     }
 }
 
-/// Pairwise merge cost given a precomputed cosine distance `dist = 1 - cos(k_i, k_j)`.
-#[inline]
-pub(crate) fn merge_cost_from_dist(
-    dist: f32,
-    a: &Well,
-    b: &Well,
-    focus_topic: Option<u16>,
-    a_focus: bool,
-    cfg: &NarmerConfig,
-) -> f32 {
-    let mass_factor = 1.0 + cfg.lambda_mass * fast_exact_mass_ln(1.0 + a.mass + b.mass);
-    let read_factor = 1.0 + cfg.lambda_read * (a.read_ema + b.read_ema);
-    let topic_factor = if a.topic_id != b.topic_id {
-        1.0 + cfg.lambda_topic
-    } else {
-        1.0
-    };
-    let focus_factor = if a_focus || focus_topic == Some(b.topic_id) {
-        1.0 + cfg.lambda_focus
-    } else {
-        1.0
-    };
-
-    // Add a tiny epsilon floor so identical keys still break ties by mass/read/topic.
-    (dist + 1e-5) * mass_factor * read_factor * topic_factor * focus_factor
-}
-
 /// Merges well `src` into `dst` using §3.1 mass-weighted centroids and sharpness preservation.
 pub(crate) fn merge_wells_in_place(dst: &mut Well, src: &Well, cfg: &NarmerConfig) {
     let m_total = dst.mass + src.mass;
