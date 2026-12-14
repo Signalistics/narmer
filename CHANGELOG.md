@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `narmer-core`, `narmer-ffi`, `narmer-gpu`: Added `RopeLayout::ProportionalHalf` (`NM_ROPE_PROPORTIONAL_HALF = 2`) for Gemma 4 global attention (`(k, k + head_dim/2)` pairs with `head_dim` frequency denominator and split NOPE bands).
+- `narmer-gpu`: Added fused persistent-workgroup bilinear-Gram compaction, batched multi-head `inv_rope`/`merge_to_budget`/`materialize` kernels (`grid = num_heads`), and async `*_on_stream` wrappers for both HIP and CUDA.
+- `narmer-gpu`: Added automatic local GPU arch detection (`amdgpu-arch` / `rocminfo` for ROCm, `nvidia-smi` for CUDA) and Windows MSVC (`nvcc -Xcompiler /MD`, `lib.exe`, `%CUDA_PATH%\lib\x64`) build support verified on Windows 11 + RTX 5070 Ti (`sm_120`).
+
+### Changed
+- `narmer-core`: Replaced per-merge `O(N · D)` dot-product recomputation with exact `O(N)` bilinear Gram updates on CPU, raising Qwen4-geometry ingestion throughput to **`46,825 tok/s`** (x86-64) and **`34,342 tok/s`** (ARM64 Cortex-X925).
+- `narmer-gpu`: Fused persistent-workgroup bilinear-Gram compaction lowered single-head compaction latency to **`700 µs`** on R9700 (`gfx1201`, `0` VGPR spills / `0` scratch across all 18 kernels) and **`580 µs`** on NVIDIA GB10 (`sm_121`).
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

@@ -23,7 +23,9 @@ narmer-gpu  = { path = "../narmer/crates/narmer-gpu" }
 
 Implement `narmer_core::Rehydrator` using an ephemeral KV slot sharing the loaded model weights (for example Tessera `--slots 2 --reuse-prefix`, where slot 1 reuses the cached system prompt prefix while rehydrating `[prev_span][statement]`).
 
-For GPU-side field updates without host KV round-trips, JIT-compile `narmer_gpu::NARMER_COMMON_H` + `NARMER_HIP_SRC` (ROCm `hiprtc`) or `NARMER_CUDA_SRC` (CUDA `nvrtc`), or link the native Rust crates directly via `--features rocm` or `--features cuda`.
+For GPU-side field updates without host KV round-trips, JIT-compile `narmer_gpu::NARMER_COMMON_H` + `NARMER_HIP_SRC` (ROCm `hiprtc`) or `NARMER_CUDA_SRC` (CUDA `nvrtc`), or link the native Rust crates directly via `--features rocm` or `--features cuda` (using the batched multi-head `*_batched` and async `*_on_stream` entry points to run `inv_rope` → `merge_to_budget` → `materialize` in 3 launches across all heads).
+
+RoPE layouts supported across Rust, C99 FFI, and HIP/CUDA kernels: `RotateHalf` (Llama/Qwen), `Interleaved` (GPT-NeoX/RoFormer), and `ProportionalHalf` (Gemma 4 split-NOPE global layers).
 
 ## C / C++ / Zig Integration (TensorFold)
 

@@ -6,7 +6,7 @@
 
 <p align="center">
   Fixed-memory long-context KV cache library for unmodified LLMs.<br/>
-  Zero-dependency Rust · C99 ABI · ROCm/HIP &amp; CUDA Graph kernels.
+  Zero-dependency Rust · C99 ABI · ROCm/HIP &amp; CUDA (Linux &amp; Windows) kernels.
 </p>
 
 ---
@@ -19,17 +19,19 @@ Standard LLM KV caches grow linearly with conversation length until decode slows
 - **Exact text memory:** Saves high-signal facts, numbers, code, and updates in a compact RAM + disk-paged orbital store so exact details survive compression.
 - **On-demand recall (Lexical or Hybrid RRF):** On each user turn, relevant records are selected via BM25 + entity/supersede graph expansion — optionally fused with dense semantic embeddings via single- or multi-query Reciprocal Rank Fusion — re-prefilled with the already-loaded model weights, and injected into the recall band of the fixed KV cache.
 
-## Core & Kernel Performance (`v0.2.0`)
+## Core & Kernel Performance
 
-Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads × `256` head dim, `gist_cap = 384`, `bridge_cap = 96`):
+Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads × `256` head dim, `gist_cap = 384`, `bridge_cap = 96`) with `O(N)` bilinear Gram updates and fused persistent-workgroup GPU compaction:
 
 | Operation | Hardware | Latency / Throughput |
 | --- | --- | ---: |
-| `narmer-core` parallel ingest (`AVX-512F`) | x86-64 CPU | **35,363 tok/s** |
-| `narmer-core` parallel ingest (`NEON vfmaq_f32`) | ARM64 Cortex-X925 | **22,944 tok/s** |
-| `narmer-core` 20-head frame materialize | x86-64 / ARM64 | **0.99 ms** / **0.95 ms** |
-| `narmer-gpu` 20-head compaction (HIP Graph) | AMD Radeon AI PRO R9700 (`gfx1201`) | **1,591 µs** (`0` spills / `0` scratch) |
-| `narmer-gpu` 20-head compaction (CUDA Graph) | NVIDIA GB10 (`sm_121`) | **935 µs** (`1.79e-7` max error) |
+| `narmer-core` parallel ingest (`AVX-512F` + `O(N)` Gram) | x86-64 CPU | **46,825 tok/s** |
+| `narmer-core` parallel ingest (`NEON` + `O(N)` Gram) | ARM64 Cortex-X925 | **34,342 tok/s** |
+| `narmer-core` 20-head frame materialize | x86-64 / ARM64 | **1.15 ms** / **1.26 ms** |
+| `narmer-gpu` fused bilinear-Gram compaction (HIP) | AMD Radeon AI PRO R9700 (`gfx1201`) | **700 µs** (`0` spills / `0` scratch) |
+| `narmer-gpu` fused bilinear-Gram compaction (CUDA) | NVIDIA GB10 (`sm_121`) | **580 µs** (`1.79e-7` max error) |
+
+`narmer-gpu` also provides **batched multi-head kernels** (`grid = num_heads`, 1 workgroup per head) and **async `*_on_stream` 3-stage pipelines** (`inv_rope_batched` → `merge_to_budget_batched` → `materialize_batched`) for both ROCm/HIP (`gfx1151`, `gfx1201`) and CUDA (Linux `sm_121` and Windows 11 MSVC `sm_120`).
 
 ## End-to-End LLM Benchmarks
 
@@ -67,14 +69,16 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 
 ## Quickstart
 
+`crates/narmer-gpu/build.rs` auto-detects the local ROCm (`amdgpu-arch` / `rocminfo`) or CUDA (`nvidia-smi`) GPU architecture automatically when `NARMER_HIP_ARCH` / `NARMER_CUDA_ARCH` is unset.
+
 ```bash
 # Pure Rust tests (zero external dependencies)
 cargo test --workspace
 
-# ROCm/HIP kernel build and GPU parity test (default gfx1201; override via NARMER_HIP_ARCH)
+# ROCm/HIP kernel build and GPU parity test (auto-detects gfx1151/gfx1201; override via NARMER_HIP_ARCH)
 cargo test -p narmer-gpu --features rocm
 
-# CUDA kernel build and GPU parity test (default sm_121; override via NARMER_CUDA_ARCH)
+# CUDA kernel build and GPU parity test (Linux & Windows MSVC; auto-detects sm_120/sm_121; override via NARMER_CUDA_ARCH)
 cargo test -p narmer-gpu --features cuda
 
 # Build C99 static/shared library for C, C++, or Zig engines
@@ -84,23 +88,28 @@ cargo build --release -p narmer-ffi
 cargo run --release -p narmer-cli -- --tokens 32768
 ```
 
+On Windows with MSVC, run CUDA builds from a Visual Studio Developer shell (with `%CUDA_PATH%\bin` on `PATH`).
+
 See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the step-by-step recipe to wire `narmer` into an inference engine (Rust, Zig, C, or C++).
 
 ## Technical Details
 
 ### Workspace Layout
 
-- `crates/narmer-core`: Zero-dependency Rust core (Tier 1 fixed-frame KV manager + Tier 2 disk-paged orbital memory, planar parallel batch absorption, runtime AVX-512F/AVX2+FMA/NEON SIMD, optional single- and multi-query hybrid RRF recall).
-- `crates/narmer-gpu` & `kernels/`: ROCm/HIP (`gfx11`/`gfx12`) and CUDA (`sm_80`–`sm_121`) GPU kernels with HIP/CUDA Graph capture & replay and native `--features rocm` / `--features cuda` bindings.
+- `crates/narmer-core`: Zero-dependency Rust core (Tier 1 fixed-frame KV manager with `O(N)` bilinear Gram updates + Tier 2 disk-paged orbital memory, planar parallel batch absorption, runtime AVX-512F/AVX2+FMA/NEON SIMD, optional single- and multi-query hybrid RRF recall).
+- `crates/narmer-gpu` & `kernels/`: ROCm/HIP (`gfx11`/`gfx1151`/`gfx12`) and CUDA (`sm_80`–`sm_121`, Linux & Windows MSVC) fused persistent-workgroup and batched multi-head GPU kernels with async `*_on_stream` wrappers and native `--features rocm` / `--features cuda` bindings.
 - `crates/narmer-ffi` & `include/narmer.h`: C99 ABI (`libnarmer_ffi.a` / `libnarmer_ffi.so`) verified with `-std=c99 -Wall -Wextra -Werror`.
 - `crates/narmer-cli`: Synthetic long-context verifier and throughput benchmark (`narmer-bench`).
 - `docs/INTEGRATION.md`: Engine integration contract and production recipe.
 
 ### Architecture & Kernel Verification
 
-- **Fixed KV frame layout:** `[anchor][gist][recalled][bridge][window]` per global attention layer, with inverse/forward/composed RoPE (`RotateHalf` and `Interleaved`, including partial rotary / `NOPE` dims), online spherical topic codebook, persisted incremental `O(N · D)` row-minimum merge cache, L1-resident SoA well metadata, and log-mass attention bias (`α · ln(M)`).
+- **Fixed KV frame layout:** `[anchor][gist][recalled][bridge][window]` per global attention layer, supporting `RotateHalf`, `Interleaved`, and Gemma 4 `ProportionalHalf` RoPE (including partial rotary / `NOPE` dims), online spherical topic codebook, `O(N)` bilinear Gram + incremental row-minimum merge caching, L1-resident SoA well metadata, and log-mass attention bias (`α · ln(M)`).
 - **Orbital memory:** Statement segmentation with preceding context spans, NLL surprisal gating, automatic update/supersede chain linking, IDF/BM25 + optional multi-query dense RRF + multi-hop entity/variable graph recall, and Space-Saving frequency sketch.
-- **GPU ISA & parity:** Coalesced `float4` distance updates, 1-wave shuffle-only row-best maintenance, and reusable HIP/CUDA Graph replay verified on `gfx1201` (`0` VGPR spills, `0` scratch, max abs error `1.79e-7`) and `sm_121` (max abs error `1.79e-7`).
+- **GPU ISA & parity:** Fused persistent-workgroup bilinear-Gram compaction, batched multi-head dispatch, and async `*_on_stream` 3-stage pipelines verified across:
+  - **AMD R9700 (`gfx1201`, ROCm):** 5/5 parity tests pass (`<=2.38e-7` RoPE/mat error, `0.00e0` batched vs single-head diff), `18` kernels, `0` VGPR spills, `0` scratch.
+  - **AMD Strix Halo (`gfx1151`, ROCm):** Fused persistent-workgroup + 20-WGP batched dispatch verified.
+  - **NVIDIA GB10 (`sm_121`, Linux CUDA) & RTX 5070 Ti (`sm_120`, Windows 11 CUDA 13.5):** 6/6 parity tests pass (`<=2.38e-7` error, including Gemma 4 `ProportionalHalf` `8 × 512d`, unaligned `head_dim`, and async `*_on_stream` batched pipeline).
 
 ## References and Attribution
 
