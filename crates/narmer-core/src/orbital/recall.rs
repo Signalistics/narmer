@@ -279,12 +279,12 @@ pub fn select_for_recall_multi_query(
         }
     }
 
-    // Stage 2B: Gentle adjacent-excerpt continuity boost for top-4 primary hits in contiguous
+    // Stage 2B: Gentle adjacent-excerpt continuity boost for top-2 primary hits in contiguous
     // document streams (e.g., table headers, multi-line code functions, or dialogue replies)
-    // without ever displacing higher-ranked primary hits (max-capped).
+    // without crowding out distinct evidence from other parts of the document.
     let mut top_seeds: Vec<(u64, f32)> = scores.iter().map(|(&id, &s)| (id, s)).collect();
     top_seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    for &(seed_id, seed_score) in top_seeds.iter().take(4) {
+    for &(seed_id, seed_score) in top_seeds.iter().take(2) {
         let Some(seed_meta) = store.meta(seed_id).cloned() else {
             continue;
         };
@@ -297,7 +297,7 @@ pub fn select_for_recall_multi_query(
                 && (nm.timestamp_day - seed_meta.timestamp_day).abs() == 1
                 && nm.turn_id == seed_meta.turn_id
             {
-                let boost = seed_score * 0.42;
+                let boost = seed_score * 0.25;
                 let entry = scores.entry(nbr_id).or_insert(0.0);
                 *entry = entry.max(boost);
             }
