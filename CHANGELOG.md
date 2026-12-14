@@ -1,12 +1,22 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-12-14
 
 ### Added
-- `narmer-core`: Optional hybrid semantic + BM25 orbital recall via Reciprocal Rank Fusion (`select_for_recall_hybrid`, `NarmerSession::begin_user_turn_with_embedding`, `NarmerSession::commit_user_turn_memory_with_embedder`, `NarmerSession::commit_passage`, resident L2-normalized embeddings on `OrbitalStore`, and `NarmerConfig` RRF / `orbital_store_all` tuning fields) while keeping zero external dependencies and preserving legacy lexical behavior when no embeddings are supplied.
+- `narmer-core`: Opt-in hybrid semantic + BM25 orbital recall via Reciprocal Rank Fusion (`select_for_recall_hybrid`, `select_for_recall_multi_query`, `NarmerSession::begin_user_turn_with_embedding`, `NarmerSession::begin_user_turn_with_embeddings`, `NarmerSession::commit_user_turn_memory_with_embedder`, `NarmerSession::commit_passage`, resident L2-normalized embeddings on `OrbitalStore`, top-2 adjacent-passage continuity expansion, and `NarmerConfig` RRF / `orbital_store_all` tuning fields) while preserving zero external dependencies.
+- `narmer-core`: Zero-transpose planar ingestion and parallel multi-head materialization APIs (`push_token_batch_planar`, `materialize_all_dense`, `materialize_layers_dense_interleaved`).
+- `narmer-core`: Runtime-dispatched `AVX-512F` and `AVX2+FMA` (`x86_64`) plus `NEON` `vfmaq_f32` (`aarch64`) `dot_slice` SIMD kernels with zero external dependencies.
+- `narmer-gpu`: Native CUDA runtime bindings (`--features cuda`, `crates/narmer-gpu/src/cuda.rs`, `tests/cuda_parity.rs`) verified on `NVIDIA GB10` (`sm_121`).
+- `narmer-gpu`: Reusable HIP Graph and CUDA Graph capture/replay cache for `merge_to_budget`, plus coalesced `float4` distance updates and 1-wave shuffle-only `nm_update_row_best_after_merge`.
+
+### Changed
+- `narmer-core`: Replaced `O(B · N²)` pairwise merge scans with a persisted incremental per-row minimum cache (`O(B · N)`), flat contiguous `k_unit_flat` storage, L1-resident SoA well metadata, bit-exact integer-mass `LN_INT_LUT`, per-head vector recycling, inverse-RoPE unit-step recurrence, and pre-rotated anchor caching — raising Qwen4-geometry ingestion throughput by **23.2×** (`1,526 → 35,363 tok/s` on x86-64; `22,944 tok/s` on ARM64) and cutting 20-head frame materialization by **9.7×** (`9.57 → 0.95–0.99 ms`).
+- `narmer-gpu`: Reduced 20-head GPU compaction latency by **27.7×** on `gfx1201` (`44,036 → 1,591 µs`, `0` VGPR spills / `0` scratch) and achieved **`935 µs`** on `NVIDIA GB10` (`sm_121`).
 
 ### Fixed
 - `narmer-core`: Prevented Stage-2 multi-hop entity-link expansion from echo-accumulating scores across recurring entity clusters and displacing top-ranked unique records (`entry.max(boost)` instead of additive accumulation).
+- `narmer-core`: Switched Stage-5 recall token budgeting to char-aware estimates (`max(chars/3, words*4/3) + wrapper`) so dense code, JSON, and tabular passages do not underestimate BPE token length and get truncated downstream.
+- `narmer-ffi`: Documented `# Safety` preconditions on all exported `extern "C"` functions so `cargo clippy --workspace --all-targets` builds cleanly with zero warnings.
 
 ## [0.1.0] - 2026-12-13
 

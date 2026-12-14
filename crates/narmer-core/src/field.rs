@@ -233,6 +233,7 @@ impl HeadField {
     /// Pushes one newly decoded/prefilled token into `[window]`.
     /// When `[window]` overflows, the oldest token moves to `[bridge]`.
     /// When `[bridge]` reaches `bridge_cap`, it is batch-absorbed into `[gist wells]`.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_token(
         &mut self,
         k_post: &[f32],
@@ -392,9 +393,8 @@ impl HeadField {
         self.codebook.decay_focus();
         self.row_best_valid = false;
 
-        for i in 0..n {
-            let w_att = gist_weights[i].max(0.0);
-            let well = &mut self.wells[i];
+        for (i, (well, &gw)) in self.wells.iter_mut().zip(gist_weights.iter()).take(n).enumerate() {
+            let w_att = gw.max(0.0);
             well.read_ema = decay * well.read_ema + one_minus_decay * w_att;
             self.codebook.record_focus(well.topic_id, w_att, step);
 
@@ -629,9 +629,9 @@ impl HeadField {
                 let row = &self.dist_cache[i * s..i * s + n_init];
                 let mut bc = self.row_best_cost[i];
                 let mut bj = self.row_best_j[i];
-                for j in old_n..n_init {
+                for (j, &dist_ij) in row.iter().enumerate().skip(old_n) {
                     let cost = pair_cost_soa(
-                        row[j],
+                        dist_ij,
                         mi,
                         self.well_mass[j],
                         ri,
@@ -1191,6 +1191,7 @@ impl SemanticField {
 
     /// Ingests one token across all global layers and KV heads.
     /// `k_post` and `v` are laid out `[num_global_layers * num_kv_heads * head_dim]`.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_token(&mut self, k_post: &[f32], v: &[f32], stored_pos: f32, token_id: u32) {
         let d = self.cfg.head_dim;
         let true_pos = self.true_len;
@@ -1454,10 +1455,10 @@ impl SemanticField {
             let mut k_inter = Vec::with_capacity(n_slots * row_w);
             let mut v_inter = Vec::with_capacity(n_slots * row_w);
             for pos in 0..n_slots {
-                for h in 0..kv_heads {
+                for frame in frames.iter().take(kv_heads) {
                     let off = pos * d;
-                    k_inter.extend_from_slice(&frames[h].k_frame[off..off + d]);
-                    v_inter.extend_from_slice(&frames[h].v_frame[off..off + d]);
+                    k_inter.extend_from_slice(&frame.k_frame[off..off + d]);
+                    v_inter.extend_from_slice(&frame.v_frame[off..off + d]);
                 }
             }
             return (n_slots, vec![k_inter], vec![v_inter]);

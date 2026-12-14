@@ -6,41 +6,64 @@
 
 <p align="center">
   Fixed-memory long-context KV cache library for unmodified LLMs.<br/>
-  Zero-dependency Rust · C99 ABI · ROCm/HIP &amp; CUDA kernels.
+  Zero-dependency Rust · C99 ABI · ROCm/HIP &amp; CUDA Graph kernels.
 </p>
 
 ---
 
-Standard LLM KV caches grow linearly with conversation length until decode slows down or VRAM runs out. `narmer` keeps global-attention KV caches at a fixed size (for example, `1,792` tokens) all the way past **2,000,000 tokens** on a single 32 GiB GPU — with no retraining or weight changes.
+Standard LLM KV caches grow linearly with conversation length until decode slows down or VRAM runs out. `narmer` keeps global-attention KV caches at a fixed size (for example, `2,048`–`4,096` tokens) past **4,000,000 tokens** on a single GPU — with no retraining or weight changes.
 
 ## How It Works
 
-- **Fixed-size KV cache:** Keeps your system prompt and recent tokens exact, while merging older tokens into compact slots inside a fixed buffer. Sliding-window and linear/recurrent layers stay untouched.
-- **Exact text memory:** Saves high-signal facts, numbers, code, and updates in a tiny RAM + disk store so exact details survive compression.
-- **On-demand recall:** On each user turn, relevant records are re-prefilled using the already-loaded model weights and injected into a small recall band inside the KV cache — without altering the visible prompt.
+- **Fixed-size KV cache:** Keeps the system prompt and recent tokens exact while merging older tokens into compact slots inside a fixed buffer. Sliding-window and linear/recurrent layers stay untouched in native `O(1)` state.
+- **Exact text memory:** Saves high-signal facts, numbers, code, and updates in a compact RAM + disk-paged orbital store so exact details survive compression.
+- **On-demand recall (Lexical or Hybrid RRF):** On each user turn, relevant records are selected via BM25 + entity/supersede graph expansion — optionally fused with dense semantic embeddings via single- or multi-query Reciprocal Rank Fusion — re-prefilled with the already-loaded model weights, and injected into the recall band of the fixed KV cache.
 
-## Benchmarks (`AMD Radeon AI PRO R9700`, 32 GiB)
+## Core & Kernel Performance (`v0.2.0`)
 
-Head-to-head on unmodified `Swift-Qwen4-35B-A3B` (Hipfire, 12-task suite: 6 recall/multi-hop/update tasks + 6 long-context reasoning tasks covering scattered arithmetic, 4-step state tracking, scattered Python code tracing, adversarial lookalikes, SLA comparison, and post-context math):
+Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads × `256` head dim, `gist_cap = 384`, `bridge_cap = 96`):
 
-| Context | Mode | KV Cache Size | VRAM | Decode Speed | Score |
-| ---: | --- | ---: | ---: | ---: | :---: |
-| 4K | Full KV (FP8 baseline) | 118.1 MB | 25.03 GiB | 101.4 tok/s | 12 / 12 |
-| 4K | **narmer (`1,792` slots)** | **20.7 MB (5.3× smaller)** | **23.54 GiB** | **102.3 tok/s** | **12 / 12** |
-| 64K | Full KV (FP8 baseline) | 1,278.1 MB | 26.04 GiB | 99.7 tok/s | 12 / 12 |
-| 64K | **narmer (`1,792` slots)** | **19.5 MB (65.9× smaller)** | **23.54 GiB** | **103.1 tok/s (+3.4%)** | **12 / 12** |
-| 256K | Full KV (FP8 baseline) | 5,012.2 MB | 29.31 GiB | 79.7 tok/s | 12 / 12 |
-| 256K | **narmer (`1,792` slots)** | **19.4 MB (258.2× smaller)** | **23.54 GiB** | **103.0 tok/s (+29.2%)** | 11 / 12* |
-| 512K | Full KV (FP8 baseline) | 9,991.7 MB | 31.70 GiB | 60.9 tok/s | 12 / 12 |
-| 512K | **narmer (`1,792` slots)** | **19.3 MB (517.7× smaller)** | **23.54 GiB** | **103.6 tok/s (+70.1%)** | **12 / 12** |
-| **1M** | Full KV (FP8 baseline) | ~20.0 GB | **OOM** | — | — |
-| **1M** | **narmer (`1,792` slots)** | **19.5 MB (1,025× smaller)** | **23.54 GiB** | **102.8 tok/s** | **12 / 12** |
-| **2M** | Full KV (FP8 baseline) | ~40.0 GB | **OOM** | — | — |
-| **2M** | **narmer (`1,792` slots)** | **19.4 MB (2,057× smaller)** | **23.54 GiB** | **103.3 tok/s** | 11 / 12* |
+| Operation | Hardware | Latency / Throughput |
+| --- | --- | ---: |
+| `narmer-core` parallel ingest (`AVX-512F`) | x86-64 CPU | **35,363 tok/s** |
+| `narmer-core` parallel ingest (`NEON vfmaq_f32`) | ARM64 Cortex-X925 | **22,944 tok/s** |
+| `narmer-core` 20-head frame materialize | x86-64 / ARM64 | **0.99 ms** / **0.95 ms** |
+| `narmer-gpu` 20-head compaction (HIP Graph) | AMD Radeon AI PRO R9700 (`gfx1201`) | **1,591 µs** (`0` spills / `0` scratch) |
+| `narmer-gpu` 20-head compaction (CUDA Graph) | NVIDIA GB10 (`sm_121`) | **935 µs** (`1.79e-7` max error) |
 
-*\*At `256K` and `2M`, every required fact was recalled; one verbose reasoning answer hit the 256-token output cap mid-explanation. Average recall latency stayed at `78–100 ms` across all lengths. Ablations at `4K`: streaming-only scored `2/12`, Tier 1 field-only scored `3/12`.*
+## End-to-End LLM Benchmarks
 
-Also verified on Tessera with `Swift-Qwen4-35B-A3B` (`42/42` from `4K` to `1M`, `1,272×` smaller KV) and `Qwen3.8-27B` (`24/24` from `4K` to `64K`, `78.2×` smaller KV at flat `9.58 GiB` VRAM).
+### AMD Radeon AI PRO R9700 (32 GiB) — Unmodified `Swift-Qwen4-35B-A3B` + DFlash2 (Hipfire)
+
+12-task long-context suite (6 recall/multi-hop/supersession tasks + 6 multi-step reasoning tasks covering scattered arithmetic, 4-step inventory state tracking, scattered Python code tracing, lookalike resistance, SLA comparison, and post-context math):
+
+| Context | Mode | KV Cache Size | VRAM | End-to-End Wall | Recall Latency | Decode Speed | Score |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| 64K | Full KV (FP8 + DFlash2) | 1,285 MB | 26.73 GiB | 27.7 s | — | 239.6 tok/s | 12 / 12 |
+| 64K | **narmer (`2,048` ctx + DFlash2)** | **20.3 MB (63.2× smaller)** | **24.29 GiB** | **19.5 s** | **58.2 ms** | **282.2 tok/s** | **12 / 12** |
+| 256K | **narmer (`2,048` ctx + DFlash2)** | **19.2 MB (260.7× smaller)** | **24.30 GiB** | **57.2 s** | **58.1 ms** | **290.2 tok/s** | **12 / 12** |
+| **1M** | Full KV (FP8 + DFlash2) | ~20.0 GB | **OOM** | — | — | — | — |
+| **1M** | **narmer (`2,048` ctx + DFlash2)** | **20.2 MB (991.8× smaller)** | **24.29 GiB** | **210.1 s (4,871 tok/s)** | **57.9 ms** | **277.1 tok/s** | **12 / 12** |
+
+### Zero-Keyword & Real-World Document Benchmarks (R9700, Hybrid `Qwen3-Embedding-0.6B-Q` + BM25)
+
+- **NoLiMa 16K** (zero lexical overlap between question and needle, 10-case stratified slice including 2-hop hard): Full-KV + DFlash2 scored **`9/10` (90%)**; lexical-only `narmer` scored `0/10`; **Hybrid `narmer` + DFlash2 scored `10/10` (100%)** in `33.7 s` (`128.0 ms` avg recall, `232.5 tok/s` decode, `25.18 GiB` VRAM).
+- **LongBench v2 (`<=64K`, 12-item 6-domain slice, `max_new=2048`):** On the 11 items fitting inside `72K` Full-KV, Full-KV + DFlash2 scored **`5/11` (45.5%)** and Hybrid `narmer` (`10,240` physical ctx, `3,584` recalled cap) scored **`4/11` (36.4%)**, matching Full-KV on 5 of 6 domains (`2/2` Code Repository, `1/2` Structured Data, `1/2` Multi-Document QA) while also running the `88.6K`-token item that exceeded Full-KV context.
+
+### NVIDIA GB10 (`sm_121`, CUDA) & AMD R9700 (`gfx1201`, ROCm) — Tessera `Swift-Qwen4-35B-A3B`
+
+6-task `narmer-eval` suite (`frame_ctx = 4,096`, `BF16` KV, flat memory):
+
+| Hardware & Backend | Context | KV Compression | VRAM | End-to-End Wall | Effective Ingest | Recall Latency | Score |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| AMD R9700 (ROCm) | 64K | 75.3× | 20.18 GiB | 24.7 s | 2,577 tok/s | 75.9 ms | **6 / 6** |
+| AMD R9700 (ROCm) | 256K | 306.4× | 20.18 GiB | 88.6 s | 2,873 tok/s | 74.7 ms | **6 / 6** |
+| NVIDIA GB10 (CUDA) | 64K | 76.5× | 17.92 GiB | 20.9 s | 3,040 tok/s | 96.6 ms | **6 / 6** |
+| NVIDIA GB10 (CUDA) | 256K | 301.8× | 17.92 GiB | 77.8 s | 3,273 tok/s | 98.0 ms | **6 / 6** |
+| NVIDIA GB10 (CUDA) | **1M** | **1,218.9×** | **17.92 GiB** | **300.4 s** | **3,399 tok/s** | **98.3 ms** | **6 / 6** |
+| NVIDIA GB10 (CUDA) | **4M** | **4,922.9×** | **17.92 GiB** | 4,049.5 s* | 1,010 tok/s* | 152.4 ms* | **6 / 6** |
+
+*\*4M sweep measured prior to the v0.2.0 ingestion and I/O optimizations.*
 
 ## Quickstart
 
@@ -50,6 +73,9 @@ cargo test --workspace
 
 # ROCm/HIP kernel build and GPU parity test (default gfx1201; override via NARMER_HIP_ARCH)
 cargo test -p narmer-gpu --features rocm
+
+# CUDA kernel build and GPU parity test (default sm_121; override via NARMER_CUDA_ARCH)
+cargo test -p narmer-gpu --features cuda
 
 # Build C99 static/shared library for C, C++, or Zig engines
 cargo build --release -p narmer-ffi
@@ -64,17 +90,17 @@ See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the step-by-step recipe to wi
 
 ### Workspace Layout
 
-- `crates/narmer-core`: Zero-dependency Rust core (Tier 1 fixed-frame KV manager + Tier 2 disk-paged orbital memory, multi-head parallel batch absorption).
-- `crates/narmer-gpu` & `kernels/`: ROCm/HIP (`gfx11`/`gfx12`) and CUDA (`sm_80`–`sm_121`) GPU kernels and optional native HIP bindings (`--features rocm`).
+- `crates/narmer-core`: Zero-dependency Rust core (Tier 1 fixed-frame KV manager + Tier 2 disk-paged orbital memory, planar parallel batch absorption, runtime AVX-512F/AVX2+FMA/NEON SIMD, optional single- and multi-query hybrid RRF recall).
+- `crates/narmer-gpu` & `kernels/`: ROCm/HIP (`gfx11`/`gfx12`) and CUDA (`sm_80`–`sm_121`) GPU kernels with HIP/CUDA Graph capture & replay and native `--features rocm` / `--features cuda` bindings.
 - `crates/narmer-ffi` & `include/narmer.h`: C99 ABI (`libnarmer_ffi.a` / `libnarmer_ffi.so`) verified with `-std=c99 -Wall -Wextra -Werror`.
 - `crates/narmer-cli`: Synthetic long-context verifier and throughput benchmark (`narmer-bench`).
 - `docs/INTEGRATION.md`: Engine integration contract and production recipe.
 
 ### Architecture & Kernel Verification
 
-- **Fixed KV frame layout:** `[anchor][gist][recalled][bridge][window]` per global attention layer, with inverse/forward/composed RoPE (`RotateHalf` and `Interleaved`, including partial rotary / `NOPE` dims), online spherical topic codebook, incremental `O(N · D)` merge-cost caching, and log-mass attention bias (`α · ln(M)`).
-- **Orbital memory:** Statement segmentation with preceding context spans, NLL surprisal gating, automatic update/supersede chain linking, IDF/BM25 + multi-hop entity/variable graph recall, and Space-Saving frequency sketch.
-- **ROCm ISA & parity (`gfx1201`):** 6 kernels (`nm_inv_rope_bridge`, `nm_pairwise_merge_cost_rows`, `nm_reduce_row_best`, `nm_merge_pair_in_place`, `nm_merge_pair_indirect`, `nm_materialize_frame_rope`), `2,466` instructions, `0` register spills, `0` scratch; GPU parity max abs error `1.79e-7` (`inv_rope`) and `1.19e-7` (`materialize_frame`).
+- **Fixed KV frame layout:** `[anchor][gist][recalled][bridge][window]` per global attention layer, with inverse/forward/composed RoPE (`RotateHalf` and `Interleaved`, including partial rotary / `NOPE` dims), online spherical topic codebook, persisted incremental `O(N · D)` row-minimum merge cache, L1-resident SoA well metadata, and log-mass attention bias (`α · ln(M)`).
+- **Orbital memory:** Statement segmentation with preceding context spans, NLL surprisal gating, automatic update/supersede chain linking, IDF/BM25 + optional multi-query dense RRF + multi-hop entity/variable graph recall, and Space-Saving frequency sketch.
+- **GPU ISA & parity:** Coalesced `float4` distance updates, 1-wave shuffle-only row-best maintenance, and reusable HIP/CUDA Graph replay verified on `gfx1201` (`0` VGPR spills, `0` scratch, max abs error `1.79e-7`) and `sm_121` (max abs error `1.79e-7`).
 
 ## References and Attribution
 

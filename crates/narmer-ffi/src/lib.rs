@@ -292,6 +292,9 @@ impl Rehydrator for CRehydrator {
 }
 
 /// Fills `out` with default configuration values.
+///
+/// # Safety
+/// `out` must be a valid, aligned, non-null pointer to writable `NmConfig` memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_config_default(out: *mut NmConfig) -> NmStatus {
     if out.is_null() {
@@ -305,6 +308,10 @@ pub unsafe extern "C" fn nm_config_default(out: *mut NmConfig) -> NmStatus {
 }
 
 /// Creates a new `NmSession`. `spill_path_utf8` may be null for in-RAM-only orbital storage.
+///
+/// # Safety
+/// `cfg` and `out` must be valid, aligned, non-null pointers. When non-null, `spill_path_utf8`
+/// must point to a NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_create(
     cfg: *const NmConfig,
@@ -341,6 +348,10 @@ pub unsafe extern "C" fn nm_session_create(
 }
 
 /// Destroys a `NmSession` previously created by `nm_session_create`.
+///
+/// # Safety
+/// `session` must either be null or a live pointer returned by `nm_session_create` that has not
+/// already been destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_destroy(session: *mut NmSession) {
     if !session.is_null() {
@@ -351,6 +362,10 @@ pub unsafe extern "C" fn nm_session_destroy(session: *mut NmSession) {
 }
 
 /// Registers attention-sink token IDs to filter during bridge absorption.
+///
+/// # Safety
+/// `session` must be a valid mutable pointer from `nm_session_create`. When `count > 0`, `ids`
+/// must point to at least `count` initialized `u32` values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_register_sinks(
     session: *mut NmSession,
@@ -369,6 +384,9 @@ pub unsafe extern "C" fn nm_session_register_sinks(
 }
 
 /// Pushes one exact anchor token across all managed global layers and KV heads.
+///
+/// # Safety
+/// `session` must be valid; `k_post` and `v` must each point to `num_global_layers * num_kv_heads * head_dim` floats.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_push_anchor(
     session: *mut NmSession,
@@ -389,6 +407,9 @@ pub unsafe extern "C" fn nm_session_push_anchor(
 }
 
 /// Pushes one prefill/decode token across all managed global layers and KV heads.
+///
+/// # Safety
+/// `session` must be valid; `k_post` and `v` must each point to `num_global_layers * num_kv_heads * head_dim` floats.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_push_token(
     session: *mut NmSession,
@@ -410,6 +431,9 @@ pub unsafe extern "C" fn nm_session_push_token(
 }
 
 /// Flushes pending bridge batches into gist wells across all layers and heads.
+///
+/// # Safety
+/// `session` must be a valid mutable pointer from `nm_session_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_flush_bridges(session: *mut NmSession) -> NmStatus {
     if session.is_null() {
@@ -420,6 +444,9 @@ pub unsafe extern "C" fn nm_session_flush_bridges(session: *mut NmSession) -> Nm
 }
 
 /// Prepares a user turn: clears recalled pool, runs orbital selection, and invokes `cb` (if non-null).
+///
+/// # Safety
+/// `session` and `out` must be valid pointers, and `user_text_utf8` must be a NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_begin_turn(
     session: *mut NmSession,
@@ -463,6 +490,10 @@ pub unsafe extern "C" fn nm_session_begin_turn(
 }
 
 /// Commits user turn statements passing surprisal/factual gates to orbital memory and enforces RAM budget.
+///
+/// # Safety
+/// `session` must be valid, `turn_text_utf8` must be a NUL-terminated UTF-8 C string, and any non-null
+/// `surprisals` / `out_stored` pointers must be valid for `surprisal_len` floats / 1 `usize`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_commit_turn_memory(
     session: *mut NmSession,
@@ -507,6 +538,10 @@ pub unsafe extern "C" fn nm_session_commit_turn_memory(
 }
 
 /// Materializes rotated K/V and additive attention biases for `(layer, kv_head)` into caller buffers.
+///
+/// # Safety
+/// `session` and `out_meta` must be valid pointers. Any non-null output buffer (`out_k_frame`,
+/// `out_v_frame`, `out_attn_bias`, `out_slot_kinds`) must have capacity for at least `max_slots` entries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_materialize_head(
     session: *const NmSession,
@@ -573,6 +608,9 @@ pub unsafe extern "C" fn nm_session_materialize_head(
 }
 
 /// Reports per-gist-well attention weights for `(layer, kv_head)`.
+///
+/// # Safety
+/// `session` must be valid. When `count > 0`, `gist_weights` must point to at least `count` initialized floats.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_record_attention_mass(
     session: *mut NmSession,
@@ -597,6 +635,9 @@ pub unsafe extern "C" fn nm_session_record_attention_mass(
 }
 
 /// Reads current session memory footprint and counters.
+///
+/// # Safety
+/// `session` and `out` must be valid, aligned, non-null pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_session_stats(session: *const NmSession, out: *mut NmStats) -> NmStatus {
     if session.is_null() || out.is_null() {

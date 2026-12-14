@@ -24,7 +24,7 @@ impl RopeTable {
         scale: f32,
         custom_inv_freq: Option<&[f32]>,
     ) -> Self {
-        assert!(rotary_dim <= head_dim && rotary_dim % 2 == 0);
+        assert!(rotary_dim <= head_dim && rotary_dim.is_multiple_of(2));
         let half = rotary_dim / 2;
         let inv_freq = if let Some(custom) = custom_inv_freq {
             assert_eq!(custom.len(), half);

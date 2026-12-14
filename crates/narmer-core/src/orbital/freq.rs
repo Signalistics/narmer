@@ -92,8 +92,8 @@ impl FrequencySketch {
 
     pub fn resident_bytes(&self) -> usize {
         self.counts
-            .iter()
-            .map(|(k, _)| k.capacity() + std::mem::size_of::<(String, (u64, u64))>())
+            .keys()
+            .map(|k| k.capacity() + std::mem::size_of::<(String, (u64, u64))>())
             .sum()
     }
 }

@@ -108,16 +108,16 @@ impl TopicCodebook {
         let a = self.ema_alpha;
         let one_minus_a = 1.0 - a;
         let mut sq_sum = 0.0_f32;
-        for d in 0..self.dim {
-            let v = one_minus_a * self.centroids[base + d] + a * k_unit[d];
-            self.centroids[base + d] = v;
+        for (c, &ku) in self.centroids[base..base + self.dim].iter_mut().zip(k_unit.iter()) {
+            let v = one_minus_a * *c + a * ku;
+            *c = v;
             sq_sum += v * v;
         }
         let c_norm = sq_sum.sqrt();
         if c_norm > 1e-8 {
             let inv_c = 1.0 / c_norm;
-            for d in 0..self.dim {
-                self.centroids[base + d] *= inv_c;
+            for c in &mut self.centroids[base..base + self.dim] {
+                *c *= inv_c;
             }
         }
         self.last_active[best_id] = step;
@@ -325,9 +325,9 @@ pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
     #[allow(unreachable_code)]
     {
     let mut acc = [0.0_f32; 8];
-    let mut a_chunks = a.chunks_exact(8);
-    let mut b_chunks = b.chunks_exact(8);
-    for (ac, bc) in (&mut a_chunks).zip(&mut b_chunks) {
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
         acc[0] += ac[0] * bc[0];
         acc[1] += ac[1] * bc[1];
         acc[2] += ac[2] * bc[2];
@@ -338,7 +338,7 @@ pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
         acc[7] += ac[7] * bc[7];
     }
     let mut rem = 0.0_f32;
-    for (&x, &y) in a_chunks.remainder().iter().zip(b_chunks.remainder().iter()) {
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         rem += x * y;
     }
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem

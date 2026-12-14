@@ -251,7 +251,7 @@ impl NarmerConfig {
         if self.head_dim == 0 {
             return Err(ConfigError::ZeroDimension("head_dim"));
         }
-        if self.rotary_dim > self.head_dim || self.rotary_dim % 2 != 0 {
+        if self.rotary_dim > self.head_dim || !self.rotary_dim.is_multiple_of(2) {
             return Err(ConfigError::InvalidRotaryDim {
                 rotary_dim: self.rotary_dim,
                 head_dim: self.head_dim,
