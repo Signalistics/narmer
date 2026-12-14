@@ -93,6 +93,8 @@ pub struct HeadField {
     dist_stride: usize,
     /// Symmetric cached `1.0 - cos_sim(k_pre_i, k_pre_j)` for `0..wells.len()`.
     dist_cache: Vec<f32>,
+    /// Flat contiguous unit-normalized pre-RoPE keys `[wells.len() * head_dim]` for SIMD dot products.
+    k_unit_flat: Vec<f32>,
     anchor: Vec<ExactKv>,
     wells: Vec<Well>,
     recalled: Vec<ExactKv>,
@@ -111,6 +113,7 @@ impl HeadField {
             head_dim: cfg.head_dim,
             dist_stride: max_wells,
             dist_cache: vec![0.0; max_wells * max_wells],
+            k_unit_flat: Vec::with_capacity(max_wells * cfg.head_dim),
             anchor: Vec::with_capacity(cfg.anchor_cap),
             wells: Vec::with_capacity(max_wells),
             recalled: Vec::with_capacity(cfg.recalled_cap),
@@ -228,6 +231,7 @@ impl HeadField {
             let k_norm = l2_norm(&k_pre_buf);
             let topic_id = self.codebook.assign_and_update(&k_pre_buf, entry.true_pos);
             let new_idx = self.wells.len();
+            self.push_k_unit(&k_pre_buf, k_norm);
             self.wells.push(Well {
                 k_pre: k_pre_buf.clone(),
                 v: entry.v,
@@ -317,20 +321,72 @@ impl HeadField {
         self.dist_cache = new_cache;
     }
 
+    fn push_k_unit(&mut self, k_pre: &[f32], k_norm: f32) {
+        let start = self.k_unit_flat.len();
+        self.k_unit_flat.resize(start + self.head_dim, 0.0);
+        let dst = &mut self.k_unit_flat[start..start + self.head_dim];
+        if k_norm > 1e-8 {
+            let inv = 1.0 / k_norm;
+            for d in 0..self.head_dim {
+                dst[d] = k_pre[d] * inv;
+            }
+        }
+    }
+
+    fn update_k_unit(&mut self, idx: usize) {
+        let d = self.head_dim;
+        let k_norm = self.wells[idx].k_norm;
+        let k_pre = &self.wells[idx].k_pre;
+        let dst = &mut self.k_unit_flat[idx * d..(idx + 1) * d];
+        if k_norm > 1e-8 {
+            let inv = 1.0 / k_norm;
+            for i in 0..d {
+                dst[i] = k_pre[i] * inv;
+            }
+        } else {
+            dst.fill(0.0);
+        }
+    }
+
+    fn swap_remove_k_unit(&mut self, dst_idx: usize, last_idx: usize) {
+        let d = self.head_dim;
+        if dst_idx != last_idx {
+            let src_start = last_idx * d;
+            let dst_start = dst_idx * d;
+            self.k_unit_flat
+                .copy_within(src_start..src_start + d, dst_start);
+        }
+        self.k_unit_flat.truncate(last_idx * d);
+    }
+
     fn recompute_dist_row(&mut self, idx: usize) {
         let n = self.wells.len();
         let s = self.dist_stride;
-        let norm_i = self.wells[idx].k_norm;
+        let d = self.head_dim;
         self.dist_cache[idx * s + idx] = 0.0;
+        let ki_off = idx * d;
+        let ki_zero = self.wells[idx].k_norm <= 1e-8;
+        if ki_zero {
+            for j in 0..n {
+                if j != idx {
+                    self.dist_cache[idx * s + j] = 1.0;
+                    self.dist_cache[j * s + idx] = 1.0;
+                }
+            }
+            return;
+        }
+        // Borrow `k_unit_flat` immutably while mutating `dist_cache`.
+        let k_unit = &self.k_unit_flat;
+        let ki = &k_unit[ki_off..ki_off + d];
         for j in 0..n {
             if j == idx {
                 continue;
             }
-            let denom = (norm_i * self.wells[j].k_norm).max(1e-8);
-            let cos_sim = (dot_slice(&self.wells[idx].k_pre, &self.wells[j].k_pre) / denom).clamp(-1.0, 1.0);
-            let d = (1.0 - cos_sim).max(0.0);
-            self.dist_cache[idx * s + j] = d;
-            self.dist_cache[j * s + idx] = d;
+            let kj = &k_unit[j * d..(j + 1) * d];
+            let cos_sim = dot_slice(ki, kj).clamp(-1.0, 1.0);
+            let dist = (1.0 - cos_sim).max(0.0);
+            self.dist_cache[idx * s + j] = dist;
+            self.dist_cache[j * s + idx] = dist;
         }
     }
 
@@ -417,10 +473,12 @@ impl HeadField {
 
             let last_idx = n - 1;
             let wj = self.wells.swap_remove(best_j);
+            self.swap_remove_k_unit(best_j, last_idx);
             self.swap_remove_dist_row(best_j, last_idx);
 
             let wi = &mut self.wells[best_i];
             merge_wells_in_place(wi, &wj, cfg);
+            self.update_k_unit(best_i);
             self.recompute_dist_row(best_i);
             self.total_merges += 1;
 

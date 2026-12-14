@@ -158,9 +158,23 @@ pub(crate) fn l2_norm(v: &[f32]) -> f32 {
 
 #[inline]
 pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = 0.0_f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        sum += x * y;
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = [0.0_f32; 8];
+    let mut a_chunks = a.chunks_exact(8);
+    let mut b_chunks = b.chunks_exact(8);
+    for (ac, bc) in (&mut a_chunks).zip(&mut b_chunks) {
+        acc[0] += ac[0] * bc[0];
+        acc[1] += ac[1] * bc[1];
+        acc[2] += ac[2] * bc[2];
+        acc[3] += ac[3] * bc[3];
+        acc[4] += ac[4] * bc[4];
+        acc[5] += ac[5] * bc[5];
+        acc[6] += ac[6] * bc[6];
+        acc[7] += ac[7] * bc[7];
     }
-    sum
+    let mut rem = 0.0_f32;
+    for (&x, &y) in a_chunks.remainder().iter().zip(b_chunks.remainder().iter()) {
+        rem += x * y;
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
 }
