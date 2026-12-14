@@ -148,6 +148,11 @@ impl NarmerSession {
         self.field.materialize_head_dense(layer, kv_head)
     }
 
+    /// Materializes dense frames across every `(layer, kv_head)` in flat `[layer * num_kv_heads + head]` order.
+    pub fn materialize_all_dense(&self) -> Vec<MaterializedFrame> {
+        self.field.materialize_all_dense()
+    }
+
     /// Records per-gist-slot attention weights for `(layer, kv_head)`.
     pub fn record_attention_mass(&mut self, layer: usize, kv_head: usize, gist_weights: &[f32]) {
         self.field

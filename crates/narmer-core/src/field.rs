@@ -871,6 +871,14 @@ impl SemanticField {
             .materialize_frame_dense(self.true_len, &self.cfg, &self.rope)
     }
 
+    /// Materializes dense frames for every `(layer, kv_head)` in flat `[layer * num_kv_heads + head]` order.
+    pub fn materialize_all_dense(&self) -> Vec<MaterializedFrame> {
+        self.heads
+            .iter()
+            .map(|h| h.materialize_frame_dense(self.true_len, &self.cfg, &self.rope))
+            .collect()
+    }
+
     /// Reports per-gist-slot attention weights for `(layer, kv_head)` to maintain read protection.
     pub fn record_attention_mass(&mut self, layer: usize, kv_head: usize, gist_weights: &[f32]) {
         let step = self.true_len;
