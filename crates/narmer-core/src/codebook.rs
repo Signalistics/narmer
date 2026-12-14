@@ -265,6 +265,48 @@ static X86_SIMD_LEVEL: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
     }
 });
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_slice_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+    while i + 16 <= n {
+        let a0 = unsafe { vld1q_f32(ap.add(i)) };
+        let b0 = unsafe { vld1q_f32(bp.add(i)) };
+        acc0 = vfmaq_f32(acc0, a0, b0);
+        let a1 = unsafe { vld1q_f32(ap.add(i + 4)) };
+        let b1 = unsafe { vld1q_f32(bp.add(i + 4)) };
+        acc1 = vfmaq_f32(acc1, a1, b1);
+        let a2 = unsafe { vld1q_f32(ap.add(i + 8)) };
+        let b2 = unsafe { vld1q_f32(bp.add(i + 8)) };
+        acc2 = vfmaq_f32(acc2, a2, b2);
+        let a3 = unsafe { vld1q_f32(ap.add(i + 12)) };
+        let b3 = unsafe { vld1q_f32(bp.add(i + 12)) };
+        acc3 = vfmaq_f32(acc3, a3, b3);
+        i += 16;
+    }
+    acc0 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    while i + 4 <= n {
+        let av = unsafe { vld1q_f32(ap.add(i)) };
+        let bv = unsafe { vld1q_f32(bp.add(i)) };
+        acc0 = vfmaq_f32(acc0, av, bv);
+        i += 4;
+    }
+    let mut sum = vaddvq_f32(acc0);
+    while i < n {
+        sum += unsafe { *ap.add(i) * *bp.add(i) };
+        i += 1;
+    }
+    sum
+}
+
 #[inline]
 pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -276,6 +318,12 @@ pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
             _ => {}
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { dot_slice_neon(a, b) };
+    }
+    #[allow(unreachable_code)]
+    {
     let mut acc = [0.0_f32; 8];
     let mut a_chunks = a.chunks_exact(8);
     let mut b_chunks = b.chunks_exact(8);
@@ -294,4 +342,5 @@ pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
         rem += x * y;
     }
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
+    }
 }
