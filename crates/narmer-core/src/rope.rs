@@ -64,6 +64,57 @@ impl RopeTable {
         &self.inv_freq
     }
 
+    /// Precomputes `(sin(pos * inv_freq[k]), cos(pos * inv_freq[k]))` into `sin_out` / `cos_out`.
+    #[inline]
+    pub fn fill_sin_cos(&self, pos: f32, sin_out: &mut [f32], cos_out: &mut [f32]) {
+        let half = self.rotary_dim / 2;
+        debug_assert!(sin_out.len() >= half && cos_out.len() >= half);
+        if pos == 0.0 {
+            sin_out[..half].fill(0.0);
+            cos_out[..half].fill(1.0);
+            return;
+        }
+        for k in 0..half {
+            let (s, c) = (pos * self.inv_freq[k]).sin_cos();
+            sin_out[k] = s;
+            cos_out[k] = c;
+        }
+    }
+
+    /// Rotates `src` into `dst` using precomputed `sin_a` / `cos_a` arrays of length `rotary_dim / 2`.
+    #[inline]
+    pub fn rotate_with_sc(&self, src: &[f32], dst: &mut [f32], sin_a: &[f32], cos_a: &[f32]) {
+        debug_assert_eq!(src.len(), self.head_dim);
+        debug_assert_eq!(dst.len(), self.head_dim);
+        let half = self.rotary_dim / 2;
+        match self.layout {
+            RopeLayout::RotateHalf => {
+                for k in 0..half {
+                    let s = sin_a[k];
+                    let c = cos_a[k];
+                    let lo = src[k];
+                    let hi = src[k + half];
+                    dst[k] = lo * c - hi * s;
+                    dst[k + half] = hi * c + lo * s;
+                }
+            }
+            RopeLayout::Interleaved => {
+                for k in 0..half {
+                    let s = sin_a[k];
+                    let c = cos_a[k];
+                    let i0 = 2 * k;
+                    let x0 = src[i0];
+                    let x1 = src[i0 + 1];
+                    dst[i0] = x0 * c - x1 * s;
+                    dst[i0 + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+        if self.rotary_dim < self.head_dim {
+            dst[self.rotary_dim..].copy_from_slice(&src[self.rotary_dim..]);
+        }
+    }
+
     /// Rotates `src` by `pos` (in-place or into `dst`).
     /// Forward rotation uses `angle = +pos * inv_freq[k]`.
     /// Exact inverse rotation uses `pos = -stored_pos`.

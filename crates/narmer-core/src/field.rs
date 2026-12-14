@@ -605,11 +605,35 @@ impl HeadField {
         let mut slot_kinds = Vec::with_capacity(total_len);
 
         let mut cursor = 0usize;
+        let half_rot = rope.rotary_dim() / 2;
+        let mut sin_buf = vec![0.0_f32; half_rot];
+        let mut cos_buf = vec![1.0_f32; half_rot];
+        let mut step_sin = vec![0.0_f32; half_rot];
+        let mut step_cos = vec![1.0_f32; half_rot];
+        if half_rot > 0 {
+            rope.fill_sin_cos(1.0, &mut step_sin, &mut step_cos);
+        }
 
-        // 1. Anchor [0 .. anchor_len)
+        // 1. Anchor [0 .. anchor_len) — integer positions 0, 1, 2, ...
         for (i, a) in self.anchor.iter().enumerate() {
             let off = cursor * self.head_dim;
-            rope.rotate(&a.k_pre, &mut k_frame[off..off + self.head_dim], i as f32);
+            if half_rot > 0 {
+                if i % 64 == 0 {
+                    rope.fill_sin_cos(i as f32, &mut sin_buf, &mut cos_buf);
+                } else {
+                    for k in 0..half_rot {
+                        let s = sin_buf[k];
+                        let c = cos_buf[k];
+                        let ss = step_sin[k];
+                        let sc = step_cos[k];
+                        sin_buf[k] = s * sc + c * ss;
+                        cos_buf[k] = c * sc - s * ss;
+                    }
+                }
+                rope.rotate_with_sc(&a.k_pre, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+            } else {
+                k_frame[off..off + self.head_dim].copy_from_slice(&a.k_pre);
+            }
             v_frame[off..off + self.head_dim].copy_from_slice(&a.v);
             attn_bias[cursor] = 0.0;
             slot_kinds.push(SlotKind::Anchor);
@@ -622,7 +646,12 @@ impl HeadField {
         for (i, w) in self.wells.iter().enumerate() {
             let off = cursor * self.head_dim;
             let pos = plan.gist_positions[i];
-            rope.rotate(&w.k_pre, &mut k_frame[off..off + self.head_dim], pos);
+            if half_rot > 0 {
+                rope.fill_sin_cos(pos, &mut sin_buf, &mut cos_buf);
+                rope.rotate_with_sc(&w.k_pre, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+            } else {
+                k_frame[off..off + self.head_dim].copy_from_slice(&w.k_pre);
+            }
             v_frame[off..off + self.head_dim].copy_from_slice(&w.v);
             attn_bias[cursor] = if w.mass > 1.0 {
                 cfg.mass_bias_alpha * w.mass.ln()
@@ -633,43 +662,65 @@ impl HeadField {
             cursor += 1;
         }
 
-        // 3. Ephemeral recalled pool immediately behind bridge/window
+        // 3. Ephemeral recalled pool immediately behind bridge/window (unit-step positions)
         for (i, r) in self.recalled.iter().enumerate() {
             let off = cursor * self.head_dim;
-            let pos = plan.recalled_start + i as f32;
-            rope.rotate(&r.k_pre, &mut k_frame[off..off + self.head_dim], pos);
+            if half_rot > 0 {
+                if i % 64 == 0 {
+                    rope.fill_sin_cos(plan.recalled_start + i as f32, &mut sin_buf, &mut cos_buf);
+                } else {
+                    for k in 0..half_rot {
+                        let s = sin_buf[k];
+                        let c = cos_buf[k];
+                        let ss = step_sin[k];
+                        let sc = step_cos[k];
+                        sin_buf[k] = s * sc + c * ss;
+                        cos_buf[k] = c * sc - s * ss;
+                    }
+                }
+                rope.rotate_with_sc(&r.k_pre, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+            } else {
+                k_frame[off..off + self.head_dim].copy_from_slice(&r.k_pre);
+            }
             v_frame[off..off + self.head_dim].copy_from_slice(&r.v);
             attn_bias[cursor] = 0.0;
             slot_kinds.push(SlotKind::Recalled);
             cursor += 1;
         }
 
-        // 4. Bridge via composed RoPE shift R(x_frame - x_stored)
+        // 4. Bridge via composed RoPE shift R(x_frame - x_stored) — reuse trig across constant-delta runs
+        let mut last_delta = f32::NAN;
         for (i, b) in self.bridge.iter().enumerate() {
             let off = cursor * self.head_dim;
-            let target_pos = plan.bridge_start + i as f32;
-            rope.shift_rotate(
-                &b.k_post,
-                &mut k_frame[off..off + self.head_dim],
-                b.stored_pos,
-                target_pos,
-            );
+            let delta = (plan.bridge_start + i as f32) - b.stored_pos;
+            if half_rot > 0 {
+                if delta != last_delta {
+                    rope.fill_sin_cos(delta, &mut sin_buf, &mut cos_buf);
+                    last_delta = delta;
+                }
+                rope.rotate_with_sc(&b.k_post, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+            } else {
+                k_frame[off..off + self.head_dim].copy_from_slice(&b.k_post);
+            }
             v_frame[off..off + self.head_dim].copy_from_slice(&b.v);
             attn_bias[cursor] = 0.0;
             slot_kinds.push(SlotKind::Bridge);
             cursor += 1;
         }
 
-        // 5. Recent exact window via composed RoPE shift R(x_frame - x_stored)
+        // 5. Recent exact window via composed RoPE shift R(x_frame - x_stored) — reuse trig across constant-delta runs
         for (i, w) in self.window.iter().enumerate() {
             let off = cursor * self.head_dim;
-            let target_pos = plan.window_start + i as f32;
-            rope.shift_rotate(
-                &w.k_post,
-                &mut k_frame[off..off + self.head_dim],
-                w.stored_pos,
-                target_pos,
-            );
+            let delta = (plan.window_start + i as f32) - w.stored_pos;
+            if half_rot > 0 {
+                if delta != last_delta {
+                    rope.fill_sin_cos(delta, &mut sin_buf, &mut cos_buf);
+                    last_delta = delta;
+                }
+                rope.rotate_with_sc(&w.k_post, &mut k_frame[off..off + self.head_dim], &sin_buf, &cos_buf);
+            } else {
+                k_frame[off..off + self.head_dim].copy_from_slice(&w.k_post);
+            }
             v_frame[off..off + self.head_dim].copy_from_slice(&w.v);
             attn_bias[cursor] = 0.0;
             slot_kinds.push(SlotKind::Window);
@@ -1048,10 +1099,27 @@ impl SemanticField {
 
     /// Materializes dense frames for every `(layer, kv_head)` in flat `[layer * num_kv_heads + head]` order.
     pub fn materialize_all_dense(&self) -> Vec<MaterializedFrame> {
-        self.heads
-            .iter()
-            .map(|h| h.materialize_frame_dense(self.true_len, &self.cfg, &self.rope))
-            .collect()
+        if self.heads.len() <= 1 {
+            return self
+                .heads
+                .iter()
+                .map(|h| h.materialize_frame_dense(self.true_len, &self.cfg, &self.rope))
+                .collect();
+        }
+        let true_len = self.true_len;
+        let cfg = &self.cfg;
+        let rope = &self.rope;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .heads
+                .iter()
+                .map(|h| s.spawn(move || h.materialize_frame_dense(true_len, cfg, rope)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("materialize worker panicked"))
+                .collect()
+        })
     }
 
     /// Reports per-gist-slot attention weights for `(layer, kv_head)` to maintain read protection.
