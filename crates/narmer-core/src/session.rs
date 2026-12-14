@@ -117,6 +117,18 @@ impl NarmerSession {
         self.field.push_token(k_post, v, stored_pos, token_id);
     }
 
+    /// Feeds a batch of prefill/decode tokens into the Tier 1 field (parallelized across heads).
+    pub fn push_token_batch(
+        &mut self,
+        ks: &[&[f32]],
+        vs: &[&[f32]],
+        stored_positions: &[f32],
+        token_ids: &[u32],
+    ) {
+        self.field
+            .push_token_batch(ks, vs, stored_positions, token_ids);
+    }
+
     /// Forces bridge absorption across all layers/heads.
     pub fn flush_bridges(&mut self) {
         self.field.flush_bridges();

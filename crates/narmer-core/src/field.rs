@@ -746,10 +746,92 @@ impl SemanticField {
         self.true_len += 1;
     }
 
+    /// Ingests a batch of tokens across all global layers and KV heads in parallel across heads.
+    ///
+    /// Bit-exact equivalent to calling `push_token` sequentially for each item in the batch,
+    /// while parallelizing per-head bridge absorption and centroid merging across CPU threads.
+    pub fn push_token_batch(
+        &mut self,
+        ks: &[&[f32]],
+        vs: &[&[f32]],
+        stored_positions: &[f32],
+        token_ids: &[u32],
+    ) {
+        let count = token_ids.len();
+        debug_assert_eq!(ks.len(), count);
+        debug_assert_eq!(vs.len(), count);
+        debug_assert_eq!(stored_positions.len(), count);
+        if count == 0 {
+            return;
+        }
+        let d = self.cfg.head_dim;
+        let base_true_pos = self.true_len;
+        let sinks: Vec<bool> = token_ids
+            .iter()
+            .map(|id| self.sink_tokens.contains(id))
+            .collect();
+        let cfg = &self.cfg;
+        let rope = &self.rope;
+
+        if self.heads.len() > 1 && count >= 16 {
+            std::thread::scope(|s| {
+                for (h_idx, head) in self.heads.iter_mut().enumerate() {
+                    let off = h_idx * d;
+                    let sinks_ref = &sinks;
+                    s.spawn(move || {
+                        for i in 0..count {
+                            head.push_token(
+                                &ks[i][off..off + d],
+                                &vs[i][off..off + d],
+                                stored_positions[i],
+                                base_true_pos + i as u64,
+                                token_ids[i],
+                                sinks_ref[i],
+                                cfg,
+                                rope,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for (h_idx, head) in self.heads.iter_mut().enumerate() {
+                let off = h_idx * d;
+                for i in 0..count {
+                    head.push_token(
+                        &ks[i][off..off + d],
+                        &vs[i][off..off + d],
+                        stored_positions[i],
+                        base_true_pos + i as u64,
+                        token_ids[i],
+                        sinks[i],
+                        cfg,
+                        rope,
+                    );
+                }
+            }
+        }
+        self.true_len += count as u64;
+    }
+
     /// Forces absorption of any tokens currently queued in `[bridge]` across all heads.
     pub fn flush_bridges(&mut self) {
-        for head in &mut self.heads {
-            head.absorb_bridge(&self.cfg, &self.rope);
+        if self.heads.len() > 1 && self.heads.iter().any(|h| !h.bridge.is_empty()) {
+            let cfg = &self.cfg;
+            let rope = &self.rope;
+            std::thread::scope(|s| {
+                for head in &mut self.heads {
+                    if !head.bridge.is_empty() {
+                        s.spawn(move || {
+                            head.absorb_bridge(cfg, rope);
+                        });
+                    }
+                }
+            });
+        } else {
+            for head in &mut self.heads {
+                head.absorb_bridge(&self.cfg, &self.rope);
+            }
         }
     }
 
