@@ -496,7 +496,7 @@ NM_DEVICE float nm_merge_cost_from_dist(
     uint16_t top_j,
     const NmMergeParams& p
 ) {
-    float mass_f = 1.0f + p.lambda_mass * logf(1.0f + mass_i + mass_j);
+    float mass_f = 1.0f + p.lambda_mass * __logf(1.0f + mass_i + mass_j);
     float read_f = 1.0f + p.lambda_read * (read_i + read_j);
     float topic_f = (top_i != top_j) ? (1.0f + p.lambda_topic) : 1.0f;
     float focus_f = (p.focus_topic >= 0 &&
@@ -572,7 +572,16 @@ NM_GLOBAL void nm_init_dist_and_row_best(
     for (uint32_t j = i + 1u + wid; j < n_wells; j += nwaves) {
         const float* kj = k_unit + (uint64_t)j * head_dim;
         float dot = 0.0f;
-        if (use_smem) {
+        if (use_smem && ((head_dim & 3u) == 0u)) {
+            uint32_t d4 = head_dim >> 2;
+            const float4* ki4 = reinterpret_cast<const float4*>(s_ki);
+            const float4* kj4 = reinterpret_cast<const float4*>(kj);
+            for (uint32_t d = lane; d < d4; d += NM_WAVE_SIZE) {
+                float4 a = ki4[d];
+                float4 b = kj4[d];
+                dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            }
+        } else if (use_smem) {
             for (uint32_t d = lane; d < head_dim; d += NM_WAVE_SIZE) {
                 dot += s_ki[d] * kj[d];
             }
@@ -809,8 +818,19 @@ NM_GLOBAL void nm_update_dist_after_merge(
     const float* kd = k_unit + (uint64_t)dst_idx * head_dim;
     const float* kj = k_unit + (uint64_t)j * head_dim;
     float dot = 0.0f;
-    for (uint32_t d = lane; d < head_dim; d += NM_WAVE_SIZE) {
-        dot += kd[d] * kj[d];
+    if ((head_dim & 3u) == 0u) {
+        uint32_t d4 = head_dim >> 2;
+        const float4* kd4 = reinterpret_cast<const float4*>(kd);
+        const float4* kj4 = reinterpret_cast<const float4*>(kj);
+        for (uint32_t d = lane; d < d4; d += NM_WAVE_SIZE) {
+            float4 a = kd4[d];
+            float4 b = kj4[d];
+            dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+    } else {
+        for (uint32_t d = lane; d < head_dim; d += NM_WAVE_SIZE) {
+            dot += kd[d] * kj[d];
+        }
     }
     dot = nm_wave_reduce_sum(dot);
     if (lane == 0u) {
@@ -822,8 +842,8 @@ NM_GLOBAL void nm_update_dist_after_merge(
 }
 
 // Kernel 5e: Incrementally update `row_best[0..new_n)` after a merge.
-// 99% of rows take the O(1) 2-column check; only invalidated rows (~3-5) scan coalesced `dist_mat`.
-// Grid: (new_n, 1, 1), Block: (64, 1, 1)
+// 1 wave (32 threads) per row: zero shared memory, zero __syncthreads(), pure wave shuffle reduction.
+// Grid: (new_n, 1, 1), Block: (32, 1, 1)
 NM_GLOBAL void nm_update_row_best_after_merge(
     const float* __restrict__ dist_mat,
     const float* __restrict__ mass,
@@ -889,7 +909,7 @@ NM_GLOBAL void nm_update_row_best_after_merge(
 
     float best_cost = 3.402823466e+38f;
     uint32_t best_j = r + 1u;
-    for (uint32_t j = r + 1u + tid; j < new_n; j += blockDim.x) {
+    for (uint32_t j = r + 1u + tid; j < new_n; j += NM_WAVE_SIZE) {
         float c = nm_merge_cost_from_dist(
             drow[j], mass_r, mass[j], read_r, read_ema[j], top_r, topics[j], p);
         if (c < best_cost || (c == best_cost && j < best_j)) {
@@ -898,26 +918,18 @@ NM_GLOBAL void nm_update_row_best_after_merge(
         }
     }
 
-    __shared__ float s_cost[64];
-    __shared__ uint32_t s_j[64];
-    s_cost[tid] = best_cost;
-    s_j[tid] = best_j;
-    __syncthreads();
-
-    for (uint32_t st = blockDim.x >> 1; st > 0u; st >>= 1) {
-        if (tid < st) {
-            float rc = s_cost[tid + st];
-            if (rc < s_cost[tid] || (rc == s_cost[tid] && s_j[tid + st] < s_j[tid])) {
-                s_cost[tid] = rc;
-                s_j[tid] = s_j[tid + st];
-            }
+    for (int offset = NM_WAVE_SIZE >> 1; offset > 0; offset >>= 1) {
+        float oc = NM_SHFL_XOR(best_cost, offset);
+        uint32_t oj = NM_SHFL_XOR(best_j, offset);
+        if (oc < best_cost || (oc == best_cost && oj < best_j)) {
+            best_cost = oc;
+            best_j = oj;
         }
-        __syncthreads();
     }
     if (tid == 0u) {
-        row_best[r].cost = s_cost[0];
+        row_best[r].cost = best_cost;
         row_best[r].i = r;
-        row_best[r].j = s_j[0];
+        row_best[r].j = best_j;
     }
 }
 

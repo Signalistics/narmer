@@ -145,7 +145,7 @@ cudaError_t nm_cuda_launch_merge_to_budget(
         nm_update_dist_after_merge<<<dim3(dist_blocks, 1, 1), dim3(256u, 1, 1), 0, stream>>>(
             k_unit, global_best, dist_mat, new_n, n_start, head_dim
         );
-        nm_update_row_best_after_merge<<<dim3(new_n, 1, 1), dim3(64u, 1, 1), 0, stream>>>(
+        nm_update_row_best_after_merge<<<dim3(new_n, 1, 1), dim3(32u, 1, 1), 0, stream>>>(
             dist_mat, mass, read_ema, topics, global_best, row_best, new_n, n_start, params
         );
     }

@@ -208,7 +208,7 @@ hipError_t nm_hip_launch_merge_to_budget(
         hipLaunchKernelGGL(
             nm_update_row_best_after_merge,
             dim3(new_n, 1, 1),
-            dim3(64u, 1, 1),
+            dim3(32u, 1, 1),
             0,
             stream,
             dist_mat,
