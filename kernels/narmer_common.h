@@ -13,12 +13,14 @@
   #define NM_GLOBAL __global__
   #define NM_WAVE_SIZE warpSize
   #define NM_SHFL_XOR(val, lane_mask) __shfl_xor((val), (lane_mask))
+  #define NM_BALLOT32(pred) ((uint32_t)__ballot((pred)))
 #elif defined(__CUDACC__)
   #include <cuda_runtime.h>
   #define NM_DEVICE __device__ __forceinline__
   #define NM_GLOBAL __global__
   #define NM_WAVE_SIZE 32
   #define NM_SHFL_XOR(val, lane_mask) __shfl_xor_sync(0xffffffffu, (val), (lane_mask))
+  #define NM_BALLOT32(pred) __ballot_sync(0xffffffffu, (pred))
 #else
   #define NM_DEVICE static inline
   #define NM_GLOBAL
@@ -28,6 +30,7 @@
 // RoPE layout codes matching Rust `RopeLayout`.
 #define NM_ROPE_ROTATE_HALF 0u
 #define NM_ROPE_INTERLEAVED 1u
+#define NM_ROPE_PROPORTIONAL_HALF 2u
 
 struct NmMergeParams {
     float lambda_mass;
@@ -53,68 +56,104 @@ NM_DEVICE float nm_wave_reduce_sum(float v) {
     return v;
 }
 
-NM_DEVICE void nm_apply_rope_pair(
+NM_DEVICE void nm_wave_reduce_min_pair(float& cost, uint32_t& idx) {
+    for (int offset = NM_WAVE_SIZE >> 1; offset > 0; offset >>= 1) {
+        float oc = NM_SHFL_XOR(cost, offset);
+        uint32_t oi = NM_SHFL_XOR(idx, offset);
+        if (oc < cost || (oc == cost && oi < idx)) {
+            cost = oc;
+            idx = oi;
+        }
+    }
+}
+
+NM_DEVICE void nm_wave_reduce_min_triple(float& cost, uint32_t& bi, uint32_t& bj) {
+    for (int offset = NM_WAVE_SIZE >> 1; offset > 0; offset >>= 1) {
+        float oc = NM_SHFL_XOR(cost, offset);
+        uint32_t oi = NM_SHFL_XOR(bi, offset);
+        uint32_t oj = NM_SHFL_XOR(bj, offset);
+        if (oc < cost || (oc == cost && oi < bi)) {
+            cost = oc;
+            bi = oi;
+            bj = oj;
+        }
+    }
+}
+
+NM_DEVICE float nm_apply_rope_pair(
     const float* __restrict__ src,
     float* __restrict__ dst,
     const float* __restrict__ inv_freq,
     uint32_t k,
     uint32_t half_rotary,
+    uint32_t head_dim,
     uint32_t rope_layout,
     float pos
 ) {
     float angle = pos * inv_freq[k];
     float s, c;
     sincosf(angle, &s, &c);
-    if (rope_layout == NM_ROPE_ROTATE_HALF) {
+    if (rope_layout == NM_ROPE_ROTATE_HALF || rope_layout == NM_ROPE_PROPORTIONAL_HALF) {
+        uint32_t stride = (rope_layout == NM_ROPE_PROPORTIONAL_HALF) ? (head_dim >> 1) : half_rotary;
         float lo = src[k];
-        float hi = src[k + half_rotary];
-        dst[k] = lo * c - hi * s;
-        dst[k + half_rotary] = hi * c + lo * s;
+        float hi = src[k + stride];
+        float r0 = lo * c - hi * s;
+        float r1 = hi * c + lo * s;
+        dst[k] = r0;
+        dst[k + stride] = r1;
+        return r0 * r0 + r1 * r1;
     } else {
         uint32_t i0 = 2u * k;
         float x0 = src[i0];
         float x1 = src[i0 + 1u];
-        dst[i0] = x0 * c - x1 * s;
-        dst[i0 + 1u] = x0 * s + x1 * c;
+        float r0 = x0 * c - x1 * s;
+        float r1 = x0 * s + x1 * c;
+        dst[i0] = r0;
+        dst[i0 + 1u] = r1;
+        return r0 * r0 + r1 * r1;
     }
 }
 
-// Kernel 1: Inverse-RoPE a batch of B flushed bridge keys into pre-RoPE well space and compute L2 norm.
-// Grid: (batch_count, 1, 1), Block: (min(256, next_pow2(head_dim)), 1, 1)
-NM_GLOBAL void nm_inv_rope_bridge(
-    const float* __restrict__ k_post_batch, // [B, head_dim]
-    const float* __restrict__ stored_pos,   // [B]
-    const float* __restrict__ inv_freq,     // [rotary_dim / 2]
-    float* __restrict__ k_pre_out,          // [B, head_dim]
-    float* __restrict__ k_norm_out,         // [B]
+NM_DEVICE bool nm_is_nope_dim(uint32_t d, uint32_t head_dim, uint32_t rotary_dim, uint32_t rope_layout) {
+    if (rope_layout == NM_ROPE_PROPORTIONAL_HALF) {
+        uint32_t half_rot = rotary_dim >> 1;
+        uint32_t half_head = head_dim >> 1;
+        return (d >= half_rot && d < half_head) || (d >= half_head + half_rot);
+    }
+    return d >= rotary_dim;
+}
+
+NM_DEVICE void nm_inv_rope_bridge_one(
+    const float* __restrict__ k_post_batch,
+    const float* __restrict__ stored_pos,
+    const float* __restrict__ inv_freq,
+    float* __restrict__ k_pre_out,
+    float* __restrict__ k_norm_out,
+    uint32_t b,
     uint32_t head_dim,
     uint32_t rotary_dim,
     uint32_t rope_layout
 ) {
-    uint32_t b = blockIdx.x;
     uint32_t tid = threadIdx.x;
     uint32_t half_rot = rotary_dim >> 1;
     const float* src = k_post_batch + (uint64_t)b * head_dim;
     float* dst = k_pre_out + (uint64_t)b * head_dim;
     float neg_pos = -stored_pos[b];
 
-    for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
-        nm_apply_rope_pair(src, dst, inv_freq, k, half_rot, rope_layout, neg_pos);
-    }
-    for (uint32_t d = rotary_dim + tid; d < head_dim; d += blockDim.x) {
-        dst[d] = src[d];
-    }
-    __syncthreads();
-
-    // Compute L2 norm of k_pre via wave + shared reduction.
     float local_sq = 0.0f;
+    for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
+        local_sq += nm_apply_rope_pair(src, dst, inv_freq, k, half_rot, head_dim, rope_layout, neg_pos);
+    }
     for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
-        float x = dst[d];
-        local_sq += x * x;
+        if (nm_is_nope_dim(d, head_dim, rotary_dim, rope_layout)) {
+            float x = src[d];
+            dst[d] = x;
+            local_sq += x * x;
+        }
     }
     local_sq = nm_wave_reduce_sum(local_sq);
 
-    __shared__ float s_wave[16];
+    __shared__ float s_wave[32];
     uint32_t lane = tid % NM_WAVE_SIZE;
     uint32_t wid = tid / NM_WAVE_SIZE;
     if (lane == 0u) {
@@ -130,6 +169,55 @@ NM_GLOBAL void nm_inv_rope_bridge(
             k_norm_out[b] = sqrtf(v);
         }
     }
+}
+
+// Kernel 1: Inverse-RoPE a batch of B flushed bridge keys into pre-RoPE well space and compute L2 norm.
+// Grid: (batch_count, 1, 1), Block: (min(256, next_pow2(head_dim)), 1, 1)
+NM_GLOBAL void nm_inv_rope_bridge(
+    const float* __restrict__ k_post_batch, // [B, head_dim]
+    const float* __restrict__ stored_pos,   // [B]
+    const float* __restrict__ inv_freq,     // [rotary_dim / 2]
+    float* __restrict__ k_pre_out,          // [B, head_dim]
+    float* __restrict__ k_norm_out,         // [B]
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout
+) {
+    nm_inv_rope_bridge_one(
+        k_post_batch, stored_pos, inv_freq, k_pre_out, k_norm_out,
+        blockIdx.x, head_dim, rotary_dim, rope_layout
+    );
+}
+
+// Kernel 1b: Batched multi-head inverse-RoPE across `num_heads` heads in one launch.
+// Grid: (batch_count, num_heads, 1), Block: (min(256, next_pow2(head_dim)), 1, 1)
+NM_GLOBAL void nm_inv_rope_bridge_batched(
+    const float* __restrict__ k_post_batch, // [H, B, head_dim]
+    const float* __restrict__ stored_pos,   // [H, B] (or broadcast [B] if pos_stride == 0)
+    const float* __restrict__ inv_freq,     // [rotary_dim / 2]
+    float* __restrict__ k_pre_out,          // [H, B, head_dim]
+    float* __restrict__ k_norm_out,         // [H, B]
+    uint32_t batch_count,
+    uint32_t pos_stride,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout
+) {
+    uint64_t h = blockIdx.y;
+    uint64_t vec_off = h * batch_count * head_dim;
+    uint64_t norm_off = h * batch_count;
+    uint64_t pos_off = h * pos_stride;
+    nm_inv_rope_bridge_one(
+        k_post_batch + vec_off,
+        stored_pos + pos_off,
+        inv_freq,
+        k_pre_out + vec_off,
+        k_norm_out + norm_off,
+        blockIdx.x,
+        head_dim,
+        rotary_dim,
+        rope_layout
+    );
 }
 
 // Kernel 2: Find lowest-cost merge pair (i < j) among N wells for one (layer, kv_head).
@@ -445,6 +533,56 @@ NM_GLOBAL void nm_merge_pair_in_place(
     }
 }
 
+NM_DEVICE void nm_materialize_frame_one(
+    const float* __restrict__ k_src,
+    const float* __restrict__ v_src,
+    const float* __restrict__ delta_pos,
+    const float* __restrict__ slot_mass,
+    const float* __restrict__ inv_freq,
+    float* __restrict__ k_frame_out,
+    float* __restrict__ v_frame_out,
+    float* __restrict__ attn_bias_out,
+    uint32_t slot,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout,
+    float mass_bias_alpha
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t half_rot = rotary_dim >> 1;
+
+    const float* ks = k_src + (uint64_t)slot * head_dim;
+    const float* vs = v_src + (uint64_t)slot * head_dim;
+    float* kd = k_frame_out + (uint64_t)slot * head_dim;
+    float* vd = v_frame_out + (uint64_t)slot * head_dim;
+    float dpos = delta_pos[slot];
+
+    for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
+        (void)nm_apply_rope_pair(ks, kd, inv_freq, k, half_rot, head_dim, rope_layout, dpos);
+    }
+    for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+        if (nm_is_nope_dim(d, head_dim, rotary_dim, rope_layout)) {
+            kd[d] = ks[d];
+        }
+    }
+    if ((head_dim & 3u) == 0u) {
+        uint32_t d4 = head_dim >> 2;
+        const float4* vs4 = reinterpret_cast<const float4*>(vs);
+        float4* vd4 = reinterpret_cast<float4*>(vd);
+        for (uint32_t d = tid; d < d4; d += blockDim.x) {
+            vd4[d] = vs4[d];
+        }
+    } else {
+        for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+            vd[d] = vs[d];
+        }
+    }
+    if (tid == 0u) {
+        float m = slot_mass[slot];
+        attn_bias_out[slot] = (m > 1.0f) ? (mass_bias_alpha * logf(m)) : 0.0f;
+    }
+}
+
 // Kernel 4: Materialize frame keys (forward RoPE or composed shift R(delta)) and log-mass bias.
 // Grid: (n_slots, 1, 1), Block: (min(256, head_dim), 1, 1)
 NM_GLOBAL void nm_materialize_frame_rope(
@@ -461,29 +599,50 @@ NM_GLOBAL void nm_materialize_frame_rope(
     uint32_t rope_layout,
     float mass_bias_alpha
 ) {
-    uint32_t slot = blockIdx.x;
-    uint32_t tid = threadIdx.x;
-    uint32_t half_rot = rotary_dim >> 1;
+    nm_materialize_frame_one(
+        k_src, v_src, delta_pos, slot_mass, inv_freq,
+        k_frame_out, v_frame_out, attn_bias_out,
+        blockIdx.x, head_dim, rotary_dim, rope_layout, mass_bias_alpha
+    );
+}
 
-    const float* ks = k_src + (uint64_t)slot * head_dim;
-    const float* vs = v_src + (uint64_t)slot * head_dim;
-    float* kd = k_frame_out + (uint64_t)slot * head_dim;
-    float* vd = v_frame_out + (uint64_t)slot * head_dim;
-    float dpos = delta_pos[slot];
-
-    for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
-        nm_apply_rope_pair(ks, kd, inv_freq, k, half_rot, rope_layout, dpos);
-    }
-    for (uint32_t d = rotary_dim + tid; d < head_dim; d += blockDim.x) {
-        kd[d] = ks[d];
-    }
-    for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
-        vd[d] = vs[d];
-    }
-    if (tid == 0u) {
-        float m = slot_mass[slot];
-        attn_bias_out[slot] = (m > 1.0f) ? (mass_bias_alpha * logf(m)) : 0.0f;
-    }
+// Kernel 4b: Batched multi-head frame materialization across `num_heads` heads in one launch.
+// Grid: (n_slots, num_heads, 1), Block: (min(256, head_dim), 1, 1)
+NM_GLOBAL void nm_materialize_frame_rope_batched(
+    const float* __restrict__ k_src,     // [H, n_slots, head_dim]
+    const float* __restrict__ v_src,     // [H, n_slots, head_dim]
+    const float* __restrict__ delta_pos, // [H, n_slots] (or [n_slots] if delta_stride == 0)
+    const float* __restrict__ slot_mass, // [H, n_slots]
+    const float* __restrict__ inv_freq,  // [rotary_dim / 2]
+    float* __restrict__ k_frame_out,     // [H, n_slots, head_dim]
+    float* __restrict__ v_frame_out,     // [H, n_slots, head_dim]
+    float* __restrict__ attn_bias_out,   // [H, n_slots]
+    uint32_t n_slots,
+    uint32_t delta_stride,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout,
+    float mass_bias_alpha
+) {
+    uint64_t h = blockIdx.y;
+    uint64_t vec_off = h * n_slots * head_dim;
+    uint64_t slot_off = h * n_slots;
+    uint64_t delta_off = h * delta_stride;
+    nm_materialize_frame_one(
+        k_src + vec_off,
+        v_src + vec_off,
+        delta_pos + delta_off,
+        slot_mass + slot_off,
+        inv_freq,
+        k_frame_out + vec_off,
+        v_frame_out + vec_off,
+        attn_bias_out + slot_off,
+        blockIdx.x,
+        head_dim,
+        rotary_dim,
+        rope_layout,
+        mass_bias_alpha
+    );
 }
 
 NM_DEVICE float nm_merge_cost_from_dist(
@@ -506,6 +665,38 @@ NM_DEVICE float nm_merge_cost_from_dist(
     return (dist + 1e-5f) * mass_f * read_f * topic_f * focus_f;
 }
 
+#define NM_FUSED_MAX_WELLS 1024u
+
+NM_DEVICE void nm_normalize_k_unit_one(
+    const float* __restrict__ k_pre,
+    const float* __restrict__ k_norm,
+    float* __restrict__ k_unit,
+    uint32_t i,
+    uint32_t head_dim
+) {
+    float norm = k_norm[i];
+    float inv = (norm > 1e-8f) ? (1.0f / norm) : 0.0f;
+    const float* src = k_pre + (uint64_t)i * head_dim;
+    float* dst = k_unit + (uint64_t)i * head_dim;
+    if ((head_dim & 3u) == 0u) {
+        uint32_t d4 = head_dim >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        for (uint32_t d = threadIdx.x; d < d4; d += blockDim.x) {
+            float4 v = src4[d];
+            v.x *= inv;
+            v.y *= inv;
+            v.z *= inv;
+            v.w *= inv;
+            dst4[d] = v;
+        }
+    } else {
+        for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            dst[d] = src[d] * inv;
+        }
+    }
+}
+
 // Kernel 5a: Normalize k_pre[0..n_wells) into unit vectors k_unit[0..n_wells).
 // Grid: (n_wells, 1, 1), Block: (min(256, head_dim), 1, 1)
 NM_GLOBAL void nm_normalize_k_unit(
@@ -517,96 +708,151 @@ NM_GLOBAL void nm_normalize_k_unit(
 ) {
     uint32_t i = blockIdx.x;
     if (i >= n_wells) return;
-    float norm = k_norm[i];
-    float inv = (norm > 1e-8f) ? (1.0f / norm) : 0.0f;
-    const float* src = k_pre + (uint64_t)i * head_dim;
-    float* dst = k_unit + (uint64_t)i * head_dim;
-    for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
-        dst[d] = src[d] * inv;
-    }
+    nm_normalize_k_unit_one(k_pre, k_norm, k_unit, i, head_dim);
 }
 
-// Kernel 5b: Build symmetric pairwise cosine-distance matrix and initial row_best[0..n_wells).
-// Coalesced wave32 dot products with shared k_unit[i].
-// Grid: (n_wells, 1, 1), Block: (256, 1, 1) (8 waves of 32 threads)
-NM_GLOBAL void nm_init_dist_and_row_best(
+// Kernel 5a-batched: Normalize k_pre[H, n_wells, head_dim] into k_unit[H, n_wells, head_dim].
+// Grid: (n_wells, num_heads, 1), Block: (64 or 128 or 256, 1, 1)
+NM_GLOBAL void nm_normalize_k_unit_batched(
+    const float* __restrict__ k_pre,
+    const float* __restrict__ k_norm,
+    float* __restrict__ k_unit,
+    uint32_t n_wells,
+    uint32_t head_dim
+) {
+    uint32_t i = blockIdx.x;
+    if (i >= n_wells) return;
+    uint64_t h = blockIdx.y;
+    uint64_t vec_off = h * n_wells * head_dim;
+    uint64_t norm_off = h * n_wells;
+    nm_normalize_k_unit_one(k_pre + vec_off, k_norm + norm_off, k_unit + vec_off, i, head_dim);
+}
+
+NM_DEVICE void nm_init_dist_row(
     const float* __restrict__ k_unit,
     const float* __restrict__ mass,
     const float* __restrict__ read_ema,
     const uint16_t* __restrict__ topics,
     float* __restrict__ dist_mat,
     NmPairResult* __restrict__ row_best,
+    float* s_ki,
+    float* s_wcost,
+    uint32_t* s_wj,
+    uint32_t i,
     uint32_t n_wells,
     uint32_t stride,
     uint32_t head_dim,
-    NmMergeParams p
+    const NmMergeParams& p
 ) {
-    uint32_t i = blockIdx.x;
     uint32_t tid = threadIdx.x;
-    if (i >= n_wells) return;
-
-    __shared__ float s_ki[512];
     const float* ki_glb = k_unit + (uint64_t)i * head_dim;
-    bool use_smem = (head_dim <= 512u);
-    if (use_smem) {
-        for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
-            s_ki[d] = ki_glb[d];
-        }
-    }
+    uint32_t lane = tid % NM_WAVE_SIZE;
+    uint32_t wid = tid / NM_WAVE_SIZE;
+    uint32_t nwaves = blockDim.x / NM_WAVE_SIZE;
+
     if (tid == 0u) {
         dist_mat[(uint64_t)i * stride + i] = 0.0f;
     }
-    __syncthreads();
 
     float mass_i = mass[i];
     float read_i = read_ema[i];
     uint16_t top_i = topics[i];
 
-    uint32_t lane = tid % NM_WAVE_SIZE;
-    uint32_t wid = tid / NM_WAVE_SIZE;
-    uint32_t nwaves = blockDim.x / NM_WAVE_SIZE;
-
     float best_cost = 3.402823466e+38f;
     uint32_t best_j = i;
 
-    for (uint32_t j = i + 1u + wid; j < n_wells; j += nwaves) {
-        const float* kj = k_unit + (uint64_t)j * head_dim;
-        float dot = 0.0f;
-        if (use_smem && ((head_dim & 3u) == 0u)) {
-            uint32_t d4 = head_dim >> 2;
-            const float4* ki4 = reinterpret_cast<const float4*>(s_ki);
-            const float4* kj4 = reinterpret_cast<const float4*>(kj);
-            for (uint32_t d = lane; d < d4; d += NM_WAVE_SIZE) {
-                float4 a = ki4[d];
-                float4 b = kj4[d];
-                dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-            }
-        } else if (use_smem) {
-            for (uint32_t d = lane; d < head_dim; d += NM_WAVE_SIZE) {
-                dot += s_ki[d] * kj[d];
-            }
-        } else {
-            for (uint32_t d = lane; d < head_dim; d += NM_WAVE_SIZE) {
-                dot += ki_glb[d] * kj[d];
+    if (head_dim == 256u && NM_WAVE_SIZE == 32) {
+        // Register-pinned ki: 2 float4s per lane across all 32 lanes (zero LDS traffic).
+        const float4* ki4 = reinterpret_cast<const float4*>(ki_glb);
+        float4 a0 = ki4[lane];
+        float4 a1 = ki4[lane + 32u];
+        for (uint32_t j = i + 1u + wid; j < n_wells; j += nwaves) {
+            const float4* kj4 = reinterpret_cast<const float4*>(k_unit + (uint64_t)j * 256u);
+            float4 b0 = kj4[lane];
+            float4 b1 = kj4[lane + 32u];
+            float dot = a0.x * b0.x + a0.y * b0.y + a0.z * b0.z + a0.w * b0.w
+                      + a1.x * b1.x + a1.y * b1.y + a1.z * b1.z + a1.w * b1.w;
+            dot = nm_wave_reduce_sum(dot);
+            if (lane == 0u) {
+                float cos_sim = fminf(fmaxf(dot, -1.0f), 1.0f);
+                float dist = fmaxf(1.0f - cos_sim, 0.0f);
+                dist_mat[(uint64_t)i * stride + j] = dist;
+                dist_mat[(uint64_t)j * stride + i] = dist;
+                float cost = nm_merge_cost_from_dist(
+                    dist, mass_i, mass[j], read_i, read_ema[j], top_i, topics[j], p);
+                if (cost < best_cost || (cost == best_cost && j < best_j)) {
+                    best_cost = cost;
+                    best_j = j;
+                }
             }
         }
-        dot = nm_wave_reduce_sum(dot);
-        if (lane == 0u) {
-            float cos_sim = fminf(fmaxf(dot, -1.0f), 1.0f);
-            float dist = fmaxf(1.0f - cos_sim, 0.0f);
-            dist_mat[(uint64_t)i * stride + j] = dist;
-            dist_mat[(uint64_t)j * stride + i] = dist;
-            float cost = nm_merge_cost_from_dist(
-                dist, mass_i, mass[j], read_i, read_ema[j], top_i, topics[j], p);
-            if (cost < best_cost || (cost == best_cost && j < best_j)) {
-                best_cost = cost;
-                best_j = j;
+    } else if (head_dim == 128u && NM_WAVE_SIZE == 32) {
+        // Register-pinned ki: 1 float4 per lane across all 32 lanes (zero LDS traffic).
+        const float4* ki4 = reinterpret_cast<const float4*>(ki_glb);
+        float4 a0 = ki4[lane];
+        for (uint32_t j = i + 1u + wid; j < n_wells; j += nwaves) {
+            const float4* kj4 = reinterpret_cast<const float4*>(k_unit + (uint64_t)j * 128u);
+            float4 b0 = kj4[lane];
+            float dot = a0.x * b0.x + a0.y * b0.y + a0.z * b0.z + a0.w * b0.w;
+            dot = nm_wave_reduce_sum(dot);
+            if (lane == 0u) {
+                float cos_sim = fminf(fmaxf(dot, -1.0f), 1.0f);
+                float dist = fmaxf(1.0f - cos_sim, 0.0f);
+                dist_mat[(uint64_t)i * stride + j] = dist;
+                dist_mat[(uint64_t)j * stride + i] = dist;
+                float cost = nm_merge_cost_from_dist(
+                    dist, mass_i, mass[j], read_i, read_ema[j], top_i, topics[j], p);
+                if (cost < best_cost || (cost == best_cost && j < best_j)) {
+                    best_cost = cost;
+                    best_j = j;
+                }
+            }
+        }
+    } else {
+        bool use_smem = (head_dim <= 512u);
+        if (use_smem) {
+            for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+                s_ki[d] = ki_glb[d];
+            }
+            __syncthreads();
+        }
+        for (uint32_t j = i + 1u + wid; j < n_wells; j += nwaves) {
+            const float* kj = k_unit + (uint64_t)j * head_dim;
+            float dot = 0.0f;
+            if (use_smem && ((head_dim & 3u) == 0u)) {
+                uint32_t d4 = head_dim >> 2;
+                const float4* ki4 = reinterpret_cast<const float4*>(s_ki);
+                const float4* kj4 = reinterpret_cast<const float4*>(kj);
+                for (uint32_t d = lane; d < d4; d += NM_WAVE_SIZE) {
+                    float4 a = ki4[d];
+                    float4 b = kj4[d];
+                    dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+                }
+            } else if (use_smem) {
+                for (uint32_t d = lane; d < head_dim; d += NM_WAVE_SIZE) {
+                    dot += s_ki[d] * kj[d];
+                }
+            } else {
+                for (uint32_t d = lane; d < head_dim; d += NM_WAVE_SIZE) {
+                    dot += ki_glb[d] * kj[d];
+                }
+            }
+            dot = nm_wave_reduce_sum(dot);
+            if (lane == 0u) {
+                float cos_sim = fminf(fmaxf(dot, -1.0f), 1.0f);
+                float dist = fmaxf(1.0f - cos_sim, 0.0f);
+                dist_mat[(uint64_t)i * stride + j] = dist;
+                dist_mat[(uint64_t)j * stride + i] = dist;
+                float cost = nm_merge_cost_from_dist(
+                    dist, mass_i, mass[j], read_i, read_ema[j], top_i, topics[j], p);
+                if (cost < best_cost || (cost == best_cost && j < best_j)) {
+                    best_cost = cost;
+                    best_j = j;
+                }
             }
         }
     }
 
-    __shared__ float s_wcost[16];
-    __shared__ uint32_t s_wj[16];
     if (lane == 0u) {
         s_wcost[wid] = best_cost;
         s_wj[wid] = best_j;
@@ -626,6 +872,81 @@ NM_GLOBAL void nm_init_dist_and_row_best(
         row_best[i].cost = fc;
         row_best[i].i = i;
         row_best[i].j = fj;
+    }
+}
+
+// Kernel 5b: Build symmetric pairwise cosine-distance matrix and initial row_best[0..n_wells).
+// Register-pinned wave32 float4 dot products for D=128/256; LDS fallback otherwise.
+// Grid: (n_wells, 1, 1), Block: (256, 1, 1) (8 waves of 32 threads)
+NM_GLOBAL void nm_init_dist_and_row_best(
+    const float* __restrict__ k_unit,
+    const float* __restrict__ mass,
+    const float* __restrict__ read_ema,
+    const uint16_t* __restrict__ topics,
+    float* __restrict__ dist_mat,
+    NmPairResult* __restrict__ row_best,
+    uint32_t n_wells,
+    uint32_t stride,
+    uint32_t head_dim,
+    NmMergeParams p
+) {
+    uint32_t i = blockIdx.x;
+    if (i >= n_wells) return;
+    __shared__ float s_ki[512];
+    __shared__ float s_wcost[32];
+    __shared__ uint32_t s_wj[32];
+    nm_init_dist_row(
+        k_unit, mass, read_ema, topics, dist_mat, row_best,
+        s_ki, s_wcost, s_wj, i, n_wells, stride, head_dim, p
+    );
+}
+
+// Kernel 5b-batched: Balanced complementary-row pairing across `num_heads` heads.
+// Every block handles rows `b` and `(n_wells - 1 - b)` so every block computes exactly (n_wells - 1)
+// dot products, eliminating triangular load imbalance across WGPs/SMs.
+// Grid: ((n_wells + 1) / 2, num_heads, 1), Block: (256, 1, 1)
+NM_GLOBAL void nm_init_dist_and_row_best_batched(
+    const float* __restrict__ k_unit,
+    const float* __restrict__ mass,
+    const float* __restrict__ read_ema,
+    const uint16_t* __restrict__ topics,
+    float* __restrict__ dist_mat,
+    NmPairResult* __restrict__ row_best,
+    uint32_t n_wells,
+    uint32_t stride,
+    uint32_t head_dim,
+    NmMergeParams p
+) {
+    uint32_t b = blockIdx.x;
+    uint32_t i0 = b;
+    if (i0 >= n_wells) return;
+    uint64_t h = blockIdx.y;
+    uint64_t vec_off = h * n_wells * head_dim;
+    uint64_t sc_off = h * n_wells;
+    uint64_t dist_off = h * stride * stride;
+
+    const float* h_ku = k_unit + vec_off;
+    const float* h_mass = mass + sc_off;
+    const float* h_read = read_ema + sc_off;
+    const uint16_t* h_top = topics + sc_off;
+    float* h_dist = dist_mat + dist_off;
+    NmPairResult* h_rb = row_best + sc_off;
+
+    __shared__ float s_ki[512];
+    __shared__ float s_wcost[32];
+    __shared__ uint32_t s_wj[32];
+
+    nm_init_dist_row(
+        h_ku, h_mass, h_read, h_top, h_dist, h_rb,
+        s_ki, s_wcost, s_wj, i0, n_wells, stride, head_dim, p
+    );
+    uint32_t i1 = (n_wells - 1u) - b;
+    if (i1 > i0) {
+        __syncthreads();
+        nm_init_dist_row(
+            h_ku, h_mass, h_read, h_top, h_dist, h_rb,
+            s_ki, s_wcost, s_wj, i1, n_wells, stride, head_dim, p
+        );
     }
 }
 
@@ -930,6 +1251,665 @@ NM_GLOBAL void nm_update_row_best_after_merge(
         row_best[r].cost = best_cost;
         row_best[r].i = r;
         row_best[r].j = best_j;
+    }
+}
+
+NM_DEVICE float nm_merge_cost_from_sim(
+    float sim,
+    float mass_i,
+    float mass_j,
+    float read_i,
+    float read_j,
+    uint16_t top_i,
+    uint16_t top_j,
+    const NmMergeParams& p
+) {
+    float cos_sim = fminf(fmaxf(sim, -1.0f), 1.0f);
+    float dist = fmaxf(1.0f - cos_sim, 0.0f);
+    return nm_merge_cost_from_dist(dist, mass_i, mass_j, read_i, read_j, top_i, top_j, p);
+}
+
+// Map linear upper-triangular tile index t in [0, T*(T+1)/2) -> (bi, bj) with 0 <= bi <= bj < T.
+NM_DEVICE void nm_tri_tile_coords(
+    uint32_t t,
+    uint32_t num_tiles,
+    uint32_t& bi,
+    uint32_t& bj
+) {
+    uint32_t row = 0u;
+    uint32_t rem = t;
+    while (rem >= (num_tiles - row)) {
+        rem -= (num_tiles - row);
+        ++row;
+    }
+    bi = row;
+    bj = row + rem;
+}
+
+// Kernel 5f-init: 64x64 register-tiled symmetric Gram matrix with fused normalization.
+// Computes sim_mat[h, i, j] = dot(k_pre[i] / k_norm[i], k_pre[j] / k_norm[j]) directly from
+// k_pre and k_norm (zero k_unit scratch buffer), writing both upper and transposed lower tiles
+// 100% coalesced through shared memory.
+// Precondition: (head_dim & 15u) == 0u.
+// Grid: (T*(T+1)/2, num_heads, 1) where T = (n_wells + 63) / 64. Block: (256, 1, 1).
+NM_GLOBAL void nm_init_sim_tiled64_batched(
+    const float* __restrict__ k_pre,   // [H, n_wells, head_dim]
+    const float* __restrict__ k_norm,  // [H, n_wells]
+    float* __restrict__ sim_mat,       // [H, stride, stride]
+    uint32_t n_wells,
+    uint32_t stride,
+    uint32_t head_dim,
+    uint32_t num_tiles
+) {
+    uint32_t bi, bj;
+    nm_tri_tile_coords(blockIdx.x, num_tiles, bi, bj);
+    uint64_t h = blockIdx.y;
+    const float* h_k = k_pre + h * n_wells * head_dim;
+    const float* h_kn = k_norm + h * n_wells;
+    float* h_sim = sim_mat + h * stride * stride;
+
+    uint32_t i0 = bi * 64u;
+    uint32_t j0 = bj * 64u;
+    uint32_t tid = threadIdx.x;
+    uint32_t tx = tid & 15u;
+    uint32_t ty = tid >> 4;
+    uint32_t load_row = tid >> 2;
+    uint32_t load_k4 = (tid & 3u) << 2;
+
+    __shared__ float s_buf[64 * 65];
+    float* sA = s_buf;
+    float* sB = s_buf + 16 * 65;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            acc[m][n] = 0.0f;
+        }
+    }
+
+    uint32_t gi = i0 + load_row;
+    uint32_t gj = j0 + load_row;
+    bool valid_i = (gi < n_wells);
+    bool valid_j = (gj < n_wells);
+    float inv_ni = 0.0f;
+    if (valid_i) {
+        float ni = h_kn[gi];
+        inv_ni = (ni > 1e-8f) ? (1.0f / ni) : 0.0f;
+    }
+    float inv_nj = inv_ni;
+    if (bi != bj) {
+        inv_nj = 0.0f;
+        if (valid_j) {
+            float nj = h_kn[gj];
+            inv_nj = (nj > 1e-8f) ? (1.0f / nj) : 0.0f;
+        }
+    }
+
+    for (uint32_t kb = 0u; kb < head_dim; kb += 16u) {
+        float4 va = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (valid_i) {
+            va = *reinterpret_cast<const float4*>(h_k + (uint64_t)gi * head_dim + kb + load_k4);
+            va.x *= inv_ni;
+            va.y *= inv_ni;
+            va.z *= inv_ni;
+            va.w *= inv_ni;
+        }
+        sA[(load_k4 + 0u) * 65u + load_row] = va.x;
+        sA[(load_k4 + 1u) * 65u + load_row] = va.y;
+        sA[(load_k4 + 2u) * 65u + load_row] = va.z;
+        sA[(load_k4 + 3u) * 65u + load_row] = va.w;
+
+        float4 vb = va;
+        if (bi != bj) {
+            vb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (valid_j) {
+                vb = *reinterpret_cast<const float4*>(h_k + (uint64_t)gj * head_dim + kb + load_k4);
+                vb.x *= inv_nj;
+                vb.y *= inv_nj;
+                vb.z *= inv_nj;
+                vb.w *= inv_nj;
+            }
+        }
+        sB[(load_k4 + 0u) * 65u + load_row] = vb.x;
+        sB[(load_k4 + 1u) * 65u + load_row] = vb.y;
+        sB[(load_k4 + 2u) * 65u + load_row] = vb.z;
+        sB[(load_k4 + 3u) * 65u + load_row] = vb.w;
+
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            float a0 = sA[kk * 65u + ty];
+            float a1 = sA[kk * 65u + ty + 16u];
+            float a2 = sA[kk * 65u + ty + 32u];
+            float a3 = sA[kk * 65u + ty + 48u];
+            float b0 = sB[kk * 65u + tx];
+            float b1 = sB[kk * 65u + tx + 16u];
+            float b2 = sB[kk * 65u + tx + 32u];
+            float b3 = sB[kk * 65u + tx + 48u];
+
+            acc[0][0] = fmaf(a0, b0, acc[0][0]);
+            acc[0][1] = fmaf(a0, b1, acc[0][1]);
+            acc[0][2] = fmaf(a0, b2, acc[0][2]);
+            acc[0][3] = fmaf(a0, b3, acc[0][3]);
+            acc[1][0] = fmaf(a1, b0, acc[1][0]);
+            acc[1][1] = fmaf(a1, b1, acc[1][1]);
+            acc[1][2] = fmaf(a1, b2, acc[1][2]);
+            acc[1][3] = fmaf(a1, b3, acc[1][3]);
+            acc[2][0] = fmaf(a2, b0, acc[2][0]);
+            acc[2][1] = fmaf(a2, b1, acc[2][1]);
+            acc[2][2] = fmaf(a2, b2, acc[2][2]);
+            acc[2][3] = fmaf(a2, b3, acc[2][3]);
+            acc[3][0] = fmaf(a3, b0, acc[3][0]);
+            acc[3][1] = fmaf(a3, b1, acc[3][1]);
+            acc[3][2] = fmaf(a3, b2, acc[3][2]);
+            acc[3][3] = fmaf(a3, b3, acc[3][3]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        uint32_t r = ty + (uint32_t)m * 16u;
+        uint32_t row_g = i0 + r;
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            uint32_t c = tx + (uint32_t)n * 16u;
+            uint32_t col_g = j0 + c;
+            float val = (row_g == col_g) ? 1.0f : acc[m][n];
+            if (row_g < n_wells && col_g < n_wells) {
+                h_sim[(uint64_t)row_g * stride + col_g] = val;
+            }
+            if (bi < bj) {
+                s_buf[c * 65u + r] = val;
+            }
+        }
+    }
+
+    if (bi < bj) {
+        __syncthreads();
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            uint32_t r = ty + (uint32_t)m * 16u;
+            uint32_t row_g = j0 + r;
+            if (row_g < n_wells) {
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    uint32_t c = tx + (uint32_t)n * 16u;
+                    uint32_t col_g = i0 + c;
+                    if (col_g < n_wells) {
+                        h_sim[(uint64_t)row_g * stride + col_g] = s_buf[r * 65u + c];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fallback symmetric Gram matrix builder for arbitrary non-16-aligned head_dim.
+// Grid: (n_wells, num_heads, 1), Block: (256, 1, 1).
+NM_GLOBAL void nm_init_sim_generic_batched(
+    const float* __restrict__ k_pre,   // [H, n_wells, head_dim]
+    const float* __restrict__ k_norm,  // [H, n_wells]
+    float* __restrict__ sim_mat,       // [H, stride, stride]
+    uint32_t n_wells,
+    uint32_t stride,
+    uint32_t head_dim
+) {
+    uint32_t i = blockIdx.x;
+    if (i >= n_wells) return;
+    uint64_t h = blockIdx.y;
+    const float* h_k = k_pre + h * n_wells * head_dim;
+    const float* h_kn = k_norm + h * n_wells;
+    float* h_sim = sim_mat + h * stride * stride;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid % NM_WAVE_SIZE;
+    uint32_t wid = tid / NM_WAVE_SIZE;
+    uint32_t nwaves = blockDim.x / NM_WAVE_SIZE;
+
+    if (tid == 0u) {
+        h_sim[(uint64_t)i * stride + i] = 1.0f;
+    }
+
+    float ni = h_kn[i];
+    float inv_ni = (ni > 1e-8f) ? (1.0f / ni) : 0.0f;
+    const float* ki = h_k + (uint64_t)i * head_dim;
+
+    for (uint32_t j = i + 1u + wid; j < n_wells; j += nwaves) {
+        const float* kj = h_k + (uint64_t)j * head_dim;
+        float nj = h_kn[j];
+        float inv_nj = (nj > 1e-8f) ? (1.0f / nj) : 0.0f;
+        float dot = 0.0f;
+        for (uint32_t d = lane; d < head_dim; d += NM_WAVE_SIZE) {
+            dot += ki[d] * kj[d];
+        }
+        dot = nm_wave_reduce_sum(dot);
+        if (lane == 0u) {
+            float sim = dot * inv_ni * inv_nj;
+            h_sim[(uint64_t)i * stride + j] = sim;
+            h_sim[(uint64_t)j * stride + i] = sim;
+        }
+    }
+}
+
+// Kernel 5f: Fused persistent-workgroup merge loop with O(N) bilinear Gram-matrix update.
+// Runs all (n_start - target_cap) compaction steps inside a single kernel launch (1 workgroup per
+// head) with LDS-resident metadata (`s_row_cost`, `s_row_j`, `s_mass`, `s_read`, `s_norm`,
+// `s_topic`), exact bilinear Gram updates (zero D-dim dot products or k_unit reads during the
+// loop), coalesced symmetric fast-path row updates, and wave-parallel row rescans.
+// Eliminates O(B) kernel dispatch barriers and scales across all WGPs/SMs on AMD and NVIDIA GPUs.
+// Precondition: n_start <= NM_FUSED_MAX_WELLS (1024); sim_mat initialized with raw cosine sims.
+// Grid: (num_heads, 1, 1), Block: (256 or 512, 1, 1) (multiple of NM_WAVE_SIZE).
+NM_GLOBAL void nm_merge_loop_fused(
+    float* __restrict__ k_pre,              // [H, n_start, head_dim]
+    float* __restrict__ v_gist,             // [H, n_start, head_dim]
+    float* __restrict__ k_norm,             // [H, n_start]
+    float* __restrict__ mass,               // [H, n_start]
+    double* __restrict__ true_pos,          // [H, n_start]
+    float* __restrict__ read_ema,           // [H, n_start]
+    uint16_t* __restrict__ topics,          // [H, n_start]
+    float* __restrict__ sim_mat,            // [H, n_start, n_start]
+    NmPairResult* __restrict__ row_best,    // [H, n_start]
+    NmPairResult* __restrict__ global_best, // [H]
+    uint32_t n_start,
+    uint32_t target_cap,
+    uint32_t head_dim,
+    NmMergeParams p
+) {
+    if (n_start <= target_cap || n_start > NM_FUSED_MAX_WELLS) return;
+
+    uint64_t h = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid % NM_WAVE_SIZE;
+    uint32_t wid = tid / NM_WAVE_SIZE;
+    uint32_t nwaves = blockDim.x / NM_WAVE_SIZE;
+    uint32_t stride = n_start;
+
+    uint64_t vec_off = h * n_start * head_dim;
+    uint64_t sc_off = h * n_start;
+    uint64_t sim_off = h * stride * stride;
+
+    float* h_k_pre = k_pre + vec_off;
+    float* h_v_gist = v_gist + vec_off;
+    float* h_k_norm = k_norm + sc_off;
+    float* h_mass = mass + sc_off;
+    double* h_tpos = true_pos + sc_off;
+    float* h_read = read_ema + sc_off;
+    uint16_t* h_topics = topics + sc_off;
+    float* h_sim = sim_mat + sim_off;
+    NmPairResult* h_rb = row_best + sc_off;
+    NmPairResult* h_gb = global_best + h;
+
+    __shared__ float s_row_cost[NM_FUSED_MAX_WELLS];
+    __shared__ uint16_t s_row_j[NM_FUSED_MAX_WELLS];
+    __shared__ float s_mass[NM_FUSED_MAX_WELLS];
+    __shared__ float s_read[NM_FUSED_MAX_WELLS];
+    __shared__ float s_norm[NM_FUSED_MAX_WELLS];
+    __shared__ uint16_t s_topic[NM_FUSED_MAX_WELLS];
+    // 1024-bit dirty bitmask (128 bytes): never overflows even if 100% of rows tie.
+    __shared__ uint32_t s_dirty_mask[NM_FUSED_MAX_WELLS >> 5];
+    __shared__ float s_wave_cost[32];
+    __shared__ uint32_t s_wave_i[32];
+    __shared__ uint32_t s_wave_j[32];
+    __shared__ float s_wave_sq[32];
+
+    // Prologue 1: load per-well scalar metadata into LDS.
+    for (uint32_t i = tid; i < n_start; i += blockDim.x) {
+        s_mass[i] = h_mass[i];
+        s_read[i] = h_read[i];
+        s_norm[i] = h_k_norm[i];
+        s_topic[i] = h_topics[i];
+    }
+    __syncthreads();
+
+    // Prologue 2: compute initial row_best[0..n_start) directly in LDS from sim_mat.
+    for (uint32_t r = wid; r < n_start; r += nwaves) {
+        if (r + 1u >= n_start) {
+            if (lane == 0u) {
+                s_row_cost[r] = 3.402823466e+38f;
+                s_row_j[r] = (uint16_t)r;
+            }
+            continue;
+        }
+        float mass_r = s_mass[r];
+        float read_r = s_read[r];
+        uint16_t top_r = s_topic[r];
+        const float* srow = h_sim + (uint64_t)r * stride;
+        float bc = 3.402823466e+38f;
+        uint32_t bj = r + 1u;
+        uint32_t j = r + 1u + lane;
+        for (; j + NM_WAVE_SIZE < n_start; j += 2u * NM_WAVE_SIZE) {
+            uint32_t j1 = j + NM_WAVE_SIZE;
+            float s0 = srow[j];
+            float s1 = srow[j1];
+            float c0 = nm_merge_cost_from_sim(s0, mass_r, s_mass[j], read_r, s_read[j], top_r, s_topic[j], p);
+            float c1 = nm_merge_cost_from_sim(s1, mass_r, s_mass[j1], read_r, s_read[j1], top_r, s_topic[j1], p);
+            if (c0 < bc || (c0 == bc && j < bj)) { bc = c0; bj = j; }
+            if (c1 < bc || (c1 == bc && j1 < bj)) { bc = c1; bj = j1; }
+        }
+        if (j < n_start) {
+            float c0 = nm_merge_cost_from_sim(srow[j], mass_r, s_mass[j], read_r, s_read[j], top_r, s_topic[j], p);
+            if (c0 < bc || (c0 == bc && j < bj)) { bc = c0; bj = j; }
+        }
+        nm_wave_reduce_min_pair(bc, bj);
+        if (lane == 0u) {
+            s_row_cost[r] = bc;
+            s_row_j[r] = (uint16_t)bj;
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t n = n_start; n > target_cap; --n) {
+        // --- Step 1: Global minimum over s_row_cost[0..n-1) (1 workgroup barrier) ---
+        uint32_t limit = n - 1u;
+        float best_cost = 3.402823466e+38f;
+        uint32_t best_i = 0xffffffffu;
+        uint32_t best_j = 0xffffffffu;
+        for (uint32_t idx = tid; idx < limit; idx += blockDim.x) {
+            float c = s_row_cost[idx];
+            if (c < best_cost || (c == best_cost && idx < best_i)) {
+                best_cost = c;
+                best_i = idx;
+                best_j = (uint32_t)s_row_j[idx];
+            }
+        }
+        nm_wave_reduce_min_triple(best_cost, best_i, best_j);
+        if (lane == 0u) {
+            s_wave_cost[wid] = best_cost;
+            s_wave_i[wid] = best_i;
+            s_wave_j[wid] = best_j;
+        }
+        if (tid < (NM_FUSED_MAX_WELLS >> 5)) {
+            s_dirty_mask[tid] = 0u;
+        }
+        __syncthreads();
+
+        // Every wave reduces s_wave_* in registers so all threads know (dst_idx, src_idx) directly.
+        float wc = (lane < nwaves) ? s_wave_cost[lane] : 3.402823466e+38f;
+        uint32_t wi = (lane < nwaves) ? s_wave_i[lane] : 0xffffffffu;
+        uint32_t wj = (lane < nwaves) ? s_wave_j[lane] : 0xffffffffu;
+        nm_wave_reduce_min_triple(wc, wi, wj);
+
+        uint32_t dst_idx = wi;
+        uint32_t src_idx = wj;
+        uint32_t last_idx = n - 1u;
+        if (dst_idx >= src_idx || src_idx > last_idx) break;
+
+        // --- Step 2: Merge (dst_idx, src_idx) in k_pre/v_gist and compute new L2 norm ---
+        float md = s_mass[dst_idx];
+        float ms = s_mass[src_idx];
+        float rd = s_read[dst_idx];
+        float rs = s_read[src_idx];
+        float nd_old = s_norm[dst_idx];
+        float ns_old = s_norm[src_idx];
+        float mt = md + ms;
+
+        bool dst_heavy_src_young = (md >= p.sharpness_mass_ratio * ms) && (ms <= 2.0f) && (rd < 0.05f);
+        bool src_heavy_dst_young = (ms >= p.sharpness_mass_ratio * md) && (md <= 2.0f) && (rs < 0.05f);
+
+        float* kd = h_k_pre + (uint64_t)dst_idx * head_dim;
+        float* ks = h_k_pre + (uint64_t)src_idx * head_dim;
+        float* vd = h_v_gist + (uint64_t)dst_idx * head_dim;
+        float* vs = h_v_gist + (uint64_t)src_idx * head_dim;
+
+        float wa = md / mt;
+        float wb = ms / mt;
+        float local_sq = 0.0f;
+
+        for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+            float new_k, new_v;
+            if (dst_heavy_src_young) {
+                new_k = ks[d];
+                new_v = vs[d];
+            } else if (src_heavy_dst_young) {
+                new_k = kd[d];
+                new_v = vd[d];
+            } else {
+                new_k = wa * kd[d] + wb * ks[d];
+                new_v = wa * vd[d] + wb * vs[d];
+            }
+            kd[d] = new_k;
+            vd[d] = new_v;
+            local_sq += new_k * new_k;
+        }
+        local_sq = nm_wave_reduce_sum(local_sq);
+        if (lane == 0u) {
+            s_wave_sq[wid] = local_sq;
+        }
+        __syncthreads();
+
+        float v_sq = (lane < nwaves) ? s_wave_sq[lane] : 0.0f;
+        v_sq = nm_wave_reduce_sum(v_sq);
+        float new_norm = sqrtf(v_sq);
+        float inv_norm = (new_norm > 1e-8f) ? (1.0f / new_norm) : 0.0f;
+
+        // Exact bilinear Gram-matrix coefficients:
+        // u_new = alpha * u_dst_old + beta * u_src_old
+        float alpha, beta;
+        if (dst_heavy_src_young) {
+            alpha = 0.0f;
+            beta = (ns_old > 1e-8f) ? 1.0f : 0.0f;
+        } else if (src_heavy_dst_young) {
+            alpha = (nd_old > 1e-8f) ? 1.0f : 0.0f;
+            beta = 0.0f;
+        } else {
+            alpha = (wa * nd_old) * inv_norm;
+            beta = (wb * ns_old) * inv_norm;
+        }
+
+        uint32_t new_n = n - 1u;
+
+        // Swap-compact k_pre and v_gist (last_idx -> src_idx)
+        if (src_idx != last_idx) {
+            const float* kl = h_k_pre + (uint64_t)last_idx * head_dim;
+            const float* vl = h_v_gist + (uint64_t)last_idx * head_dim;
+            for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+                ks[d] = kl[d];
+                vs[d] = vl[d];
+            }
+        }
+
+        if (tid == 0u) {
+            s_norm[dst_idx] = new_norm;
+            h_tpos[dst_idx] = ((double)md * h_tpos[dst_idx] + (double)ms * h_tpos[src_idx]) / (double)mt;
+            s_mass[dst_idx] = mt;
+            s_read[dst_idx] = fmaxf(rd, rs);
+            if (dst_heavy_src_young || (!src_heavy_dst_young && ms > md)) {
+                s_topic[dst_idx] = s_topic[src_idx];
+            }
+            if (src_idx != last_idx) {
+                s_norm[src_idx] = s_norm[last_idx];
+                h_tpos[src_idx] = h_tpos[last_idx];
+                s_mass[src_idx] = s_mass[last_idx];
+                s_read[src_idx] = s_read[last_idx];
+                s_topic[src_idx] = s_topic[last_idx];
+            }
+            if (new_n <= target_cap) {
+                h_gb[0].cost = wc;
+                h_gb[0].i = dst_idx;
+                h_gb[0].j = src_idx;
+            }
+        }
+
+        if (new_n <= target_cap) {
+            __syncthreads();
+            break;
+        }
+
+        // --- Step 3: O(N) bilinear Gram-matrix update + swap-compact in one coalesced pass ---
+        float* s_dst_row = h_sim + (uint64_t)dst_idx * stride;
+        float* s_src_row = h_sim + (uint64_t)src_idx * stride;
+        const float* s_last_row = h_sim + (uint64_t)last_idx * stride;
+
+        for (uint32_t j = tid; j < new_n; j += blockDim.x) {
+            if (j == dst_idx) {
+                s_dst_row[dst_idx] = 1.0f;
+            } else if (j == src_idx) {
+                // Slot src_idx now holds old last_idx:
+                float s_new = fmaf(alpha, s_dst_row[last_idx], beta * s_src_row[last_idx]);
+                s_dst_row[src_idx] = s_new;
+                s_src_row[dst_idx] = s_new;
+                s_src_row[src_idx] = 1.0f;
+            } else {
+                float s_new = fmaf(alpha, s_dst_row[j], beta * s_src_row[j]);
+                s_dst_row[j] = s_new;
+                h_sim[(uint64_t)j * stride + dst_idx] = s_new;
+                if (src_idx < new_n) {
+                    float s_sw = s_last_row[j];
+                    s_src_row[j] = s_sw;
+                    h_sim[(uint64_t)j * stride + src_idx] = s_sw;
+                }
+            }
+        }
+        __syncthreads();
+
+        // --- Step 4a: Fast-path row updates (coalesced symmetric reads) + zero-atomic dirty bitmask ---
+        float mass_dst = s_mass[dst_idx];
+        float read_dst = s_read[dst_idx];
+        uint16_t top_dst = s_topic[dst_idx];
+        float mass_src = (src_idx < new_n) ? s_mass[src_idx] : 0.0f;
+        float read_src = (src_idx < new_n) ? s_read[src_idx] : 0.0f;
+        uint16_t top_src = (src_idx < new_n) ? s_topic[src_idx] : 0u;
+
+        // Round up to 32 so all lanes in every wave participate in NM_BALLOT32 uniformly.
+        uint32_t aligned_n = (new_n + 31u) & ~31u;
+        for (uint32_t r = tid; r < aligned_n; r += blockDim.x) {
+            bool need_rescan = false;
+            if (r < new_n) {
+                if (r + 1u >= new_n) {
+                    s_row_cost[r] = 3.402823466e+38f;
+                    s_row_j[r] = (uint16_t)r;
+                } else {
+                    uint32_t prev_j = (uint32_t)s_row_j[r];
+                    need_rescan = (r == dst_idx) || (r == src_idx) ||
+                                  (prev_j == dst_idx) || (prev_j == src_idx) || (prev_j == last_idx);
+                    if (!need_rescan) {
+                        float mass_r = s_mass[r];
+                        float read_r = s_read[r];
+                        uint16_t top_r = s_topic[r];
+                        float bc = s_row_cost[r];
+                        uint32_t bj = prev_j;
+                        if (dst_idx > r) {
+                            float c = nm_merge_cost_from_sim(
+                                s_dst_row[r], mass_r, mass_dst, read_r, read_dst, top_r, top_dst, p);
+                            if (c < bc || (c == bc && dst_idx < bj)) {
+                                bc = c;
+                                bj = dst_idx;
+                            }
+                        }
+                        if (src_idx < new_n && src_idx > r) {
+                            float c = nm_merge_cost_from_sim(
+                                s_src_row[r], mass_r, mass_src, read_r, read_src, top_r, top_src, p);
+                            if (c < bc || (c == bc && src_idx < bj)) {
+                                bc = c;
+                                bj = src_idx;
+                            }
+                        }
+                        s_row_cost[r] = bc;
+                        s_row_j[r] = (uint16_t)bj;
+                    }
+                }
+            }
+            if (NM_WAVE_SIZE == 32) {
+                uint32_t mask = NM_BALLOT32(need_rescan);
+                if (lane == 0u) {
+                    s_dirty_mask[r >> 5] = mask;
+                }
+            } else if (need_rescan) {
+                atomicOr(&s_dirty_mask[r >> 5], 1u << (r & 31u));
+            }
+        }
+        __syncthreads();
+
+        // --- Step 4b: Cooperative wave-parallel rescan from dirty bitmask ---
+        // Skip empty 32-row words via wave32 ballot and round-robin dirty rows across all waves
+        // so both sparse updates and 100%-tied repetitive-key storms stay perfectly load-balanced.
+        uint32_t nwords = (new_n + 31u) >> 5;
+        uint32_t seen = 0u;
+        if (NM_WAVE_SIZE == 32) {
+            uint32_t my_word = (lane < nwords) ? s_dirty_mask[lane] : 0u;
+            uint32_t active_words = NM_BALLOT32(my_word != 0u);
+            while (active_words != 0u) {
+                uint32_t w = (uint32_t)(__ffs((int)active_words) - 1);
+                active_words &= (active_words - 1u);
+                uint32_t m = s_dirty_mask[w];
+                while (m != 0u) {
+                    uint32_t bit = (uint32_t)(__ffs((int)m) - 1);
+                    m &= (m - 1u);
+                    if ((seen & (nwaves - 1u)) == wid) {
+                        uint32_t r = (w << 5) + bit;
+                        float mass_r = s_mass[r];
+                        float read_r = s_read[r];
+                        uint16_t top_r = s_topic[r];
+                        const float* srow = h_sim + (uint64_t)r * stride;
+                        float bc = 3.402823466e+38f;
+                        uint32_t bj = r + 1u;
+                        uint32_t j = r + 1u + lane;
+                        for (; j + NM_WAVE_SIZE < new_n; j += 2u * NM_WAVE_SIZE) {
+                            uint32_t j1 = j + NM_WAVE_SIZE;
+                            float s0 = srow[j];
+                            float s1 = srow[j1];
+                            float c0 = nm_merge_cost_from_sim(s0, mass_r, s_mass[j], read_r, s_read[j], top_r, s_topic[j], p);
+                            float c1 = nm_merge_cost_from_sim(s1, mass_r, s_mass[j1], read_r, s_read[j1], top_r, s_topic[j1], p);
+                            if (c0 < bc || (c0 == bc && j < bj)) { bc = c0; bj = j; }
+                            if (c1 < bc || (c1 == bc && j1 < bj)) { bc = c1; bj = j1; }
+                        }
+                        if (j < new_n) {
+                            float c0 = nm_merge_cost_from_sim(srow[j], mass_r, s_mass[j], read_r, s_read[j], top_r, s_topic[j], p);
+                            if (c0 < bc || (c0 == bc && j < bj)) { bc = c0; bj = j; }
+                        }
+                        nm_wave_reduce_min_pair(bc, bj);
+                        if (lane == 0u) {
+                            s_row_cost[r] = bc;
+                            s_row_j[r] = (uint16_t)bj;
+                        }
+                    }
+                    ++seen;
+                }
+            }
+        } else {
+            for (uint32_t w = 0u; w < nwords; ++w) {
+                uint32_t m = s_dirty_mask[w];
+                while (m != 0u) {
+                    uint32_t bit = (uint32_t)(__ffs((int)m) - 1);
+                    m &= (m - 1u);
+                    if ((seen & (nwaves - 1u)) == wid) {
+                        uint32_t r = (w << 5) + bit;
+                        float mass_r = s_mass[r];
+                        float read_r = s_read[r];
+                        uint16_t top_r = s_topic[r];
+                        const float* srow = h_sim + (uint64_t)r * stride;
+                        float bc = 3.402823466e+38f;
+                        uint32_t bj = r + 1u;
+                        for (uint32_t j = r + 1u + lane; j < new_n; j += NM_WAVE_SIZE) {
+                            float c0 = nm_merge_cost_from_sim(srow[j], mass_r, s_mass[j], read_r, s_read[j], top_r, s_topic[j], p);
+                            if (c0 < bc || (c0 == bc && j < bj)) { bc = c0; bj = j; }
+                        }
+                        nm_wave_reduce_min_pair(bc, bj);
+                        if (lane == 0u) {
+                            s_row_cost[r] = bc;
+                            s_row_j[r] = (uint16_t)bj;
+                        }
+                    }
+                    ++seen;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: flush compacted LDS metadata back to global memory.
+    for (uint32_t i = tid; i < target_cap; i += blockDim.x) {
+        h_k_norm[i] = s_norm[i];
+        h_mass[i] = s_mass[i];
+        h_read[i] = s_read[i];
+        h_topics[i] = s_topic[i];
+        h_rb[i].cost = s_row_cost[i];
+        h_rb[i].i = i;
+        h_rb[i].j = (uint32_t)s_row_j[i];
     }
 }
 

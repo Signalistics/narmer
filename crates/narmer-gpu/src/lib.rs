@@ -24,9 +24,13 @@ pub const NARMER_CUDA_SRC: &str = include_str!("../../../kernels/narmer_field.cu
 /// Kernel names exported by `NARMER_COMMON_H`.
 pub mod kernel_names {
     pub const INV_ROPE_BRIDGE: &str = "nm_inv_rope_bridge";
+    pub const INV_ROPE_BRIDGE_BATCHED: &str = "nm_inv_rope_bridge_batched";
     pub const PAIRWISE_MERGE_COST_ROWS: &str = "nm_pairwise_merge_cost_rows";
     pub const MERGE_PAIR_IN_PLACE: &str = "nm_merge_pair_in_place";
     pub const MATERIALIZE_FRAME_ROPE: &str = "nm_materialize_frame_rope";
+    pub const MATERIALIZE_FRAME_ROPE_BATCHED: &str = "nm_materialize_frame_rope_batched";
+    pub const INIT_SIM_TILED64_BATCHED: &str = "nm_init_sim_tiled64_batched";
+    pub const MERGE_LOOP_FUSED: &str = "nm_merge_loop_fused";
 }
 
 /// Device launch grid dimensions `(grid_x, block_x)` for each Tier 1 GPU op.

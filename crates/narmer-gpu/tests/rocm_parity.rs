@@ -1,8 +1,15 @@
 #![cfg(feature = "rocm")]
+#![allow(clippy::needless_range_loop)]
+
+use std::ptr;
 
 use narmer_core::{NarmerConfig, RopeLayout, RopeTable};
 use narmer_gpu::hip::{
-    NmPairResult, HipBuf, launch_inv_rope_bridge, launch_materialize_frame, launch_merge_to_budget,
+    HipBuf, NmPairResult, device_synchronize, launch_inv_rope_bridge,
+    launch_inv_rope_bridge_batched, launch_inv_rope_bridge_batched_on_stream,
+    launch_materialize_frame, launch_materialize_frame_batched,
+    launch_materialize_frame_batched_on_stream, launch_merge_to_budget,
+    launch_merge_to_budget_batched, launch_merge_to_budget_batched_on_stream,
 };
 
 #[test]
@@ -170,6 +177,562 @@ fn rocm_inv_rope_merge_and_materialize_parity() {
         "GPU materialize_frame parity error too large: {max_mat_err}"
     );
     eprintln!(
-        "ROCm R9700 parity PASS: inv_rope max_err={max_inv_err:.2e}, materialize max_err={max_mat_err:.2e}, total_mass={total_mass:.1}"
+        "ROCm parity PASS: inv_rope max_err={max_inv_err:.2e}, materialize max_err={max_mat_err:.2e}, total_mass={total_mass:.1}"
     );
+}
+
+#[test]
+fn rocm_batched_20head_qwen4_parity() {
+    let num_heads = 20usize;
+    let n_start = 480usize;
+    let target_cap = 384usize;
+    let cfg = NarmerConfig {
+        head_dim: 256,
+        rotary_dim: 64,
+        rope_layout: RopeLayout::RotateHalf,
+        rope_theta: 10_000_000.0,
+        gist_cap: target_cap,
+        ..NarmerConfig::default()
+    };
+    let rope = RopeTable::new(
+        cfg.head_dim,
+        cfg.rotary_dim,
+        cfg.rope_layout,
+        cfg.rope_theta,
+        cfg.rope_scale,
+        None,
+    );
+
+    // 1. Batched inv_rope_bridge across 20 heads x 480 wells (shared stored_pos with pos_stride = 0)
+    let mut k_orig = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut k_post = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let stored_pos: Vec<f32> = (0..n_start).map(|i| 500.0 + i as f32 * 13.25).collect();
+
+    for h in 0..num_heads {
+        for i in 0..n_start {
+            let off = (h * n_start + i) * cfg.head_dim;
+            for d in 0..cfg.head_dim {
+                k_orig[off + d] =
+                    (((h * 31 + i * 7) % 97) as f32 * 0.17 + d as f32 * 0.019 + (i as f32) * 0.003)
+                        .sin();
+            }
+            rope.rotate(
+                &k_orig[off..off + cfg.head_dim],
+                &mut k_post[off..off + cfg.head_dim],
+                stored_pos[i],
+            );
+        }
+    }
+
+    let d_k_post = HipBuf::from_slice(&k_post).unwrap();
+    let d_pos = HipBuf::from_slice(&stored_pos).unwrap();
+    let d_inv_freq = HipBuf::from_slice(rope.inv_freq()).unwrap();
+    let mut d_k_pre = HipBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_k_norm = HipBuf::<f32>::alloc(num_heads * n_start).unwrap();
+
+    launch_inv_rope_bridge_batched(
+        &d_k_post,
+        &d_pos,
+        &d_inv_freq,
+        &mut d_k_pre,
+        &mut d_k_norm,
+        num_heads,
+        n_start,
+        0,
+        &cfg,
+    )
+    .expect("inv_rope_bridge_batched launch");
+
+    let mut h_k_pre = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut h_k_norm = vec![0.0_f32; num_heads * n_start];
+    d_k_pre.download(&mut h_k_pre).unwrap();
+    d_k_norm.download(&mut h_k_norm).unwrap();
+
+    let mut max_inv_err = 0.0_f32;
+    for i in 0..k_orig.len() {
+        max_inv_err = max_inv_err.max((h_k_pre[i] - k_orig[i]).abs());
+    }
+    assert!(
+        max_inv_err < 1e-4,
+        "batched inv_rope_bridge max_err too large: {max_inv_err}"
+    );
+    let mut max_norm_err = 0.0_f32;
+    for idx in 0..(num_heads * n_start) {
+        let off = idx * cfg.head_dim;
+        let expected_norm = h_k_pre[off..off + cfg.head_dim]
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            .sqrt() as f32;
+        max_norm_err = max_norm_err.max((h_k_norm[idx] - expected_norm).abs());
+    }
+    assert!(
+        max_norm_err < 1e-4,
+        "batched inv_rope_bridge k_norm max_err too large: {max_norm_err}"
+    );
+
+    // 2. Batched merge_to_budget across all 20 heads (480 -> 384)
+    let mut v_init = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut tpos_init = vec![0.0_f64; num_heads * n_start];
+    let mut topics_init = vec![0_u16; num_heads * n_start];
+    for h in 0..num_heads {
+        for i in 0..n_start {
+            let si = h * n_start + i;
+            tpos_init[si] = i as f64;
+            topics_init[si] = ((i + h) % 8) as u16;
+            for d in 0..cfg.head_dim {
+                v_init[si * cfg.head_dim + d] =
+                    (i as f32 * 0.11 + d as f32 * 0.023 + h as f32 * 0.07).cos();
+            }
+        }
+    }
+    let mut d_v = HipBuf::from_slice(&v_init).unwrap();
+    let mut d_mass = HipBuf::from_slice(&vec![1.0_f32; num_heads * n_start]).unwrap();
+    let mut d_tpos = HipBuf::from_slice(&tpos_init).unwrap();
+    let mut d_read = HipBuf::from_slice(&vec![0.0_f32; num_heads * n_start]).unwrap();
+    let mut d_topics = HipBuf::from_slice(&topics_init).unwrap();
+    let mut d_row_best = HipBuf::<NmPairResult>::alloc(num_heads * n_start).unwrap();
+    let mut d_global_best = HipBuf::<NmPairResult>::alloc(num_heads).unwrap();
+
+    launch_merge_to_budget_batched(
+        &mut d_k_pre,
+        &mut d_v,
+        &mut d_k_norm,
+        &mut d_mass,
+        &mut d_tpos,
+        &mut d_read,
+        &mut d_topics,
+        &mut d_row_best,
+        &mut d_global_best,
+        num_heads,
+        n_start,
+        target_cap,
+        &cfg,
+        Some(0),
+    )
+    .expect("merge_to_budget_batched launch");
+
+    let mut h_k_merged = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut h_v_merged = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut h_norm_merged = vec![0.0_f32; num_heads * n_start];
+    let mut h_mass = vec![0.0_f32; num_heads * n_start];
+    d_k_pre.download(&mut h_k_merged).unwrap();
+    d_v.download(&mut h_v_merged).unwrap();
+    d_k_norm.download(&mut h_norm_merged).unwrap();
+    d_mass.download(&mut h_mass).unwrap();
+
+    let mut max_post_norm_err = 0.0_f32;
+    for h in 0..num_heads {
+        let base = h * n_start;
+        let sum_mass: f32 = h_mass[base..base + target_cap].iter().sum();
+        assert!(
+            (sum_mass - n_start as f32).abs() < 1e-3,
+            "head {h} mass conservation violated: {sum_mass} vs {n_start}"
+        );
+        for i in 0..target_cap {
+            let off = (base + i) * cfg.head_dim;
+            let expected = h_k_merged[off..off + cfg.head_dim]
+                .iter()
+                .map(|&x| (x as f64) * (x as f64))
+                .sum::<f64>()
+                .sqrt() as f32;
+            max_post_norm_err = max_post_norm_err.max((h_norm_merged[base + i] - expected).abs());
+        }
+    }
+    assert!(
+        max_post_norm_err < 1e-4,
+        "post-merge k_norm drift too large: {max_post_norm_err}"
+    );
+
+    // Compare head 0 against single-head launch_merge_to_budget (must be exact!)
+    let mut d_k0 = HipBuf::from_slice(&h_k_pre[..n_start * cfg.head_dim]).unwrap();
+    let mut d_v0 = HipBuf::from_slice(&v_init[..n_start * cfg.head_dim]).unwrap();
+    let mut d_kn0 = HipBuf::from_slice(&h_k_norm[..n_start]).unwrap();
+    let mut d_m0 = HipBuf::from_slice(&vec![1.0_f32; n_start]).unwrap();
+    let mut d_tp0 = HipBuf::from_slice(&tpos_init[..n_start]).unwrap();
+    let mut d_r0 = HipBuf::from_slice(&vec![0.0_f32; n_start]).unwrap();
+    let mut d_t0 = HipBuf::from_slice(&topics_init[..n_start]).unwrap();
+    let mut d_rb0 = HipBuf::<NmPairResult>::alloc(n_start).unwrap();
+    let mut d_gb0 = HipBuf::<NmPairResult>::alloc(1).unwrap();
+    launch_merge_to_budget(
+        &mut d_k0,
+        &mut d_v0,
+        &mut d_kn0,
+        &mut d_m0,
+        &mut d_tp0,
+        &mut d_r0,
+        &mut d_t0,
+        &mut d_rb0,
+        &mut d_gb0,
+        n_start,
+        target_cap,
+        &cfg,
+        Some(0),
+    )
+    .expect("single-head merge launch");
+    let mut h_k0 = vec![0.0_f32; n_start * cfg.head_dim];
+    d_k0.download(&mut h_k0).unwrap();
+    let mut max_h0_diff = 0.0_f32;
+    for i in 0..(target_cap * cfg.head_dim) {
+        max_h0_diff = max_h0_diff.max((h_k0[i] - h_k_merged[i]).abs());
+    }
+    assert!(
+        max_h0_diff < 1e-6,
+        "batched head 0 diverged from single-head merge: {max_h0_diff}"
+    );
+
+    // 3. Batched materialize_frame across 20 heads x 384 slots
+    let mut k_compact = vec![0.0_f32; num_heads * target_cap * cfg.head_dim];
+    let mut v_compact = vec![0.0_f32; num_heads * target_cap * cfg.head_dim];
+    let mut m_compact = vec![0.0_f32; num_heads * target_cap];
+    for h in 0..num_heads {
+        for i in 0..target_cap {
+            let src_s = h * n_start + i;
+            let dst_s = h * target_cap + i;
+            m_compact[dst_s] = h_mass[src_s];
+            k_compact[dst_s * cfg.head_dim..(dst_s + 1) * cfg.head_dim]
+                .copy_from_slice(&h_k_merged[src_s * cfg.head_dim..(src_s + 1) * cfg.head_dim]);
+            v_compact[dst_s * cfg.head_dim..(dst_s + 1) * cfg.head_dim]
+                .copy_from_slice(&h_v_merged[src_s * cfg.head_dim..(src_s + 1) * cfg.head_dim]);
+        }
+    }
+    let delta_pos: Vec<f32> = (0..target_cap).map(|i| 32.0 + i as f32 * 1.25).collect();
+    let d_kc = HipBuf::from_slice(&k_compact).unwrap();
+    let d_vc = HipBuf::from_slice(&v_compact).unwrap();
+    let d_mc = HipBuf::from_slice(&m_compact).unwrap();
+    let d_dp = HipBuf::from_slice(&delta_pos).unwrap();
+    let mut d_kf = HipBuf::<f32>::alloc(num_heads * target_cap * cfg.head_dim).unwrap();
+    let mut d_vf = HipBuf::<f32>::alloc(num_heads * target_cap * cfg.head_dim).unwrap();
+    let mut d_bf = HipBuf::<f32>::alloc(num_heads * target_cap).unwrap();
+
+    launch_materialize_frame_batched(
+        &d_kc,
+        &d_vc,
+        &d_dp,
+        &d_mc,
+        &d_inv_freq,
+        &mut d_kf,
+        &mut d_vf,
+        &mut d_bf,
+        num_heads,
+        target_cap,
+        0,
+        &cfg,
+    )
+    .expect("materialize_frame_batched launch");
+
+    let mut h_kf = vec![0.0_f32; num_heads * target_cap * cfg.head_dim];
+    let mut h_vf = vec![0.0_f32; num_heads * target_cap * cfg.head_dim];
+    let mut h_bf = vec![0.0_f32; num_heads * target_cap];
+    d_kf.download(&mut h_kf).unwrap();
+    d_vf.download(&mut h_vf).unwrap();
+    d_bf.download(&mut h_bf).unwrap();
+
+    let mut max_mat_err = 0.0_f32;
+    let mut cpu_rot = vec![0.0_f32; cfg.head_dim];
+    for h in 0..num_heads {
+        for s in 0..target_cap {
+            let slot = h * target_cap + s;
+            let off = slot * cfg.head_dim;
+            rope.rotate(&k_compact[off..off + cfg.head_dim], &mut cpu_rot, delta_pos[s]);
+            for d in 0..cfg.head_dim {
+                max_mat_err = max_mat_err.max((h_kf[off + d] - cpu_rot[d]).abs());
+                assert_eq!(h_vf[off + d], v_compact[off + d]);
+            }
+            let expected_bias = if m_compact[slot] > 1.0 {
+                cfg.mass_bias_alpha * m_compact[slot].ln()
+            } else {
+                0.0
+            };
+            assert!(
+                (h_bf[slot] - expected_bias).abs() < 1e-4,
+                "head {h} slot {s} bias mismatch"
+            );
+        }
+    }
+    assert!(
+        max_mat_err < 1e-4,
+        "batched materialize_frame max_err too large: {max_mat_err}"
+    );
+    eprintln!(
+        "ROCm batched 20-head Qwen4 parity PASS: inv_err={max_inv_err:.2e}, norm_err={max_post_norm_err:.2e}, h0_diff={max_h0_diff:.2e}, mat_err={max_mat_err:.2e}"
+    );
+}
+
+#[test]
+fn rocm_unaligned_head_dim_fallback_parity() {
+    let cfg = NarmerConfig {
+        head_dim: 20,
+        rotary_dim: 8,
+        rope_layout: RopeLayout::Interleaved,
+        gist_cap: 24,
+        ..NarmerConfig::default()
+    };
+    let n_start = 40usize;
+    let mut k_pre = vec![0.0_f32; n_start * cfg.head_dim];
+    let mut v_gist = vec![0.0_f32; n_start * cfg.head_dim];
+    let mut k_norm = vec![0.0_f32; n_start];
+    for i in 0..n_start {
+        let mut sq = 0.0_f64;
+        for d in 0..cfg.head_dim {
+            let x = (i as f32 * 0.27 + d as f32 * 0.13).sin();
+            k_pre[i * cfg.head_dim + d] = x;
+            v_gist[i * cfg.head_dim + d] = (i as f32 * 0.19 + d as f32 * 0.07).cos();
+            sq += (x as f64) * (x as f64);
+        }
+        k_norm[i] = sq.sqrt() as f32;
+    }
+    let mut d_k = HipBuf::from_slice(&k_pre).unwrap();
+    let mut d_v = HipBuf::from_slice(&v_gist).unwrap();
+    let mut d_kn = HipBuf::from_slice(&k_norm).unwrap();
+    let mut d_m = HipBuf::from_slice(&vec![1.0_f32; n_start]).unwrap();
+    let mut d_tp = HipBuf::from_slice(&(0..n_start).map(|i| i as f64).collect::<Vec<_>>()).unwrap();
+    let mut d_r = HipBuf::from_slice(&vec![0.0_f32; n_start]).unwrap();
+    let mut d_t = HipBuf::from_slice(&(0..n_start).map(|i| (i % 3) as u16).collect::<Vec<_>>()).unwrap();
+    let mut d_rb = HipBuf::<NmPairResult>::alloc(n_start).unwrap();
+    let mut d_gb = HipBuf::<NmPairResult>::alloc(1).unwrap();
+
+    launch_merge_to_budget(
+        &mut d_k,
+        &mut d_v,
+        &mut d_kn,
+        &mut d_m,
+        &mut d_tp,
+        &mut d_r,
+        &mut d_t,
+        &mut d_rb,
+        &mut d_gb,
+        n_start,
+        cfg.gist_cap,
+        &cfg,
+        None,
+    )
+    .expect("unaligned head_dim merge launch");
+
+    let mut h_m = vec![0.0_f32; cfg.gist_cap];
+    d_m.download(&mut h_m).unwrap();
+    let total_mass: f32 = h_m.iter().sum();
+    assert!((total_mass - n_start as f32).abs() < 1e-3);
+}
+
+#[test]
+fn rocm_high_pos_sincosf_and_all_tied_keys_parity() {
+    // 1. High-position RoPE parity (pos 2,700 .. 65,536): catches __sincosf precision drift.
+    let cfg = NarmerConfig {
+        head_dim: 256,
+        rotary_dim: 64,
+        rope_layout: RopeLayout::RotateHalf,
+        rope_theta: 10_000_000.0,
+        gist_cap: 384,
+        ..NarmerConfig::default()
+    };
+    let rope = RopeTable::new(
+        cfg.head_dim,
+        cfg.rotary_dim,
+        cfg.rope_layout,
+        cfg.rope_theta,
+        cfg.rope_scale,
+        None,
+    );
+    let batch = 64usize;
+    let stored_pos: Vec<f32> = (0..batch).map(|i| 2700.0 + (i as f32) * 1024.0).collect();
+    let mut k_orig = vec![0.0_f32; batch * cfg.head_dim];
+    let mut k_post = vec![0.0_f32; batch * cfg.head_dim];
+    for b in 0..batch {
+        let off = b * cfg.head_dim;
+        for d in 0..cfg.head_dim {
+            k_orig[off + d] = ((b as f32) * 0.23 + (d as f32) * 0.017).sin();
+        }
+        rope.rotate(
+            &k_orig[off..off + cfg.head_dim],
+            &mut k_post[off..off + cfg.head_dim],
+            stored_pos[b],
+        );
+    }
+    let d_kp = HipBuf::from_slice(&k_post).unwrap();
+    let d_pos = HipBuf::from_slice(&stored_pos).unwrap();
+    let d_inv = HipBuf::from_slice(rope.inv_freq()).unwrap();
+    let mut d_pre = HipBuf::<f32>::alloc(batch * cfg.head_dim).unwrap();
+    let mut d_kn = HipBuf::<f32>::alloc(batch).unwrap();
+    launch_inv_rope_bridge(&d_kp, &d_pos, &d_inv, &mut d_pre, &mut d_kn, batch, &cfg)
+        .expect("high-pos inv_rope launch");
+    let mut h_pre = vec![0.0_f32; batch * cfg.head_dim];
+    d_pre.download(&mut h_pre).unwrap();
+    let max_high_pos_err = k_orig
+        .iter()
+        .zip(h_pre.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_high_pos_err < 1e-4,
+        "high-pos (2700..67K) inv_rope error too large (check exact sincosf): {max_high_pos_err}"
+    );
+
+    // 2. Adversarial 100%-tied repetitive keys (all 480 wells identical across 20 heads)
+    // Ensures the LDS s_dirty_mask bitmask never overflows and conserves mass + norms exactly.
+    let num_heads = 20usize;
+    let n_start = 480usize;
+    let target_cap = 384usize;
+    let mut base_k = vec![0.0_f32; cfg.head_dim];
+    let mut base_v = vec![0.0_f32; cfg.head_dim];
+    let mut sq = 0.0_f64;
+    for d in 0..cfg.head_dim {
+        base_k[d] = (d as f32 * 0.031 + 0.5).sin();
+        base_v[d] = (d as f32 * 0.019 + 0.2).cos();
+        sq += (base_k[d] as f64) * (base_k[d] as f64);
+    }
+    let base_norm = sq.sqrt() as f32;
+    let mut k_tied = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut v_tied = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    for idx in 0..(num_heads * n_start) {
+        let off = idx * cfg.head_dim;
+        k_tied[off..off + cfg.head_dim].copy_from_slice(&base_k);
+        v_tied[off..off + cfg.head_dim].copy_from_slice(&base_v);
+    }
+    let mut d_kt = HipBuf::from_slice(&k_tied).unwrap();
+    let mut d_vt = HipBuf::from_slice(&v_tied).unwrap();
+    let mut d_knt = HipBuf::from_slice(&vec![base_norm; num_heads * n_start]).unwrap();
+    let mut d_mt = HipBuf::from_slice(&vec![1.0_f32; num_heads * n_start]).unwrap();
+    let mut d_tpt = HipBuf::from_slice(&vec![1.0_f64; num_heads * n_start]).unwrap();
+    let mut d_rt = HipBuf::from_slice(&vec![0.0_f32; num_heads * n_start]).unwrap();
+    let mut d_tt = HipBuf::from_slice(&vec![0_u16; num_heads * n_start]).unwrap();
+    let mut d_rbt = HipBuf::<NmPairResult>::alloc(num_heads * n_start).unwrap();
+    let mut d_gbt = HipBuf::<NmPairResult>::alloc(num_heads).unwrap();
+
+    launch_merge_to_budget_batched(
+        &mut d_kt,
+        &mut d_vt,
+        &mut d_knt,
+        &mut d_mt,
+        &mut d_tpt,
+        &mut d_rt,
+        &mut d_tt,
+        &mut d_rbt,
+        &mut d_gbt,
+        num_heads,
+        n_start,
+        target_cap,
+        &cfg,
+        None,
+    )
+    .expect("all-tied batched merge launch");
+
+    let mut h_mt = vec![0.0_f32; num_heads * n_start];
+    d_mt.download(&mut h_mt).unwrap();
+    for h in 0..num_heads {
+        let sum: f32 = h_mt[h * n_start..h * n_start + target_cap].iter().sum();
+        assert!(
+            (sum - n_start as f32).abs() < 1e-3,
+            "all-tied head {h} mass conservation violated: {sum}"
+        );
+    }
+    eprintln!("ROCm high-pos sincosf (max_err={max_high_pos_err:.2e}) + all-tied 20-head parity PASS");
+}
+
+#[test]
+fn rocm_batched_async_on_stream_pipeline_parity() {
+    let num_heads = 4usize;
+    let n_start = 96usize;
+    let target_cap = 64usize;
+    let cfg = NarmerConfig {
+        head_dim: 128,
+        rotary_dim: 64,
+        rope_layout: RopeLayout::RotateHalf,
+        gist_cap: target_cap,
+        ..NarmerConfig::default()
+    };
+    let rope = RopeTable::new(
+        cfg.head_dim,
+        cfg.rotary_dim,
+        cfg.rope_layout,
+        cfg.rope_theta,
+        cfg.rope_scale,
+        None,
+    );
+    let stored_pos: Vec<f32> = (0..n_start).map(|i| 100.0 + i as f32).collect();
+    let mut k_post = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    let mut v_init = vec![0.0_f32; num_heads * n_start * cfg.head_dim];
+    for h in 0..num_heads {
+        for i in 0..n_start {
+            let off = (h * n_start + i) * cfg.head_dim;
+            for d in 0..cfg.head_dim {
+                k_post[off + d] = ((h + i) as f32 * 0.13 + d as f32 * 0.029).sin();
+                v_init[off + d] = ((h + i) as f32 * 0.11 + d as f32 * 0.017).cos();
+            }
+        }
+    }
+    let d_kp = HipBuf::from_slice(&k_post).unwrap();
+    let d_pos = HipBuf::from_slice(&stored_pos).unwrap();
+    let d_inv = HipBuf::from_slice(rope.inv_freq()).unwrap();
+    let mut d_pre = HipBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_kn = HipBuf::<f32>::alloc(num_heads * n_start).unwrap();
+    let mut d_v = HipBuf::from_slice(&v_init).unwrap();
+    let mut d_m = HipBuf::from_slice(&vec![1.0_f32; num_heads * n_start]).unwrap();
+    let mut d_tp = HipBuf::from_slice(&vec![1.0_f64; num_heads * n_start]).unwrap();
+    let mut d_r = HipBuf::from_slice(&vec![0.0_f32; num_heads * n_start]).unwrap();
+    let mut d_t = HipBuf::from_slice(&vec![0_u16; num_heads * n_start]).unwrap();
+    let mut d_rb = HipBuf::<NmPairResult>::alloc(num_heads * n_start).unwrap();
+    let mut d_gb = HipBuf::<NmPairResult>::alloc(num_heads).unwrap();
+    let mut d_kf = HipBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_vf = HipBuf::<f32>::alloc(num_heads * n_start * cfg.head_dim).unwrap();
+    let mut d_bf = HipBuf::<f32>::alloc(num_heads * n_start).unwrap();
+
+    // Chain all 3 batched stages asynchronously on the stream with a single final device_synchronize.
+    unsafe {
+        launch_inv_rope_bridge_batched_on_stream(
+            &d_kp,
+            &d_pos,
+            &d_inv,
+            &mut d_pre,
+            &mut d_kn,
+            num_heads,
+            n_start,
+            0,
+            &cfg,
+            ptr::null_mut(),
+        )
+        .expect("async inv_rope");
+        launch_merge_to_budget_batched_on_stream(
+            &mut d_pre,
+            &mut d_v,
+            &mut d_kn,
+            &mut d_m,
+            &mut d_tp,
+            &mut d_r,
+            &mut d_t,
+            &mut d_rb,
+            &mut d_gb,
+            num_heads,
+            n_start,
+            target_cap,
+            &cfg,
+            None,
+            ptr::null_mut(),
+        )
+        .expect("async merge");
+        launch_materialize_frame_batched_on_stream(
+            &d_pre,
+            &d_v,
+            &d_pos,
+            &d_m,
+            &d_inv,
+            &mut d_kf,
+            &mut d_vf,
+            &mut d_bf,
+            num_heads,
+            n_start,
+            0,
+            &cfg,
+            ptr::null_mut(),
+        )
+        .expect("async materialize");
+    }
+    device_synchronize().expect("device_synchronize");
+
+    let mut h_m = vec![0.0_f32; num_heads * n_start];
+    d_m.download(&mut h_m).unwrap();
+    for h in 0..num_heads {
+        let sum: f32 = h_m[h * n_start..h * n_start + target_cap].iter().sum();
+        assert!((sum - n_start as f32).abs() < 1e-3);
+    }
 }

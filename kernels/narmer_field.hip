@@ -3,7 +3,9 @@
 // Or JIT via hiprtc using NARMER_COMMON_H + NARMER_HIP_SRC.
 // Copyright (c) 2026 Signalistics (MIT License).
 
+#ifndef __HIP_PLATFORM_AMD__
 #define __HIP_PLATFORM_AMD__ 1
+#endif
 #include "narmer_common.h"
 
 #include <string.h>
@@ -70,6 +72,87 @@ static hipError_t nm_hip_ensure_scratch(size_t k_elems, size_t d_elems) {
     return hipSuccess;
 }
 
+static uint32_t nm_hip_norm_threads(uint32_t head_dim) {
+    uint32_t work = ((head_dim & 3u) == 0u) ? (head_dim >> 2) : head_dim;
+    if (work <= 64u) return 64u;
+    if (work <= 128u) return 128u;
+    return 256u;
+}
+
+static void nm_hip_enqueue_merge_fused_batched(
+    float* k_pre,
+    float* v_gist,
+    float* k_norm,
+    float* mass,
+    double* true_pos,
+    float* read_ema,
+    uint16_t* topics,
+    float* sim_mat,
+    NmPairResult* row_best,
+    NmPairResult* global_best,
+    uint32_t num_heads,
+    uint32_t n_start,
+    uint32_t target_cap,
+    uint32_t head_dim,
+    NmMergeParams params,
+    hipStream_t s
+) {
+    if ((head_dim & 15u) == 0u) {
+        uint32_t num_tiles = (n_start + 63u) / 64u;
+        uint32_t tri_tiles = num_tiles * (num_tiles + 1u) / 2u;
+        hipLaunchKernelGGL(
+            nm_init_sim_tiled64_batched,
+            dim3(tri_tiles, num_heads, 1),
+            dim3(256u, 1, 1),
+            0,
+            s,
+            k_pre,
+            k_norm,
+            sim_mat,
+            n_start,
+            n_start,
+            head_dim,
+            num_tiles
+        );
+    } else {
+        hipLaunchKernelGGL(
+            nm_init_sim_generic_batched,
+            dim3(n_start, num_heads, 1),
+            dim3(256u, 1, 1),
+            0,
+            s,
+            k_pre,
+            k_norm,
+            sim_mat,
+            n_start,
+            n_start,
+            head_dim
+        );
+    }
+    uint32_t merge_threads = (n_start <= 128u) ? 256u : 512u;
+    hipLaunchKernelGGL(
+        nm_merge_loop_fused,
+        dim3(num_heads, 1, 1),
+        dim3(merge_threads, 1, 1),
+        0,
+        s,
+        k_pre,
+        v_gist,
+        k_norm,
+        mass,
+        true_pos,
+        read_ema,
+        topics,
+        sim_mat,
+        row_best,
+        global_best,
+        n_start,
+        target_cap,
+        head_dim,
+        params
+    );
+}
+
 static void nm_hip_enqueue_merge_kernels(
     float* k_pre,
     float* k_unit,
@@ -88,7 +171,7 @@ static void nm_hip_enqueue_merge_kernels(
     NmMergeParams params,
     hipStream_t s
 ) {
-    uint32_t norm_threads = (head_dim < 256u) ? ((head_dim < 64u) ? 64u : 128u) : 256u;
+    uint32_t norm_threads = nm_hip_norm_threads(head_dim);
     hipLaunchKernelGGL(
         nm_normalize_k_unit,
         dim3(n_start, 1, 1),
@@ -267,8 +350,22 @@ hipError_t nm_hip_launch_merge_to_budget(
     hipStream_t stream
 ) {
     if (n_start <= target_cap) return hipSuccess;
-    size_t k_elems = (size_t)n_start * head_dim;
     size_t d_elems = (size_t)n_start * n_start;
+
+    // Fast path: 2-kernel launch (fused-norm tiled Gram init + single persistent-workgroup
+    // bilinear-Gram merge loop). Zero k_unit scratch and zero O(B) dispatch barriers.
+    if (n_start <= NM_FUSED_MAX_WELLS) {
+        hipError_t err = nm_hip_ensure_scratch(0u, d_elems);
+        if (err != hipSuccess) return err;
+        nm_hip_enqueue_merge_fused_batched(
+            k_pre, v_gist, k_norm, mass, true_pos, read_ema, topics,
+            g_nm_hip_scratch.dist_mat, row_best, global_best, 1u, n_start, target_cap, head_dim,
+            params, stream
+        );
+        return hipGetLastError();
+    }
+
+    size_t k_elems = (size_t)n_start * head_dim;
     hipError_t err = nm_hip_ensure_scratch(k_elems, d_elems);
     if (err != hipSuccess) return err;
 
@@ -323,6 +420,142 @@ hipError_t nm_hip_launch_merge_to_budget(
         dist_mat, row_best, global_best, n_start, target_cap, head_dim, params, stream
     );
     return hipGetLastError();
+}
+
+hipError_t nm_hip_launch_inv_rope_bridge_batched(
+    const float* k_post_batch,
+    const float* stored_pos,
+    const float* inv_freq,
+    float* k_pre_out,
+    float* k_norm_out,
+    uint32_t num_heads,
+    uint32_t batch_count,
+    uint32_t pos_stride,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout,
+    hipStream_t stream
+) {
+    if (num_heads == 0u || batch_count == 0u) return hipSuccess;
+    uint32_t threads = (head_dim < 256u) ? ((head_dim < 64u) ? 64u : 128u) : 256u;
+    hipLaunchKernelGGL(
+        nm_inv_rope_bridge_batched,
+        dim3(batch_count, num_heads, 1),
+        dim3(threads, 1, 1),
+        0,
+        stream,
+        k_post_batch,
+        stored_pos,
+        inv_freq,
+        k_pre_out,
+        k_norm_out,
+        batch_count,
+        pos_stride,
+        head_dim,
+        rotary_dim,
+        rope_layout
+    );
+    return hipGetLastError();
+}
+
+hipError_t nm_hip_launch_materialize_frame_batched(
+    const float* k_src,
+    const float* v_src,
+    const float* delta_pos,
+    const float* slot_mass,
+    const float* inv_freq,
+    float* k_frame_out,
+    float* v_frame_out,
+    float* attn_bias_out,
+    uint32_t num_heads,
+    uint32_t n_slots,
+    uint32_t delta_stride,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout,
+    float mass_bias_alpha,
+    hipStream_t stream
+) {
+    if (num_heads == 0u || n_slots == 0u) return hipSuccess;
+    uint32_t threads = (head_dim < 256u) ? ((head_dim < 64u) ? 64u : 128u) : 256u;
+    hipLaunchKernelGGL(
+        nm_materialize_frame_rope_batched,
+        dim3(n_slots, num_heads, 1),
+        dim3(threads, 1, 1),
+        0,
+        stream,
+        k_src,
+        v_src,
+        delta_pos,
+        slot_mass,
+        inv_freq,
+        k_frame_out,
+        v_frame_out,
+        attn_bias_out,
+        n_slots,
+        delta_stride,
+        head_dim,
+        rotary_dim,
+        rope_layout,
+        mass_bias_alpha
+    );
+    return hipGetLastError();
+}
+
+hipError_t nm_hip_launch_merge_to_budget_batched(
+    float* k_pre,
+    float* v_gist,
+    float* k_norm,
+    float* mass,
+    double* true_pos,
+    float* read_ema,
+    uint16_t* topics,
+    NmPairResult* row_best,
+    NmPairResult* global_best,
+    uint32_t num_heads,
+    uint32_t n_start,
+    uint32_t target_cap,
+    uint32_t head_dim,
+    NmMergeParams params,
+    hipStream_t stream
+) {
+    if (num_heads == 0u || n_start <= target_cap) return hipSuccess;
+    if (n_start <= NM_FUSED_MAX_WELLS) {
+        size_t d_elems = (size_t)num_heads * n_start * n_start;
+        hipError_t err = nm_hip_ensure_scratch(0u, d_elems);
+        if (err != hipSuccess) return err;
+
+        nm_hip_enqueue_merge_fused_batched(
+            k_pre, v_gist, k_norm, mass, true_pos, read_ema, topics,
+            g_nm_hip_scratch.dist_mat, row_best, global_best,
+            num_heads, n_start, target_cap, head_dim, params, stream
+        );
+        return hipGetLastError();
+    }
+
+    // Fallback for n_start > NM_FUSED_MAX_WELLS: run each head sequentially via multi-kernel path.
+    for (uint32_t h = 0u; h < num_heads; ++h) {
+        size_t vec_off = (size_t)h * n_start * head_dim;
+        size_t sc_off = (size_t)h * n_start;
+        hipError_t err = nm_hip_launch_merge_to_budget(
+            k_pre + vec_off,
+            v_gist + vec_off,
+            k_norm + sc_off,
+            mass + sc_off,
+            true_pos + sc_off,
+            read_ema + sc_off,
+            topics + sc_off,
+            row_best + sc_off,
+            global_best + h,
+            n_start,
+            target_cap,
+            head_dim,
+            params,
+            stream
+        );
+        if (err != hipSuccess) return err;
+    }
+    return hipSuccess;
 }
 
 } // extern "C"

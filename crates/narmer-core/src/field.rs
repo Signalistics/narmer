@@ -89,16 +89,18 @@ pub struct MaterializedFrame {
 #[derive(Clone, Debug)]
 pub struct HeadField {
     head_dim: usize,
-    /// Stride for the persistent pairwise cosine-distance cache (`gist_cap + bridge_cap`).
-    dist_stride: usize,
-    /// Symmetric cached `1.0 - cos_sim(k_pre_i, k_pre_j)` for `0..wells.len()`.
-    dist_cache: Vec<f32>,
-    /// Flat contiguous unit-normalized pre-RoPE keys `[wells.len() * head_dim]` for SIMD dot products.
+    /// Stride for the persistent pairwise cosine-similarity Gram cache (`gist_cap + bridge_cap`).
+    sim_stride: usize,
+    /// Symmetric cached `dot(u_i, u_j)` (raw unclamped cosine similarity) for `0..wells.len()`.
+    sim_cache: Vec<f32>,
+    /// Flat contiguous unit-normalized pre-RoPE keys `[wells.len() * head_dim]` for new-token absorption.
     k_unit_flat: Vec<f32>,
     /// Compact L1-resident SoA mirror of hot merge-cost metadata (`mass`, `read_ema`, `topic_id`).
     well_mass: Vec<f32>,
     well_read_ema: Vec<f32>,
     well_topic: Vec<u16>,
+    /// Bilinear Gram update count per well since last exact refresh (bounds FP32 drift to `< 1e-6`).
+    well_gram_updates: Vec<u16>,
     has_nonzero_read: bool,
     /// Persistent per-row minimum merge cost and partner index across bridge flushes.
     row_best_cost: Vec<f32>,
@@ -125,12 +127,13 @@ impl HeadField {
         let max_wells = cfg.gist_cap + cfg.bridge_cap + 1;
         Self {
             head_dim: cfg.head_dim,
-            dist_stride: max_wells,
-            dist_cache: vec![0.0; max_wells * max_wells],
+            sim_stride: max_wells,
+            sim_cache: vec![0.0; max_wells * max_wells],
             k_unit_flat: Vec::with_capacity(max_wells * cfg.head_dim),
             well_mass: Vec::with_capacity(max_wells),
             well_read_ema: Vec::with_capacity(max_wells),
             well_topic: Vec::with_capacity(max_wells),
+            well_gram_updates: Vec::with_capacity(max_wells),
             has_nonzero_read: false,
             row_best_cost: vec![f32::INFINITY; max_wells],
             row_best_j: vec![0; max_wells],
@@ -351,8 +354,9 @@ impl HeadField {
             self.well_mass.push(1.0);
             self.well_read_ema.push(0.0);
             self.well_topic.push(topic_id);
-            self.ensure_dist_capacity(self.wells.len());
-            self.recompute_dist_row(new_idx);
+            self.well_gram_updates.push(0);
+            self.ensure_sim_capacity(self.wells.len());
+            self.recompute_sim_row(new_idx);
         }
 
         self.merge_to_budget(cfg, old_n);
@@ -418,20 +422,20 @@ impl HeadField {
         }
     }
 
-    fn ensure_dist_capacity(&mut self, needed: usize) {
-        if needed <= self.dist_stride {
+    fn ensure_sim_capacity(&mut self, needed: usize) {
+        if needed <= self.sim_stride {
             return;
         }
         let new_stride = needed.next_power_of_two();
         let mut new_cache = vec![0.0_f32; new_stride * new_stride];
-        let old_n = self.wells.len().min(self.dist_stride);
+        let old_n = self.wells.len().min(self.sim_stride);
         for i in 0..old_n {
-            let src = &self.dist_cache[i * self.dist_stride..i * self.dist_stride + old_n];
+            let src = &self.sim_cache[i * self.sim_stride..i * self.sim_stride + old_n];
             let dst = &mut new_cache[i * new_stride..i * new_stride + old_n];
             dst.copy_from_slice(src);
         }
-        self.dist_stride = new_stride;
-        self.dist_cache = new_cache;
+        self.sim_stride = new_stride;
+        self.sim_cache = new_cache;
     }
 
     fn push_k_unit(&mut self, k_pre: &[f32], k_norm: f32) {
@@ -440,8 +444,8 @@ impl HeadField {
         let dst = &mut self.k_unit_flat[start..start + self.head_dim];
         if k_norm > 1e-8 {
             let inv = 1.0 / k_norm;
-            for d in 0..self.head_dim {
-                dst[d] = k_pre[d] * inv;
+            for (dst_v, &src_v) in dst.iter_mut().zip(k_pre.iter()) {
+                *dst_v = src_v * inv;
             }
         }
     }
@@ -453,8 +457,8 @@ impl HeadField {
         let dst = &mut self.k_unit_flat[idx * d..(idx + 1) * d];
         if k_norm > 1e-8 {
             let inv = 1.0 / k_norm;
-            for i in 0..d {
-                dst[i] = k_pre[i] * inv;
+            for (dst_v, &src_v) in dst.iter_mut().zip(k_pre.iter()) {
+                *dst_v = src_v * inv;
             }
         } else {
             dst.fill(0.0);
@@ -472,23 +476,22 @@ impl HeadField {
         self.k_unit_flat.truncate(last_idx * d);
     }
 
-    fn recompute_dist_row(&mut self, idx: usize) {
+    fn recompute_sim_row(&mut self, idx: usize) {
         let n = self.wells.len();
-        let s = self.dist_stride;
+        let s = self.sim_stride;
         let d = self.head_dim;
-        self.dist_cache[idx * s + idx] = 0.0;
+        self.sim_cache[idx * s + idx] = 1.0;
         let ki_off = idx * d;
         let ki_zero = self.wells[idx].k_norm <= 1e-8;
         if ki_zero {
             for j in 0..n {
                 if j != idx {
-                    self.dist_cache[idx * s + j] = 1.0;
-                    self.dist_cache[j * s + idx] = 1.0;
+                    self.sim_cache[idx * s + j] = 0.0;
+                    self.sim_cache[j * s + idx] = 0.0;
                 }
             }
             return;
         }
-        // Borrow `k_unit_flat` immutably while mutating `dist_cache`.
         let k_unit = &self.k_unit_flat;
         let ki = &k_unit[ki_off..ki_off + d];
         for j in 0..n {
@@ -496,41 +499,82 @@ impl HeadField {
                 continue;
             }
             let kj = &k_unit[j * d..(j + 1) * d];
-            let cos_sim = dot_slice(ki, kj).clamp(-1.0, 1.0);
-            let dist = (1.0 - cos_sim).max(0.0);
-            self.dist_cache[idx * s + j] = dist;
-            self.dist_cache[j * s + idx] = dist;
+            let sim = dot_slice(ki, kj);
+            self.sim_cache[idx * s + j] = sim;
+            self.sim_cache[j * s + idx] = sim;
         }
     }
 
-    /// Moves row/col `last_idx` into `dst_idx` in the cached cosine distance matrix
+    /// Moves row/col `last_idx` into `dst_idx` in the cached cosine-similarity Gram matrix
     /// after `wells.swap_remove(dst_idx)`.
-    fn swap_remove_dist_row(&mut self, dst_idx: usize, last_idx: usize) {
+    fn swap_remove_sim_row(&mut self, dst_idx: usize, last_idx: usize) {
         if dst_idx == last_idx {
             return;
         }
-        let s = self.dist_stride;
+        let s = self.sim_stride;
         for k in 0..last_idx {
             if k == dst_idx {
                 continue;
             }
-            let d = self.dist_cache[last_idx * s + k];
-            self.dist_cache[dst_idx * s + k] = d;
-            self.dist_cache[k * s + dst_idx] = d;
+            let v = self.sim_cache[last_idx * s + k];
+            self.sim_cache[dst_idx * s + k] = v;
+            self.sim_cache[k * s + dst_idx] = v;
         }
-        self.dist_cache[dst_idx * s + dst_idx] = 0.0;
+        self.sim_cache[dst_idx * s + dst_idx] = 1.0;
+    }
+
+    /// Exact O(N) bilinear Gram update for merging `src_idx` into `dst_idx` (`dst_idx < src_idx`)
+    /// fused with swap-compacting `last_idx -> src_idx` (`new_n == last_idx`).
+    fn bilinear_update_and_swap_remove_sim(
+        &mut self,
+        dst_idx: usize,
+        src_idx: usize,
+        last_idx: usize,
+        alpha: f32,
+        beta: f32,
+    ) {
+        let s = self.sim_stride;
+        let dst_off = dst_idx * s;
+        let src_off = src_idx * s;
+        let last_off = last_idx * s;
+        let swap_needed = src_idx < last_idx;
+        let s_dst_new_src = if swap_needed {
+            alpha * self.sim_cache[dst_off + last_idx] + beta * self.sim_cache[src_off + last_idx]
+        } else {
+            0.0
+        };
+
+        for k in 0..last_idx {
+            if k == dst_idx || k == src_idx {
+                continue;
+            }
+            let s_new = alpha * self.sim_cache[dst_off + k] + beta * self.sim_cache[src_off + k];
+            self.sim_cache[dst_off + k] = s_new;
+            self.sim_cache[k * s + dst_idx] = s_new;
+            if swap_needed {
+                let s_sw = self.sim_cache[last_off + k];
+                self.sim_cache[src_off + k] = s_sw;
+                self.sim_cache[k * s + src_idx] = s_sw;
+            }
+        }
+        self.sim_cache[dst_off + dst_idx] = 1.0;
+        if swap_needed {
+            self.sim_cache[dst_off + src_idx] = s_dst_new_src;
+            self.sim_cache[src_off + dst_idx] = s_dst_new_src;
+            self.sim_cache[src_off + src_idx] = 1.0;
+        }
     }
 
     /// Merges lowest-cost pairs until `self.wells.len() <= cfg.gist_cap`,
-    /// using the persistent incremental cosine-distance cache and persistent
-    /// per-row minimum cache (`O(N)` per merge instead of `O(N^2)`).
+    /// using the persistent O(N) bilinear Gram-matrix cache and persistent
+    /// per-row minimum cache (`O(N)` per merge instead of `O(N * D)`).
     fn merge_to_budget(&mut self, cfg: &NarmerConfig, old_n: usize) {
         if self.wells.len() <= cfg.gist_cap {
             self.row_best_valid = false;
             return;
         }
         let focus_topic = self.codebook.active_focus_topic();
-        let s = self.dist_stride;
+        let s = self.sim_stride;
         let n_init = self.wells.len();
 
         if self.row_best_cost.len() < n_init {
@@ -547,8 +591,8 @@ impl HeadField {
 
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
-        fn pair_cost_soa(
-            dist: f32,
+        fn pair_cost_from_sim(
+            sim: f32,
             mi: f32,
             mj: f32,
             ri: f32,
@@ -563,6 +607,7 @@ impl HeadField {
             focus_pen: f32,
             has_read: bool,
         ) -> f32 {
+            let dist = (1.0 - sim.clamp(-1.0, 1.0)).max(0.0);
             let mass_factor = 1.0 + lambda_mass * fast_exact_mass_ln(1.0 + mi + mj);
             let mut mult = mass_factor;
             if has_read {
@@ -582,7 +627,7 @@ impl HeadField {
                            well_mass: &[f32],
                            well_read: &[f32],
                            well_topic: &[u16],
-                           dist_cache: &[f32],
+                           sim_cache: &[f32],
                            row_best_cost: &mut [f32],
                            row_best_j: &mut [usize]| {
             let mut bc = f32::INFINITY;
@@ -592,9 +637,9 @@ impl HeadField {
                 let ri = well_read[i];
                 let ti = well_topic[i];
                 let i_focus = u32::from(ti) == focus_topic_raw;
-                let row = &dist_cache[i * s..i * s + n];
+                let row = &sim_cache[i * s..i * s + n];
                 for j in (i + 1)..n {
-                    let cost = pair_cost_soa(
+                    let cost = pair_cost_from_sim(
                         row[j],
                         mi,
                         well_mass[j],
@@ -626,12 +671,12 @@ impl HeadField {
                 let ri = self.well_read_ema[i];
                 let ti = self.well_topic[i];
                 let i_focus = u32::from(ti) == focus_topic_raw;
-                let row = &self.dist_cache[i * s..i * s + n_init];
+                let row = &self.sim_cache[i * s..i * s + n_init];
                 let mut bc = self.row_best_cost[i];
                 let mut bj = self.row_best_j[i];
-                for (j, &dist_ij) in row.iter().enumerate().skip(old_n) {
-                    let cost = pair_cost_soa(
-                        dist_ij,
+                for (j, &sim_ij) in row.iter().enumerate().skip(old_n) {
+                    let cost = pair_cost_from_sim(
+                        sim_ij,
                         mi,
                         self.well_mass[j],
                         ri,
@@ -661,7 +706,7 @@ impl HeadField {
                     &self.well_mass,
                     &self.well_read_ema,
                     &self.well_topic,
-                    &self.dist_cache,
+                    &self.sim_cache,
                     &mut self.row_best_cost,
                     &mut self.row_best_j,
                 );
@@ -674,19 +719,20 @@ impl HeadField {
                     &self.well_mass,
                     &self.well_read_ema,
                     &self.well_topic,
-                    &self.dist_cache,
+                    &self.sim_cache,
                     &mut self.row_best_cost,
                     &mut self.row_best_j,
                 );
             }
         }
 
+        const GRAM_REFRESH_INTERVAL: u16 = 64;
+
         while self.wells.len() > cfg.gist_cap {
             let n = self.wells.len();
             let mut best_i = 0usize;
             let mut best_cost = f32::INFINITY;
-            for i in 0..(n - 1) {
-                let c = self.row_best_cost[i];
+            for (i, &c) in self.row_best_cost.iter().enumerate().take(n - 1) {
                 if c < best_cost {
                     best_cost = c;
                     best_i = i;
@@ -699,18 +745,34 @@ impl HeadField {
             self.well_mass.swap_remove(best_j);
             self.well_read_ema.swap_remove(best_j);
             self.well_topic.swap_remove(best_j);
+            let src_gram_updates = self.well_gram_updates.swap_remove(best_j);
             self.swap_remove_k_unit(best_j, last_idx);
-            self.swap_remove_dist_row(best_j, last_idx);
 
             let wi = &mut self.wells[best_i];
-            merge_wells_in_place(wi, &wj, cfg);
+            let (alpha, beta) = merge_wells_in_place(wi, &wj, cfg);
             self.well_mass[best_i] = wi.mass;
             self.well_read_ema[best_i] = wi.read_ema;
             self.well_topic[best_i] = wi.topic_id;
             self.recycle_vec(wj.k_pre);
             self.recycle_vec(wj.v);
             self.update_k_unit(best_i);
-            self.recompute_dist_row(best_i);
+
+            let next_updates = if alpha == 0.0 {
+                src_gram_updates
+            } else if beta == 0.0 {
+                self.well_gram_updates[best_i]
+            } else {
+                self.well_gram_updates[best_i].max(src_gram_updates).saturating_add(1)
+            };
+
+            if next_updates >= GRAM_REFRESH_INTERVAL {
+                self.swap_remove_sim_row(best_j, last_idx);
+                self.recompute_sim_row(best_i);
+                self.well_gram_updates[best_i] = 0;
+            } else {
+                self.bilinear_update_and_swap_remove_sim(best_i, best_j, last_idx, alpha, beta);
+                self.well_gram_updates[best_i] = next_updates;
+            }
             self.total_merges += 1;
 
             let new_n = n - 1;
@@ -721,7 +783,7 @@ impl HeadField {
                 &self.well_mass,
                 &self.well_read_ema,
                 &self.well_topic,
-                &self.dist_cache,
+                &self.sim_cache,
                 &mut self.row_best_cost,
                 &mut self.row_best_j,
             );
@@ -732,7 +794,7 @@ impl HeadField {
                     &self.well_mass,
                     &self.well_read_ema,
                     &self.well_topic,
-                    &self.dist_cache,
+                    &self.sim_cache,
                     &mut self.row_best_cost,
                     &mut self.row_best_j,
                 );
@@ -742,7 +804,9 @@ impl HeadField {
             let r_bi = self.well_read_ema[best_i];
             let t_bi = self.well_topic[best_i];
             let bi_focus = u32::from(t_bi) == focus_topic_raw;
+            let bi_off = best_i * s;
             let has_bj = best_j < new_n;
+            let bj_off = best_j * s;
             let (m_bj, r_bj, t_bj, bj_focus) = if has_bj {
                 let tb = self.well_topic[best_j];
                 (
@@ -767,7 +831,7 @@ impl HeadField {
                         &self.well_mass,
                         &self.well_read_ema,
                         &self.well_topic,
-                        &self.dist_cache,
+                        &self.sim_cache,
                         &mut self.row_best_cost,
                         &mut self.row_best_j,
                     );
@@ -776,10 +840,10 @@ impl HeadField {
                     let rr = self.well_read_ema[r];
                     let tr = self.well_topic[r];
                     let r_focus = u32::from(tr) == focus_topic_raw;
-                    let row_off = r * s;
                     if best_i > r {
-                        let c = pair_cost_soa(
-                            self.dist_cache[row_off + best_i],
+                        // Sequential L1-friendly symmetric read: sim_cache[best_i, r] == sim_cache[r, best_i].
+                        let c = pair_cost_from_sim(
+                            self.sim_cache[bi_off + r],
                             mr,
                             m_bi,
                             rr,
@@ -802,8 +866,8 @@ impl HeadField {
                         }
                     }
                     if has_bj && best_j > r {
-                        let c = pair_cost_soa(
-                            self.dist_cache[row_off + best_j],
+                        let c = pair_cost_from_sim(
+                            self.sim_cache[bj_off + r],
                             mr,
                             m_bj,
                             rr,
@@ -1060,7 +1124,9 @@ fn fast_exact_mass_ln(m_sum: f32) -> f32 {
 }
 
 /// Merges well `src` into `dst` using §3.1 mass-weighted centroids and sharpness preservation.
-pub(crate) fn merge_wells_in_place(dst: &mut Well, src: &Well, cfg: &NarmerConfig) {
+/// Returns `(alpha, beta)` such that `u_new = alpha * u_dst_old + beta * u_src_old` for exact
+/// `O(N)` bilinear Gram-matrix updates.
+pub(crate) fn merge_wells_in_place(dst: &mut Well, src: &Well, cfg: &NarmerConfig) -> (f32, f32) {
     let m_total = dst.mass + src.mass;
     let new_pos = (f64::from(dst.mass) * dst.pos + f64::from(src.mass) * src.pos) / f64::from(m_total);
 
@@ -1071,32 +1137,43 @@ pub(crate) fn merge_wells_in_place(dst: &mut Well, src: &Well, cfg: &NarmerConfi
     let src_heavy_dst_young =
         src.mass >= cfg.sharpness_mass_ratio * dst.mass && dst.mass <= 2.0 && src.read_ema < 0.05;
 
-    if dst_heavy_src_young {
+    let (alpha, beta) = if dst_heavy_src_young {
         dst.k_pre.copy_from_slice(&src.k_pre);
         dst.v.copy_from_slice(&src.v);
         dst.k_norm = src.k_norm;
         dst.topic_id = src.topic_id;
         dst.birth_step = src.birth_step;
+        (0.0, if src.k_norm > 1e-8 { 1.0 } else { 0.0 })
     } else if src_heavy_dst_young {
         // Keep `dst`'s sharper content; only fold mass and weighted position.
+        (if dst.k_norm > 1e-8 { 1.0 } else { 0.0 }, 0.0)
     } else {
+        let old_nd = dst.k_norm;
+        let old_ns = src.k_norm;
         let wa = dst.mass / m_total;
         let wb = src.mass / m_total;
+        let mut sq = 0.0_f32;
         for d in 0..dst.k_pre.len() {
-            dst.k_pre[d] = wa * dst.k_pre[d] + wb * src.k_pre[d];
+            let nk = wa * dst.k_pre[d] + wb * src.k_pre[d];
+            dst.k_pre[d] = nk;
             dst.v[d] = wa * dst.v[d] + wb * src.v[d];
+            sq += nk * nk;
         }
-        dst.k_norm = l2_norm(&dst.k_pre);
+        let new_norm = sq.sqrt();
+        dst.k_norm = new_norm;
         if src.mass > dst.mass {
             dst.topic_id = src.topic_id;
         }
         dst.birth_step = dst.birth_step.max(src.birth_step);
-    }
+        let inv_new = if new_norm > 1e-8 { 1.0 / new_norm } else { 0.0 };
+        ((wa * old_nd) * inv_new, (wb * old_ns) * inv_new)
+    };
 
     dst.mass = m_total;
     dst.pos = new_pos;
     dst.read_ema = dst.read_ema.max(src.read_ema);
     dst.monopoly_steps = dst.monopoly_steps.max(src.monopoly_steps);
+    (alpha, beta)
 }
 
 /// Multi-layer, multi-head Tier 1 field container across all global attention layers.
@@ -1517,5 +1594,72 @@ impl SemanticField {
     /// Total merges performed across all heads.
     pub fn total_merges(&self) -> u64 {
         self.heads.iter().map(HeadField::total_merges).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilinear_gram_cache_matches_exact_cosine_over_long_stream() {
+        let cfg = NarmerConfig {
+            num_global_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 64,
+            rotary_dim: 32,
+            gist_cap: 64,
+            bridge_cap: 32,
+            window_cap: 32,
+            anchor_cap: 8,
+            ..NarmerConfig::default()
+        };
+        let rope = RopeTable::new(
+            cfg.head_dim,
+            cfg.rotary_dim,
+            cfg.rope_layout,
+            cfg.rope_theta,
+            cfg.rope_scale,
+            None,
+        );
+        let mut head = HeadField::new(&cfg);
+        let mut k = vec![0.0_f32; cfg.head_dim];
+        let mut v = vec![0.0_f32; cfg.head_dim];
+        for t in 0..2048usize {
+            let cluster = (t / 11) % 19;
+            for d in 0..cfg.head_dim {
+                let phase = cluster as f32 * 0.43 + d as f32 * 0.037 + t as f32 * 0.0041;
+                k[d] = phase.sin();
+                v[d] = phase.cos();
+            }
+            head.push_token(&k, &v, t as f32, t as u64, t as u32, false, &cfg, &rope);
+        }
+        head.absorb_bridge(&cfg, &rope);
+
+        let n = head.wells.len();
+        let s = head.sim_stride;
+        let mut max_err = 0.0_f32;
+        for i in 0..n {
+            let ni = l2_norm(&head.wells[i].k_pre);
+            assert!((ni - head.wells[i].k_norm).abs() < 1e-4);
+            for j in (i + 1)..n {
+                let nj = l2_norm(&head.wells[j].k_pre);
+                let exact = if ni > 1e-8 && nj > 1e-8 {
+                    dot_slice(&head.wells[i].k_pre, &head.wells[j].k_pre) / (ni * nj)
+                } else {
+                    0.0
+                };
+                max_err = max_err.max((head.sim_cache[i * s + j] - exact).abs());
+                assert!(
+                    (head.sim_cache[i * s + j] - head.sim_cache[j * s + i]).abs() < 1e-7,
+                    "sim_cache asymmetry at ({i}, {j})"
+                );
+            }
+        }
+        assert!(
+            max_err < 1e-5,
+            "bilinear Gram cache drift too large after {} merges: {max_err}",
+            head.total_merges
+        );
     }
 }

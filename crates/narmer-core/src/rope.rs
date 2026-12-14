@@ -1,7 +1,7 @@
 //! Exact RoPE forward rotation, inverse rotation, and composed relative shift.
 //!
-//! Supports both `RotateHalf` and `Interleaved` layouts as well as partial RoPE
-//! (`rotary_dim <= head_dim`), leaving trailing `NOPE` dimensions untouched.
+//! Supports `RotateHalf`, `Interleaved`, and `ProportionalHalf` (Gemma 4 proportional RoPE)
+//! layouts as well as partial RoPE (`rotary_dim <= head_dim`), leaving `NOPE` dimensions untouched.
 
 use crate::config::RopeLayout;
 
@@ -31,7 +31,10 @@ impl RopeTable {
             custom.to_vec()
         } else {
             let mut v = Vec::with_capacity(half);
-            let denom = rotary_dim as f64;
+            let denom = match layout {
+                RopeLayout::ProportionalHalf => head_dim as f64,
+                RopeLayout::RotateHalf | RopeLayout::Interleaved => rotary_dim as f64,
+            };
             let theta64 = f64::from(theta);
             let scale64 = f64::from(scale);
             for k in 0..half {
@@ -97,6 +100,9 @@ impl RopeTable {
                     dst[k] = lo * c - hi * s;
                     dst[k + half] = hi * c + lo * s;
                 }
+                if self.rotary_dim < self.head_dim {
+                    dst[self.rotary_dim..].copy_from_slice(&src[self.rotary_dim..]);
+                }
             }
             RopeLayout::Interleaved => {
                 for k in 0..half {
@@ -108,10 +114,28 @@ impl RopeTable {
                     dst[i0] = x0 * c - x1 * s;
                     dst[i0 + 1] = x0 * s + x1 * c;
                 }
+                if self.rotary_dim < self.head_dim {
+                    dst[self.rotary_dim..].copy_from_slice(&src[self.rotary_dim..]);
+                }
             }
-        }
-        if self.rotary_dim < self.head_dim {
-            dst[self.rotary_dim..].copy_from_slice(&src[self.rotary_dim..]);
+            RopeLayout::ProportionalHalf => {
+                let half_head = self.head_dim / 2;
+                for k in 0..half {
+                    let s = sin_a[k];
+                    let c = cos_a[k];
+                    let lo = src[k];
+                    let hi = src[k + half_head];
+                    dst[k] = lo * c - hi * s;
+                    dst[k + half_head] = hi * c + lo * s;
+                }
+                if half < half_head {
+                    dst[half..half_head].copy_from_slice(&src[half..half_head]);
+                }
+                let hi_tail = half_head + half;
+                if hi_tail < self.head_dim {
+                    dst[hi_tail..].copy_from_slice(&src[hi_tail..]);
+                }
+            }
         }
     }
 
@@ -134,10 +158,13 @@ impl RopeTable {
                     dst[k] = lo * cos_a - hi * sin_a;
                     dst[k + half] = hi * cos_a + lo * sin_a;
                 }
+                if self.rotary_dim < self.head_dim {
+                    dst[self.rotary_dim..].copy_from_slice(&src[self.rotary_dim..]);
+                }
             }
             RopeLayout::Interleaved => {
-                for k in 0..half {
-                    let angle = pos * self.inv_freq[k];
+                for (k, &inv_f) in self.inv_freq.iter().enumerate().take(half) {
+                    let angle = pos * inv_f;
                     let (sin_a, cos_a) = angle.sin_cos();
                     let i0 = 2 * k;
                     let x0 = src[i0];
@@ -145,11 +172,28 @@ impl RopeTable {
                     dst[i0] = x0 * cos_a - x1 * sin_a;
                     dst[i0 + 1] = x0 * sin_a + x1 * cos_a;
                 }
+                if self.rotary_dim < self.head_dim {
+                    dst[self.rotary_dim..].copy_from_slice(&src[self.rotary_dim..]);
+                }
             }
-        }
-
-        if self.rotary_dim < self.head_dim {
-            dst[self.rotary_dim..].copy_from_slice(&src[self.rotary_dim..]);
+            RopeLayout::ProportionalHalf => {
+                let half_head = self.head_dim / 2;
+                for k in 0..half {
+                    let angle = pos * self.inv_freq[k];
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let lo = src[k];
+                    let hi = src[k + half_head];
+                    dst[k] = lo * cos_a - hi * sin_a;
+                    dst[k + half_head] = hi * cos_a + lo * sin_a;
+                }
+                if half < half_head {
+                    dst[half..half_head].copy_from_slice(&src[half..half_head]);
+                }
+                let hi_tail = half_head + half;
+                if hi_tail < self.head_dim {
+                    dst[hi_tail..].copy_from_slice(&src[hi_tail..]);
+                }
+            }
         }
     }
 
@@ -169,14 +213,25 @@ impl RopeTable {
                 }
             }
             RopeLayout::Interleaved => {
-                for k in 0..half {
-                    let angle = pos * self.inv_freq[k];
+                for (k, &inv_f) in self.inv_freq.iter().enumerate().take(half) {
+                    let angle = pos * inv_f;
                     let (sin_a, cos_a) = angle.sin_cos();
                     let i0 = 2 * k;
                     let x0 = vec[i0];
                     let x1 = vec[i0 + 1];
                     vec[i0] = x0 * cos_a - x1 * sin_a;
                     vec[i0 + 1] = x0 * sin_a + x1 * cos_a;
+                }
+            }
+            RopeLayout::ProportionalHalf => {
+                let half_head = self.head_dim / 2;
+                for k in 0..half {
+                    let angle = pos * self.inv_freq[k];
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let lo = vec[k];
+                    let hi = vec[k + half_head];
+                    vec[k] = lo * cos_a - hi * sin_a;
+                    vec[k + half_head] = hi * cos_a + lo * sin_a;
                 }
             }
         }
@@ -241,6 +296,40 @@ mod tests {
 
         rope.rotate(&orig, &mut post, 131_072.0);
         rope.inverse_rotate(&post, &mut back, 131_072.0);
+        assert_close(&orig, &back, 1e-4);
+    }
+
+    #[test]
+    fn roundtrip_and_nope_bands_proportional_half() {
+        // Gemma 4 global geometry: head_dim=512, rotary_dim=128 (factor=0.25), theta=1e6.
+        let rope = RopeTable::new(
+            512,
+            128,
+            RopeLayout::ProportionalHalf,
+            1_000_000.0,
+            1.0,
+            None,
+        );
+        let orig: Vec<f32> = (0..512).map(|i| (i as f32 * 0.037).sin()).collect();
+        let mut post = vec![0.0; 512];
+        let mut back = vec![0.0; 512];
+        let mut sc_post = vec![0.0; 512];
+        let mut sin_a = vec![0.0; 64];
+        let mut cos_a = vec![0.0; 64];
+
+        rope.rotate(&orig, &mut post, 9_431.0);
+        // NOPE bands [64..256] and [320..512] must be untouched.
+        assert_eq!(&orig[64..256], &post[64..256]);
+        assert_eq!(&orig[320..512], &post[320..512]);
+        // Frequency uses head_dim=512 denominator: inv_freq[1] = 1e6^(-2/512).
+        let expected_f1 = (1.0 / 1_000_000.0_f64.powf(2.0 / 512.0)) as f32;
+        assert!((rope.inv_freq()[1] - expected_f1).abs() < 1e-6);
+
+        rope.fill_sin_cos(9_431.0, &mut sin_a, &mut cos_a);
+        rope.rotate_with_sc(&orig, &mut sc_post, &sin_a, &cos_a);
+        assert_close(&post, &sc_post, 1e-6);
+
+        rope.inverse_rotate(&post, &mut back, 9_431.0);
         assert_close(&orig, &back, 1e-4);
     }
 }
