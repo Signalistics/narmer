@@ -50,12 +50,25 @@ impl TopicCodebook {
             return 0;
         }
         let inv_norm = 1.0 / norm;
+        let mut unit = vec![0.0_f32; self.dim];
+        for d in 0..self.dim {
+            unit[d] = k_pre[d] * inv_norm;
+        }
+        self.assign_and_update_unit(&unit, norm, step)
+    }
+
+    /// Assigns a pre-normalized unit key `k_unit` (with original L2 norm `k_norm`) to a topic ID.
+    pub fn assign_and_update_unit(&mut self, k_unit: &[f32], k_norm: f32, step: u64) -> u16 {
+        debug_assert_eq!(k_unit.len(), self.dim);
+        if k_norm <= 1e-8 {
+            return 0;
+        }
 
         let mut best_id = 0usize;
         let mut best_sim = f32::NEG_INFINITY;
         for c in 0..self.count {
             let base = c * self.dim;
-            let dot = dot_slice(&self.centroids[base..base + self.dim], k_pre) * inv_norm;
+            let dot = dot_slice(&self.centroids[base..base + self.dim], k_unit);
             if dot > best_sim {
                 best_sim = dot;
                 best_id = c;
@@ -67,9 +80,7 @@ impl TopicCodebook {
             let id = self.count;
             let start = self.centroids.len();
             self.centroids.resize(start + self.dim, 0.0);
-            for d in 0..self.dim {
-                self.centroids[start + d] = k_pre[d] * inv_norm;
-            }
+            self.centroids[start..start + self.dim].copy_from_slice(k_unit);
             self.last_active.push(step);
             self.focus_ema.push(1.0);
             self.count += 1;
@@ -86,9 +97,7 @@ impl TopicCodebook {
                 .map(|(i, _)| i)
                 .unwrap_or(best_id);
             let base = stalest * self.dim;
-            for d in 0..self.dim {
-                self.centroids[base + d] = k_pre[d] * inv_norm;
-            }
+            self.centroids[base..base + self.dim].copy_from_slice(k_unit);
             self.last_active[stalest] = step;
             self.focus_ema[stalest] = 1.0;
             return stalest as u16;
@@ -100,7 +109,7 @@ impl TopicCodebook {
         let one_minus_a = 1.0 - a;
         let mut sq_sum = 0.0_f32;
         for d in 0..self.dim {
-            let v = one_minus_a * self.centroids[base + d] + a * (k_pre[d] * inv_norm);
+            let v = one_minus_a * self.centroids[base + d] + a * k_unit[d];
             self.centroids[base + d] = v;
             sq_sum += v * v;
         }

@@ -95,6 +95,11 @@ pub struct HeadField {
     dist_cache: Vec<f32>,
     /// Flat contiguous unit-normalized pre-RoPE keys `[wells.len() * head_dim]` for SIMD dot products.
     k_unit_flat: Vec<f32>,
+    /// Persistent per-row minimum merge cost and partner index across bridge flushes.
+    row_best_cost: Vec<f32>,
+    row_best_j: Vec<usize>,
+    row_best_valid: bool,
+    row_best_focus: Option<u16>,
     anchor: Vec<ExactKv>,
     wells: Vec<Well>,
     recalled: Vec<ExactKv>,
@@ -114,6 +119,10 @@ impl HeadField {
             dist_stride: max_wells,
             dist_cache: vec![0.0; max_wells * max_wells],
             k_unit_flat: Vec::with_capacity(max_wells * cfg.head_dim),
+            row_best_cost: vec![f32::INFINITY; max_wells],
+            row_best_j: vec![0; max_wells],
+            row_best_valid: false,
+            row_best_focus: None,
             anchor: Vec::with_capacity(cfg.anchor_cap),
             wells: Vec::with_capacity(max_wells),
             recalled: Vec::with_capacity(cfg.recalled_cap),
@@ -221,6 +230,7 @@ impl HeadField {
             return;
         }
 
+        let old_n = self.wells.len();
         let mut k_pre_buf = vec![0.0; self.head_dim];
         while let Some(entry) = self.bridge.pop_front() {
             if entry.is_sink {
@@ -229,9 +239,12 @@ impl HeadField {
             }
             rope.inverse_rotate(&entry.k_post, &mut k_pre_buf, entry.stored_pos);
             let k_norm = l2_norm(&k_pre_buf);
-            let topic_id = self.codebook.assign_and_update(&k_pre_buf, entry.true_pos);
             let new_idx = self.wells.len();
             self.push_k_unit(&k_pre_buf, k_norm);
+            let k_unit_slice = &self.k_unit_flat[new_idx * self.head_dim..(new_idx + 1) * self.head_dim];
+            let topic_id = self
+                .codebook
+                .assign_and_update_unit(k_unit_slice, k_norm, entry.true_pos);
             self.wells.push(Well {
                 k_pre: k_pre_buf.clone(),
                 v: entry.v,
@@ -247,7 +260,7 @@ impl HeadField {
             self.recompute_dist_row(new_idx);
         }
 
-        self.merge_to_budget(cfg);
+        self.merge_to_budget(cfg, old_n);
     }
 
     /// Clears the ephemeral `[recalled pool]` at the start of a new user turn.
@@ -283,6 +296,7 @@ impl HeadField {
         let decay = cfg.read_ema_decay;
         let one_minus_decay = 1.0 - decay;
         self.codebook.decay_focus();
+        self.row_best_valid = false;
 
         for i in 0..n {
             let w_att = gist_weights[i].max(0.0);
@@ -409,18 +423,21 @@ impl HeadField {
     }
 
     /// Merges lowest-cost pairs until `self.wells.len() <= cfg.gist_cap`,
-    /// using the persistent incremental cosine-distance cache and an exact
+    /// using the persistent incremental cosine-distance cache and persistent
     /// per-row minimum cache (`O(N)` per merge instead of `O(N^2)`).
-    fn merge_to_budget(&mut self, cfg: &NarmerConfig) {
+    fn merge_to_budget(&mut self, cfg: &NarmerConfig, old_n: usize) {
         if self.wells.len() <= cfg.gist_cap {
+            self.row_best_valid = false;
             return;
         }
         let focus_topic = self.codebook.active_focus_topic();
         let s = self.dist_stride;
         let n_init = self.wells.len();
 
-        let mut row_best_cost = vec![f32::INFINITY; n_init];
-        let mut row_best_j = vec![0usize; n_init];
+        if self.row_best_cost.len() < n_init {
+            self.row_best_cost.resize(n_init, f32::INFINITY);
+            self.row_best_j.resize(n_init, 0);
+        }
 
         let compute_row = |i: usize,
                            n: usize,
@@ -447,15 +464,47 @@ impl HeadField {
             row_best_j[i] = bj;
         };
 
-        for i in 0..n_init {
-            compute_row(
-                i,
-                n_init,
-                &self.wells,
-                &self.dist_cache,
-                &mut row_best_cost,
-                &mut row_best_j,
-            );
+        if self.row_best_valid && self.row_best_focus == focus_topic && old_n <= n_init {
+            // Existing rows `0..old_n` already know their best partner in `0..old_n`;
+            // only check the newly appended bridge columns `old_n..n_init`.
+            for i in 0..old_n {
+                let wi = &self.wells[i];
+                let row = &self.dist_cache[i * s..i * s + n_init];
+                let i_focus = focus_topic == Some(wi.topic_id);
+                let mut bc = self.row_best_cost[i];
+                let mut bj = self.row_best_j[i];
+                for j in old_n..n_init {
+                    let wj = &self.wells[j];
+                    let cost = merge_cost_from_dist(row[j], wi, wj, focus_topic, i_focus, cfg);
+                    if cost < bc || (cost == bc && j < bj) {
+                        bc = cost;
+                        bj = j;
+                    }
+                }
+                self.row_best_cost[i] = bc;
+                self.row_best_j[i] = bj;
+            }
+            for i in old_n..n_init {
+                compute_row(
+                    i,
+                    n_init,
+                    &self.wells,
+                    &self.dist_cache,
+                    &mut self.row_best_cost,
+                    &mut self.row_best_j,
+                );
+            }
+        } else {
+            for i in 0..n_init {
+                compute_row(
+                    i,
+                    n_init,
+                    &self.wells,
+                    &self.dist_cache,
+                    &mut self.row_best_cost,
+                    &mut self.row_best_j,
+                );
+            }
         }
 
         while self.wells.len() > cfg.gist_cap {
@@ -463,13 +512,13 @@ impl HeadField {
             let mut best_i = 0usize;
             let mut best_cost = f32::INFINITY;
             for i in 0..(n - 1) {
-                let c = row_best_cost[i];
+                let c = self.row_best_cost[i];
                 if c < best_cost {
                     best_cost = c;
                     best_i = i;
                 }
             }
-            let best_j = row_best_j[best_i];
+            let best_j = self.row_best_j[best_i];
 
             let last_idx = n - 1;
             let wj = self.wells.swap_remove(best_j);
@@ -483,18 +532,15 @@ impl HeadField {
             self.total_merges += 1;
 
             let new_n = n - 1;
-            if new_n <= cfg.gist_cap {
-                break;
-            }
 
-            // Recompute the merged row `best_i` and the swapped-in row `best_j`.
+            // Keep `row_best` valid even on the final merge so the next bridge flush reuses it!
             compute_row(
                 best_i,
                 new_n,
                 &self.wells,
                 &self.dist_cache,
-                &mut row_best_cost,
-                &mut row_best_j,
+                &mut self.row_best_cost,
+                &mut self.row_best_j,
             );
             if best_j < new_n {
                 compute_row(
@@ -502,12 +548,11 @@ impl HeadField {
                     new_n,
                     &self.wells,
                     &self.dist_cache,
-                    &mut row_best_cost,
-                    &mut row_best_j,
+                    &mut self.row_best_cost,
+                    &mut self.row_best_j,
                 );
             }
 
-            // Incrementally update every other row `r < new_n`.
             let w_bi = &self.wells[best_i];
             let bi_focus = focus_topic == Some(w_bi.topic_id);
             let has_bj = best_j < new_n;
@@ -517,15 +562,15 @@ impl HeadField {
                 if r == best_i || r == best_j {
                     continue;
                 }
-                let old_j = row_best_j[r];
+                let old_j = self.row_best_j[r];
                 if old_j == best_i || old_j == best_j || old_j == last_idx {
                     compute_row(
                         r,
                         new_n,
                         &self.wells,
                         &self.dist_cache,
-                        &mut row_best_cost,
-                        &mut row_best_j,
+                        &mut self.row_best_cost,
+                        &mut self.row_best_j,
                     );
                 } else {
                     let wr = &self.wells[r];
@@ -540,9 +585,11 @@ impl HeadField {
                             r_focus || bi_focus,
                             cfg,
                         );
-                        if c < row_best_cost[r] || (c == row_best_cost[r] && best_i < row_best_j[r]) {
-                            row_best_cost[r] = c;
-                            row_best_j[r] = best_i;
+                        if c < self.row_best_cost[r]
+                            || (c == self.row_best_cost[r] && best_i < self.row_best_j[r])
+                        {
+                            self.row_best_cost[r] = c;
+                            self.row_best_j[r] = best_i;
                         }
                     }
                     if has_bj && best_j > r {
@@ -555,14 +602,18 @@ impl HeadField {
                             r_focus || bj_focus,
                             cfg,
                         );
-                        if c < row_best_cost[r] || (c == row_best_cost[r] && best_j < row_best_j[r]) {
-                            row_best_cost[r] = c;
-                            row_best_j[r] = best_j;
+                        if c < self.row_best_cost[r]
+                            || (c == self.row_best_cost[r] && best_j < self.row_best_j[r])
+                        {
+                            self.row_best_cost[r] = c;
+                            self.row_best_j[r] = best_j;
                         }
                     }
                 }
             }
         }
+        self.row_best_valid = true;
+        self.row_best_focus = focus_topic;
     }
 
     /// Materializes `[anchor][gist][recalled][bridge][window]` into rotated frame buffers.
@@ -793,6 +844,24 @@ impl HeadField {
     }
 }
 
+static LN_INT_LUT: std::sync::LazyLock<[f32; 512]> = std::sync::LazyLock::new(|| {
+    let mut lut = [0.0_f32; 512];
+    for (i, slot) in lut.iter_mut().enumerate().skip(1) {
+        *slot = (i as f32).ln();
+    }
+    lut
+});
+
+#[inline]
+fn fast_exact_mass_ln(m_sum: f32) -> f32 {
+    let idx = m_sum as usize;
+    if idx < 512 && (idx as f32) == m_sum {
+        LN_INT_LUT[idx]
+    } else {
+        m_sum.ln()
+    }
+}
+
 /// Pairwise merge cost given a precomputed cosine distance `dist = 1 - cos(k_i, k_j)`.
 #[inline]
 pub(crate) fn merge_cost_from_dist(
@@ -803,7 +872,7 @@ pub(crate) fn merge_cost_from_dist(
     a_focus: bool,
     cfg: &NarmerConfig,
 ) -> f32 {
-    let mass_factor = 1.0 + cfg.lambda_mass * (1.0 + a.mass + b.mass).ln();
+    let mass_factor = 1.0 + cfg.lambda_mass * fast_exact_mass_ln(1.0 + a.mass + b.mass);
     let read_factor = 1.0 + cfg.lambda_read * (a.read_ema + b.read_ema);
     let topic_factor = if a.topic_id != b.topic_id {
         1.0 + cfg.lambda_topic
