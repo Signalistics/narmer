@@ -1,8 +1,17 @@
-# narmer
+<p align="center">
+  <img src="assets/narmer-logo-transparent.png" alt="narmer logo" width="140" />
+</p>
 
-Fixed-memory long-context KV cache library for unmodified LLMs. Built in zero-dependency Rust with a C99 ABI and ROCm/HIP + CUDA kernels.
+<h1 align="center">narmer</h1>
 
-Standard LLM KV caches grow linearly with conversation length until decode slows down or VRAM runs out. `narmer` keeps global-attention KV caches at a fixed size (for example, `1,536` tokens) across `64K`+ token contexts with no retraining or weight changes.
+<p align="center">
+  Fixed-memory long-context KV cache library for unmodified LLMs.<br/>
+  Zero-dependency Rust · C99 ABI · ROCm/HIP &amp; CUDA kernels.
+</p>
+
+---
+
+Standard LLM KV caches grow linearly with conversation length until decode slows down or VRAM runs out. `narmer` keeps global-attention KV caches at a fixed size (for example, `1,536` tokens) all the way past **1,000,000 tokens** with no retraining or weight changes.
 
 ## How It Works
 
@@ -10,9 +19,9 @@ Standard LLM KV caches grow linearly with conversation length until decode slows
 - **Exact text memory:** Saves high-signal facts, IDs, and updates in a compact RAM + disk store so exact details survive compression.
 - **On-demand recall:** On each user turn, relevant records are re-prefilled using the already-loaded model weights and injected into a small recall band inside the KV cache — without altering the visible prompt.
 
-## Benchmarks (`AMD Radeon AI PRO R9700`)
+## Benchmarks (`AMD Radeon AI PRO R9700`, 32 GiB)
 
-Head-to-head on unmodified `Swift-Qwen4-35B-A3B` (`kv=bf16`, plain decode, 6-task long-context recall and update suite):
+Head-to-head on unmodified `Swift-Qwen4-35B-A3B` (`kv=bf16`, plain decode, 6-task long-context recall, 2-hop variable tracking, and update/history suite):
 
 | Context | Mode | KV Cache Size | VRAM | Decode Speed | Score |
 | ---: | --- | ---: | ---: | ---: | :---: |
@@ -22,8 +31,16 @@ Head-to-head on unmodified `Swift-Qwen4-35B-A3B` (`kv=bf16`, plain decode, 6-tas
 | 32K | **narmer (`1,536` slots)** | **17.2 MB (36.4× smaller)** | **20.07 GiB** | **76.3 tok/s** | **6 / 6** |
 | 64K | Full KV (baseline) | 1,251.0 MB | 21.56 GiB | 71.7 tok/s | 6 / 6 |
 | 64K | **narmer (`1,536` slots)** | **17.3 MB (72.2× smaller)** | **20.07 GiB** | **76.2 tok/s (+6.3%)** | **6 / 6** |
+| 128K | Full KV (baseline) | 2,499.7 MB | 23.01 GiB | 66.6 tok/s | 6 / 6 |
+| 128K | **narmer (`1,536` slots)** | **17.2 MB (145.2× smaller)** | **20.07 GiB** | **75.7 tok/s (+13.7%)** | **6 / 6** |
+| 256K | Full KV (baseline) | 4,981.6 MB | 25.90 GiB | 62.7 tok/s | 6 / 6 |
+| 256K | **narmer (`1,536` slots)** | **15.6 MB (318.8× smaller)** | **20.07 GiB** | **76.4 tok/s (+21.9%)** | **6 / 6** |
+| 512K | Full KV (baseline) | — | **OOM** | — | — |
+| 512K | **narmer (`1,536` slots)** | **16.9 MB (590.2× smaller)** | **20.07 GiB** | **76.3 tok/s** | **6 / 6** |
+| **1M** | Full KV (baseline) | ~20.0 GB | **OOM (~40 GiB)** | — | — |
+| **1M** | **narmer (`1,536` slots)** | **15.7 MB (1,272.7× smaller)** | **20.07 GiB** | **76.1 tok/s** | **6 / 6** |
 
-On unmodified `Qwen3.8-27B` across the same suite (`4K`–`64K`), `narmer` scored **24/24** while compressing a `3.99 GB` KV cache into `51.1 MB` (**78.2× smaller**) at flat `9.58 GiB` VRAM.
+Across all seven lengths (`4K` to `1,021,651` tokens), `narmer` scored **42/42 (100%)** with flat `20.07 GiB` VRAM, zero decode slowdown, and `128–142 ms` average recall latency. On unmodified `Qwen3.8-27B` (`4K`–`64K`), `narmer` scored **24/24** while compressing a `3.99 GB` KV cache into `51.1 MB` (**78.2× smaller**) at flat `9.58 GiB` VRAM.
 
 ## Quickstart
 
@@ -45,7 +62,7 @@ cargo run --release -p narmer-cli -- --tokens 32768
 
 ### Workspace Layout
 
-- `crates/narmer-core`: Zero-dependency Rust core (Tier 1 fixed-frame KV manager + Tier 2 disk-paged orbital memory).
+- `crates/narmer-core`: Zero-dependency Rust core (Tier 1 fixed-frame KV manager + Tier 2 disk-paged orbital memory, multi-head parallel batch absorption).
 - `crates/narmer-gpu` & `kernels/`: ROCm/HIP (`gfx11`/`gfx12`) and CUDA (`sm_80`–`sm_121`) GPU kernels and optional native HIP bindings (`--features rocm`).
 - `crates/narmer-ffi` & `include/narmer.h`: C99 ABI (`libnarmer_ffi.a` / `libnarmer_ffi.so`) verified with `-std=c99 -Wall -Wextra -Werror`.
 - `crates/narmer-cli`: Synthetic long-context verifier and throughput benchmark (`narmer-bench`).
