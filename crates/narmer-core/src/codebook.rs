@@ -165,9 +165,117 @@ pub(crate) fn l2_norm(v: &[f32]) -> f32 {
     dot_slice(v, v).sqrt()
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_slice_avx512(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut acc2 = _mm512_setzero_ps();
+    let mut acc3 = _mm512_setzero_ps();
+    while i + 64 <= n {
+        let a0 = unsafe { _mm512_loadu_ps(ap.add(i)) };
+        let b0 = unsafe { _mm512_loadu_ps(bp.add(i)) };
+        acc0 = _mm512_fmadd_ps(a0, b0, acc0);
+        let a1 = unsafe { _mm512_loadu_ps(ap.add(i + 16)) };
+        let b1 = unsafe { _mm512_loadu_ps(bp.add(i + 16)) };
+        acc1 = _mm512_fmadd_ps(a1, b1, acc1);
+        let a2 = unsafe { _mm512_loadu_ps(ap.add(i + 32)) };
+        let b2 = unsafe { _mm512_loadu_ps(bp.add(i + 32)) };
+        acc2 = _mm512_fmadd_ps(a2, b2, acc2);
+        let a3 = unsafe { _mm512_loadu_ps(ap.add(i + 48)) };
+        let b3 = unsafe { _mm512_loadu_ps(bp.add(i + 48)) };
+        acc3 = _mm512_fmadd_ps(a3, b3, acc3);
+        i += 64;
+    }
+    acc0 = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
+    while i + 16 <= n {
+        let av = unsafe { _mm512_loadu_ps(ap.add(i)) };
+        let bv = unsafe { _mm512_loadu_ps(bp.add(i)) };
+        acc0 = _mm512_fmadd_ps(av, bv, acc0);
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(acc0);
+    while i < n {
+        sum += unsafe { *ap.add(i) * *bp.add(i) };
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_slice_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    while i + 32 <= n {
+        let a0 = unsafe { _mm256_loadu_ps(ap.add(i)) };
+        let b0 = unsafe { _mm256_loadu_ps(bp.add(i)) };
+        acc0 = _mm256_fmadd_ps(a0, b0, acc0);
+        let a1 = unsafe { _mm256_loadu_ps(ap.add(i + 8)) };
+        let b1 = unsafe { _mm256_loadu_ps(bp.add(i + 8)) };
+        acc1 = _mm256_fmadd_ps(a1, b1, acc1);
+        let a2 = unsafe { _mm256_loadu_ps(ap.add(i + 16)) };
+        let b2 = unsafe { _mm256_loadu_ps(bp.add(i + 16)) };
+        acc2 = _mm256_fmadd_ps(a2, b2, acc2);
+        let a3 = unsafe { _mm256_loadu_ps(ap.add(i + 24)) };
+        let b3 = unsafe { _mm256_loadu_ps(bp.add(i + 24)) };
+        acc3 = _mm256_fmadd_ps(a3, b3, acc3);
+        i += 32;
+    }
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    while i + 8 <= n {
+        let av = unsafe { _mm256_loadu_ps(ap.add(i)) };
+        let bv = unsafe { _mm256_loadu_ps(bp.add(i)) };
+        acc0 = _mm256_fmadd_ps(av, bv, acc0);
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(acc0, 1);
+    let lo = _mm256_castps256_ps128(acc0);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    let mut sum = _mm_cvtss_f32(s1);
+    while i < n {
+        sum += unsafe { *ap.add(i) * *bp.add(i) };
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+static X86_SIMD_LEVEL: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+    if std::is_x86_feature_detected!("avx512f") {
+        2
+    } else if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        1
+    } else {
+        0
+    }
+});
+
 #[inline]
 pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        match *X86_SIMD_LEVEL {
+            2 => return unsafe { dot_slice_avx512(a, b) },
+            1 => return unsafe { dot_slice_avx2(a, b) },
+            _ => {}
+        }
+    }
     let mut acc = [0.0_f32; 8];
     let mut a_chunks = a.chunks_exact(8);
     let mut b_chunks = b.chunks_exact(8);
