@@ -823,6 +823,7 @@ fn profile_structured_json(text: &str) -> Option<String> {
     let mut round_num_arrays: BTreeMap<String, Vec<(f64, usize)>> = BTreeMap::new();
     let mut round_str_counts: BTreeMap<String, Vec<BTreeMap<String, usize>>> = BTreeMap::new();
     let mut round_array_occ: HashMap<String, usize> = HashMap::new();
+    let mut round_scalar_counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
 
     let mut i = 0usize;
     while i < len {
@@ -881,6 +882,49 @@ fn profile_structured_json(text: &str) -> Option<String> {
             continue;
         }
 
+        // Count repeated round-level categorical outcome fields (e.g. `"winner": "player_4"` or
+        // `"winner": 4`) across rounds.
+        if current_entity.is_none()
+            && matches!(key, "winner" | "winners" | "status" | "outcome" | "result")
+            && bytes[i] != b'['
+            && bytes[i] != b'{'
+        {
+            let v_start = i;
+            let mut k = v_start;
+            if bytes[k] == b'"' {
+                k += 1;
+                while k < len && bytes[k] != b'"' {
+                    if bytes[k] == b'\\' { k += 2; } else { k += 1; }
+                }
+                if k < len {
+                    let val = text[v_start + 1..k].trim();
+                    if !val.is_empty() && val.len() <= 32 {
+                        *round_scalar_counts
+                            .entry(key.to_string())
+                            .or_default()
+                            .entry(val.to_string())
+                            .or_insert(0) += 1;
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            } else {
+                while k < len && !matches!(bytes[k], b',' | b'}' | b']' | b'\n' | b'\r') {
+                    k += 1;
+                }
+                let val = text[v_start..k].trim();
+                if !val.is_empty() && val.len() <= 24 {
+                    *round_scalar_counts
+                        .entry(key.to_string())
+                        .or_default()
+                        .entry(val.to_string())
+                        .or_insert(0) += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+
         // Parse flat arrays of numbers or short strings: `"key": [v0, v1, ...]`.
         if bytes[i] == b'[' && key.len() <= 32 && !matches!(key, "prompt" | "messages" | "parts") {
             let arr_start = i + 1;
@@ -902,6 +946,25 @@ fn profile_structured_json(text: &str) -> Option<String> {
             if !nested && k < len && k > arr_start && k - arr_start <= 4096 {
                 let inner = &text[arr_start..k];
                 let items: Vec<&str> = inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                // Single-element or small outcome list (e.g. `"winner": [4]` or `"winner": ["player_4"]`).
+                if current_entity.is_none()
+                    && matches!(key, "winner" | "winners")
+                    && !items.is_empty()
+                    && items.len() <= 16
+                {
+                    for raw_item in &items {
+                        let clean = raw_item.trim_matches('"');
+                        if !clean.is_empty() && clean.len() <= 24 {
+                            *round_scalar_counts
+                                .entry(key.to_string())
+                                .or_default()
+                                .entry(clean.to_string())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                    i = k + 1;
+                    continue;
+                }
                 if items.len() >= 2 && items.len() <= 256 {
                     let nums: Option<Vec<f64>> = items
                         .iter()
@@ -956,13 +1019,38 @@ fn profile_structured_json(text: &str) -> Option<String> {
         }
     }
 
-    if entity_metrics.is_empty() && round_num_arrays.is_empty() && round_str_counts.is_empty() {
+    if entity_metrics.is_empty()
+        && round_num_arrays.is_empty()
+        && round_str_counts.is_empty()
+        && round_scalar_counts.is_empty()
+    {
         return None;
     }
 
     let mut out = String::from("[Structured JSON Profile]\n");
     if let Some(meta) = detect_json_meta_breadcrumb(text) {
         out.push_str(&format!("Meta: {meta}\n"));
+    }
+
+    for (metric, counts) in &round_scalar_counts {
+        let total: usize = counts.values().sum();
+        if total < 3 {
+            continue;
+        }
+        let mut ranked: Vec<(&String, usize)> = counts.iter().map(|(k, &v)| (k, v)).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let top = ranked.first().unwrap();
+        let desc: Vec<String> = ranked
+            .iter()
+            .take(12)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        out.push_str(&format!(
+            "Round-level `{metric}` counts ({total} total, highest={} ({})): {}\n",
+            top.0,
+            top.1,
+            desc.join(", ")
+        ));
     }
 
     // Emit entity-scoped totals & argmin/argmax (exact answer for per-player/per-agent totals!).
