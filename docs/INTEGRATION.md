@@ -44,3 +44,13 @@ score = dot(q, k) * scale + attn_bias[k_slot];
 ```
 
 Exact slots (`anchor`, `recalled`, `bridge`, `window`) carry `0.0f`; merged gist wells carry `mass_bias_alpha * logf(mass)`.
+
+## Production Recipe (1M–2M Context Without Decode Slowdown)
+
+These five practices are what produced the `4K → 2M` results (`103 tok/s`, flat VRAM, `78–100 ms` recall) on unmodified hybrid transformers:
+
+1. **Zero-copy decode loop:** Never pull KV from GPU per generated token. Ensure headroom before starting generation (`slot_pos + max_new_tokens < frame_ctx`), run the engine's native GPU decode loop at full speed, and call `session.push_token_batch(...)` once after the turn finishes (or when headroom runs low).
+2. **Dense contiguous frame mode (`materialize_head_dense`):** Pins `query_pos == frame.len` so engines with contiguous KV arrays receive exact relative RoPE distances (`1..W`) with zero padding slots.
+3. **Joint single-pass scratch-slot rehydration:** Before each user turn, prefill `[system_prompt]` followed by all selected chronological orbital statements (`[Day N] ...`) together in a single scratch-slot pass sharing the loaded weights (for example `std::mem::swap` of a tiny `768`-token scratch state, or Slot 1 with prefix reuse). Prefilling them jointly lets later updates attend to earlier superseded statements while amortizing the system prompt.
+4. **Hybrid architectures (DeltaNet / SSM / sliding-window):** Manage only the global full-attention layers. Leave recurrent and sliding-window layers untouched in their native O(1) state, and seal any open chunked recurrent stream before rewinding global KV positions during compaction.
+5. **Recommended frame budget:** `frame_ctx = 1,792` (`anchor_cap = 128`, `gist_cap = 384`, `recalled_cap = 384`, `bridge_cap = 96`, `window_cap = 256`, `recall_max_records = 8`) gives generous multi-fact recall capacity and ~500+ tokens of zero-copy decode headroom while staying below sparse-attention indexer thresholds (`2,048`) so global attention remains exact dense attention over every slot.

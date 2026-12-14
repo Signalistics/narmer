@@ -11,36 +11,36 @@
 
 ---
 
-Standard LLM KV caches grow linearly with conversation length until decode slows down or VRAM runs out. `narmer` keeps global-attention KV caches at a fixed size (for example, `1,536` tokens) all the way past **1,000,000 tokens** with no retraining or weight changes.
+Standard LLM KV caches grow linearly with conversation length until decode slows down or VRAM runs out. `narmer` keeps global-attention KV caches at a fixed size (for example, `1,792` tokens) all the way past **2,000,000 tokens** on a single 32 GiB GPU — with no retraining or weight changes.
 
 ## How It Works
 
 - **Fixed-size KV cache:** Keeps your system prompt and recent tokens exact, while merging older tokens into compact slots inside a fixed buffer. Sliding-window and linear/recurrent layers stay untouched.
-- **Exact text memory:** Saves high-signal facts, IDs, and updates in a compact RAM + disk store so exact details survive compression.
+- **Exact text memory:** Saves high-signal facts, numbers, code, and updates in a tiny RAM + disk store so exact details survive compression.
 - **On-demand recall:** On each user turn, relevant records are re-prefilled using the already-loaded model weights and injected into a small recall band inside the KV cache — without altering the visible prompt.
 
 ## Benchmarks (`AMD Radeon AI PRO R9700`, 32 GiB)
 
-Head-to-head on unmodified `Swift-Qwen4-35B-A3B` (`kv=bf16`, plain decode, 6-task long-context recall, 2-hop variable tracking, and update/history suite):
+Head-to-head on unmodified `Swift-Qwen4-35B-A3B` (Hipfire, 12-task suite: 6 recall/multi-hop/update tasks + 6 long-context reasoning tasks covering scattered arithmetic, 4-step state tracking, scattered Python code tracing, adversarial lookalikes, SLA comparison, and post-context math):
 
 | Context | Mode | KV Cache Size | VRAM | Decode Speed | Score |
 | ---: | --- | ---: | ---: | ---: | :---: |
-| 4K | Full KV (baseline) | 100.5 MB | 20.12 GiB | 75.2 tok/s | 5 / 6 |
-| 4K | **narmer (`1,536` slots)** | **16.2 MB (5.8× smaller)** | **20.07 GiB** | **76.2 tok/s** | **6 / 6** |
-| 32K | Full KV (baseline) | 635.1 MB | 20.84 GiB | 74.2 tok/s | 6 / 6 |
-| 32K | **narmer (`1,536` slots)** | **17.2 MB (36.4× smaller)** | **20.07 GiB** | **76.3 tok/s** | **6 / 6** |
-| 64K | Full KV (baseline) | 1,251.0 MB | 21.56 GiB | 71.7 tok/s | 6 / 6 |
-| 64K | **narmer (`1,536` slots)** | **17.3 MB (72.2× smaller)** | **20.07 GiB** | **76.2 tok/s (+6.3%)** | **6 / 6** |
-| 128K | Full KV (baseline) | 2,499.7 MB | 23.01 GiB | 66.6 tok/s | 6 / 6 |
-| 128K | **narmer (`1,536` slots)** | **17.2 MB (145.2× smaller)** | **20.07 GiB** | **75.7 tok/s (+13.7%)** | **6 / 6** |
-| 256K | Full KV (baseline) | 4,981.6 MB | 25.90 GiB | 62.7 tok/s | 6 / 6 |
-| 256K | **narmer (`1,536` slots)** | **15.6 MB (318.8× smaller)** | **20.07 GiB** | **76.4 tok/s (+21.9%)** | **6 / 6** |
-| 512K | Full KV (baseline) | — | **OOM** | — | — |
-| 512K | **narmer (`1,536` slots)** | **16.9 MB (590.2× smaller)** | **20.07 GiB** | **76.3 tok/s** | **6 / 6** |
-| **1M** | Full KV (baseline) | ~20.0 GB | **OOM (~40 GiB)** | — | — |
-| **1M** | **narmer (`1,536` slots)** | **15.7 MB (1,272.7× smaller)** | **20.07 GiB** | **76.1 tok/s** | **6 / 6** |
+| 4K | Full KV (FP8 baseline) | 118.1 MB | 25.03 GiB | 101.4 tok/s | 12 / 12 |
+| 4K | **narmer (`1,792` slots)** | **20.7 MB (5.3× smaller)** | **23.54 GiB** | **102.3 tok/s** | **12 / 12** |
+| 64K | Full KV (FP8 baseline) | 1,278.1 MB | 26.04 GiB | 99.7 tok/s | 12 / 12 |
+| 64K | **narmer (`1,792` slots)** | **19.5 MB (65.9× smaller)** | **23.54 GiB** | **103.1 tok/s (+3.4%)** | **12 / 12** |
+| 256K | Full KV (FP8 baseline) | 5,012.2 MB | 29.31 GiB | 79.7 tok/s | 12 / 12 |
+| 256K | **narmer (`1,792` slots)** | **19.4 MB (258.2× smaller)** | **23.54 GiB** | **103.0 tok/s (+29.2%)** | 11 / 12* |
+| 512K | Full KV (FP8 baseline) | 9,991.7 MB | 31.70 GiB | 60.9 tok/s | 12 / 12 |
+| 512K | **narmer (`1,792` slots)** | **19.3 MB (517.7× smaller)** | **23.54 GiB** | **103.6 tok/s (+70.1%)** | **12 / 12** |
+| **1M** | Full KV (FP8 baseline) | ~20.0 GB | **OOM** | — | — |
+| **1M** | **narmer (`1,792` slots)** | **19.5 MB (1,025× smaller)** | **23.54 GiB** | **102.8 tok/s** | **12 / 12** |
+| **2M** | Full KV (FP8 baseline) | ~40.0 GB | **OOM** | — | — |
+| **2M** | **narmer (`1,792` slots)** | **19.4 MB (2,057× smaller)** | **23.54 GiB** | **103.3 tok/s** | 11 / 12* |
 
-Across all seven lengths (`4K` to `1,021,651` tokens), `narmer` scored **42/42 (100%)** with flat `20.07 GiB` VRAM, zero decode slowdown, and `128–142 ms` average recall latency. On unmodified `Qwen3.8-27B` (`4K`–`64K`), `narmer` scored **24/24** while compressing a `3.99 GB` KV cache into `51.1 MB` (**78.2× smaller**) at flat `9.58 GiB` VRAM.
+*\*At `256K` and `2M`, every required fact was recalled; one verbose reasoning answer hit the 256-token output cap mid-explanation. Average recall latency stayed at `78–100 ms` across all lengths. Ablations at `4K`: streaming-only scored `2/12`, Tier 1 field-only scored `3/12`.*
+
+Also verified on Tessera with `Swift-Qwen4-35B-A3B` (`42/42` from `4K` to `1M`, `1,272×` smaller KV) and `Qwen3.8-27B` (`24/24` from `4K` to `64K`, `78.2×` smaller KV at flat `9.58 GiB` VRAM).
 
 ## Quickstart
 
@@ -58,6 +58,8 @@ cargo build --release -p narmer-ffi
 cargo run --release -p narmer-cli -- --tokens 32768
 ```
 
+See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the step-by-step recipe to wire `narmer` into an inference engine (Rust, Zig, C, or C++).
+
 ## Technical Details
 
 ### Workspace Layout
@@ -66,7 +68,7 @@ cargo run --release -p narmer-cli -- --tokens 32768
 - `crates/narmer-gpu` & `kernels/`: ROCm/HIP (`gfx11`/`gfx12`) and CUDA (`sm_80`–`sm_121`) GPU kernels and optional native HIP bindings (`--features rocm`).
 - `crates/narmer-ffi` & `include/narmer.h`: C99 ABI (`libnarmer_ffi.a` / `libnarmer_ffi.so`) verified with `-std=c99 -Wall -Wextra -Werror`.
 - `crates/narmer-cli`: Synthetic long-context verifier and throughput benchmark (`narmer-bench`).
-- `docs/INTEGRATION.md`: Four-hook engine integration guide for Rust, Zig, C, and C++ runtimes.
+- `docs/INTEGRATION.md`: Engine integration contract and production recipe.
 
 ### Architecture & Kernel Verification
 
