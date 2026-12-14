@@ -396,20 +396,83 @@ pub fn select_for_recall_multi_query(
     // Stage 5: Pack up to `recall_max_records` and `recalled_cap` estimated tokens.
     // Use max(char/3, word*4/3) + chat-wrapper overhead so dense code/JSON/table chunks
     // never underestimate BPE length and get truncated downstream after chronological sorting.
+    // When resident embeddings are present and `recall_mmr_lambda < 1.0`, apply Maximal Marginal
+    // Relevance (MMR) after locking in Rank #1 so near-duplicate overlapping chunks yield slots
+    // to distinct evidence from other parts of the document.
+    let job_est_tokens = |stmt: &str| -> usize {
+        let char_toks = stmt.len().div_ceil(3);
+        let word_toks = stmt.split_whitespace().count() * 4 / 3;
+        char_toks.max(word_toks).saturating_add(16)
+    };
+
+    let use_mmr = hybrid_active && cfg.recall_mmr_lambda < 0.999 && ranked.len() > 1;
     let mut selected = Vec::new();
     let mut est_tokens = 0usize;
-    for job in ranked {
-        if selected.len() >= cfg.recall_max_records {
-            break;
+
+    if !use_mmr {
+        for job in ranked {
+            if selected.len() >= cfg.recall_max_records {
+                break;
+            }
+            let job_tokens = job_est_tokens(&job.statement);
+            if est_tokens + job_tokens > cfg.recalled_cap && !selected.is_empty() {
+                continue;
+            }
+            est_tokens += job_tokens;
+            selected.push(job);
         }
-        let char_toks = job.statement.len().div_ceil(3);
-        let word_toks = job.statement.split_whitespace().count() * 4 / 3;
-        let job_tokens = char_toks.max(word_toks).saturating_add(16);
-        if est_tokens + job_tokens > cfg.recalled_cap && !selected.is_empty() {
-            continue;
+    } else {
+        let top_score = ranked[0].score.max(1e-6);
+        let lambda = cfg.recall_mmr_lambda.clamp(0.05, 1.0);
+        let mut used = vec![false; ranked.len()];
+        let mut selected_embs: Vec<&[f32]> = Vec::with_capacity(cfg.recall_max_records);
+
+        // Always lock in Rank #1 first.
+        let first_toks = job_est_tokens(&ranked[0].statement);
+        used[0] = true;
+        est_tokens += first_toks;
+        if let Some(emb) = store.embedding(ranked[0].record_id) {
+            selected_embs.push(emb);
         }
-        est_tokens += job_tokens;
-        selected.push(job);
+        selected.push(ranked[0].clone());
+
+        while selected.len() < cfg.recall_max_records {
+            let mut best_idx: Option<usize> = None;
+            let mut best_mmr = f32::NEG_INFINITY;
+            for (idx, job) in ranked.iter().enumerate() {
+                if used[idx] {
+                    continue;
+                }
+                let jt = job_est_tokens(&job.statement);
+                if est_tokens + jt > cfg.recalled_cap {
+                    continue;
+                }
+                let rel = (job.score / top_score).clamp(0.0, 1.0);
+                let max_sim = if let Some(cand_emb) = store.embedding(job.record_id) {
+                    selected_embs
+                        .iter()
+                        .filter(|se| se.len() == cand_emb.len())
+                        .map(|se| dot_slice(cand_emb, se).clamp(0.0, 1.0))
+                        .fold(0.0_f32, f32::max)
+                } else {
+                    0.0
+                };
+                let mmr = lambda * rel - (1.0 - lambda) * max_sim;
+                if mmr > best_mmr {
+                    best_mmr = mmr;
+                    best_idx = Some(idx);
+                }
+            }
+            let Some(pick) = best_idx else {
+                break;
+            };
+            used[pick] = true;
+            est_tokens += job_est_tokens(&ranked[pick].statement);
+            if let Some(emb) = store.embedding(ranked[pick].record_id) {
+                selected_embs.push(emb);
+            }
+            selected.push(ranked[pick].clone());
+        }
     }
 
     // Present recalled blocks in chronological true_pos order so superseded -> current reads naturally.

@@ -159,6 +159,9 @@ pub struct NarmerConfig {
     pub recall_semantic_weight: f32,
     /// Minimum L2-normalized cosine similarity for a semantic candidate to enter hybrid recall.
     pub recall_min_semantic_cosine: f32,
+    /// Maximal Marginal Relevance (MMR) diversity trade-off in `(0, 1]` when dense embeddings
+    /// are available (`1.0` = pure relevance, `< 1.0` penalizes near-duplicate overlapping chunks).
+    pub recall_mmr_lambda: f32,
     /// When true, bypass the surprisal/entity write gate and index every non-empty statement.
     pub orbital_store_all: bool,
 }
@@ -209,6 +212,7 @@ impl Default for NarmerConfig {
             recall_lexical_weight: 1.0,
             recall_semantic_weight: 1.2,
             recall_min_semantic_cosine: 0.22,
+            recall_mmr_lambda: 0.78,
             orbital_store_all: false,
         }
     }
@@ -306,6 +310,12 @@ impl NarmerConfig {
         }
         if !self.recall_min_semantic_cosine.is_finite() {
             return Err(ConfigError::InvalidWeight("recall_min_semantic_cosine"));
+        }
+        if !self.recall_mmr_lambda.is_finite()
+            || self.recall_mmr_lambda <= 0.0
+            || self.recall_mmr_lambda > 1.0
+        {
+            return Err(ConfigError::InvalidWeight("recall_mmr_lambda"));
         }
         if self.rope_theta <= 0.0 {
             return Err(ConfigError::InvalidWeight("rope_theta"));
