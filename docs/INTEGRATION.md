@@ -45,7 +45,7 @@ Inside the global-attention score accumulation loop (`q · k * scale`), add the 
 score = dot(q, k) * scale + attn_bias[k_slot];
 ```
 
-Exact slots (`anchor`, `recalled`, `bridge`, `window`) carry `0.0f`; merged gist wells carry `mass_bias_alpha * logf(mass)`.
+Exact slots (`anchor`, `recalled`, `bridge`, `window`) carry `0.0f`; merged gist wells carry `fminf(mass_bias_alpha * logf(mass), mass_bias_max)`.
 
 ## Production Recipe (1M–4M Context Without Decode Slowdown)
 
@@ -66,3 +66,49 @@ These practices produced the `64K → 4M` results (flat VRAM, `277–290 tok/s` 
 - **Indexing:** Call `NarmerSession::commit_user_turn_memory_with_embedder` (single batched callback per turn) or `NarmerSession::commit_passage` (for pre-chunked newline-preserving document passages) to attach optional dense vectors alongside each orbital record. Vectors are L2-normalized and stored resident in `OrbitalStore`.
 - **Single- and multi-query recall:** Call `NarmerSession::begin_user_turn_with_embedding` for standard turns, or `NarmerSession::begin_user_turn_with_embeddings` / `narmer_core::orbital::select_for_recall_multi_query` to fuse weighted dense sub-queries (for example, question + multiple-choice options) alongside lexical BM25 and gentle top-2 adjacent-passage continuity. When no embeddings are present, recall falls back transparently to pure lexical BM25 + entity graph scoring.
 - **Configuration:** Tune fusion behavior on `NarmerConfig` via `recall_rrf_k`, `recall_lexical_weight`, `recall_semantic_weight`, `recall_min_semantic_cosine`, and `orbital_store_all`.
+
+## Zero-Copy GPU-to-GPU Integration (`AnyZeroCopyField`)
+
+Engines running native `FP32`, `BF16`, or `FP16` KV caches on ROCm/HIP or CUDA can avoid host KV copies and `#[cfg]` backend branching by using `AnyZeroCopyField` (or `Box<dyn ZeroCopyField>`):
+
+```rust
+use narmer_gpu::{
+    AnyZeroCopyField, GpuDeviceKind, KvCacheLayout, KvCacheView, KvDtype, ZeroCopyField,
+    ZeroCopyStep,
+};
+
+let mut field = AnyZeroCopyField::new(cfg, GpuDeviceKind::Auto)?;
+let layout = KvCacheLayout::interleaved(num_kv_heads, head_dim, KvDtype::Bf16);
+let kv = KvCacheView::new(&layer_k_ptrs, &layer_v_ptrs, layout)
+    .with_attn_bias(attn_bias_dev_ptr, max_slots);
+
+// One async cycle on the engine's stream (0 bytes of K/V across PCIe):
+// ingest evicted slots -> compact in VRAM -> shift window -> materialize gist wells.
+let (merges, active_wells) = unsafe {
+    field.step_on_stream(
+        &kv,
+        &ZeroCopyStep {
+            evict_slot_start: 512,
+            evict_count: 96,
+            evict_stored_pos_start: 512.0,
+            evict_true_pos_start: 512,
+            gist_dst_slot: 128,
+            gist_dst_pos_start: 128.0,
+            window_src_slot: 608,
+            window_dst_slot: 512,
+            window_count: 256,
+            window_delta_pos: -96.0,
+            focus_topic: None,
+        },
+        stream,
+    )?
+};
+```
+
+Engines using head-major KV caches (`[num_kv_heads, max_slots, head_dim]`) construct `KvCacheLayout::head_major(max_slots, head_dim, dtype)`. Custom KV cache structs can implement `AsKvCacheView` once to pass `&engine_kv.as_kv_cache_view()`. See `crates/narmer-gpu/examples/zero_copy_bench.rs` for a complete runnable example.
+
+## Cold Session Checkpoints & Conversational Memory
+
+- **Save & restore (`NMS1`):** `session.save_checkpoint(path)` and `NarmerSession::load_checkpoint(path, orbital_path)` (C99 ABI: `narmer_session_save_checkpoint` / `narmer_session_load_checkpoint`) serialize and cold-restore the full Tier 1 KV field, Tier 2 orbital index and embeddings, frequency sketch, and turn metadata.
+- **Role attribution & follow-up recall:** Record assistant and tool outputs alongside user turns via `commit_assistant_turn_memory` / `commit_tool_output_memory` (C99 ABI: `narmer_session_commit_turn_memory_with_role`). Short referential follow-ups automatically borrow recent entity/content context during recall, and `narmer_core::format_rehydrate_block(&jobs)` formats selected records chronologically with `[Day N | Role]` and `[SUPERSEDED]` headers.
+- **Rehydrated KV LRU cache:** Set `NarmerConfig::rehydrate_kv_cache_cap` to cache per-record rehydrated KV tensors across consecutive turns and skip redundant scratch-slot prefill.
