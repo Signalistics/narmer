@@ -49,6 +49,13 @@ typedef enum NmSlotKind {
     NM_SLOT_WINDOW = 4,
 } NmSlotKind;
 
+typedef enum NmRecordRole {
+    NM_ROLE_USER = 0,
+    NM_ROLE_ASSISTANT = 1,
+    NM_ROLE_TOOL = 2,
+    NM_ROLE_DOCUMENT = 3,
+} NmRecordRole;
+
 typedef struct NmSession NmSession;
 
 typedef struct NmConfig {
@@ -73,6 +80,7 @@ typedef struct NmConfig {
     float lambda_topic;
     float lambda_focus;
     float mass_bias_alpha;
+    float mass_bias_max;
     float read_ema_decay;
     float sharpness_mass_ratio;
     float monopoly_ema_threshold;
@@ -91,8 +99,18 @@ typedef struct NmConfig {
     size_t long_doc_min_tokens;
     size_t freq_sketch_capacity;
 
+    float recall_rrf_k;
+    float recall_lexical_weight;
+    float recall_semantic_weight;
+    float recall_min_semantic_cosine;
+    float recall_mmr_lambda;
+    bool orbital_store_all;
+    size_t recall_context_turns;
+    size_t recall_kv_cache_cap;
+
     uint32_t gist_residency;
     uint32_t orbital_residency;
+    bool gist_spill_bf16;
 } NmConfig;
 
 typedef struct NmFrameMeta {
@@ -123,10 +141,18 @@ typedef struct NmStats {
     size_t orbital_hot_payload_bytes;
     uint64_t orbital_disk_bytes;
     size_t orbital_records;
+    uint64_t orbital_evicted_records;
     uint64_t total_merges;
     size_t last_recalled_records;
     size_t last_recalled_tokens;
+    uint64_t rehydrate_cache_hits;
 } NmStats;
+
+typedef int32_t (*NmChunkCallback)(
+    void* user_ctx,
+    const char* chunk_utf8,
+    size_t chunk_len
+);
 
 typedef int32_t (*NmEmitTokenFn)(
     void* emitter_ctx,
@@ -154,6 +180,14 @@ NmStatus nm_session_create(
     NmSession** out
 );
 
+NmStatus nm_session_create_with_inv_freq(
+    const NmConfig* cfg,
+    const float* custom_inv_freq,
+    size_t custom_inv_freq_len,
+    const char* spill_path_utf8,
+    NmSession** out
+);
+
 void nm_session_destroy(NmSession* session);
 
 NmStatus nm_session_register_sinks(
@@ -177,6 +211,15 @@ NmStatus nm_session_push_token(
     uint32_t token_id
 );
 
+NmStatus nm_session_push_token_batch_planar(
+    NmSession* session,
+    const float* const* layer_ks,
+    const float* const* layer_vs,
+    const float* stored_positions,
+    const uint32_t* token_ids,
+    size_t count
+);
+
 NmStatus nm_session_flush_bridges(NmSession* session);
 
 NmStatus nm_session_begin_turn(
@@ -187,6 +230,18 @@ NmStatus nm_session_begin_turn(
     NmTurnPrep* out
 );
 
+NmStatus nm_session_begin_turn_with_embedding(
+    NmSession* session,
+    const char* user_text_utf8,
+    const float* query_embedding,
+    size_t embedding_dim,
+    NmRehydrateCallback cb,
+    void* user_ctx,
+    NmTurnPrep* out
+);
+
+NmStatus nm_session_clear_rehydrate_cache(NmSession* session);
+
 NmStatus nm_session_commit_turn_memory(
     NmSession* session,
     const char* turn_text_utf8,
@@ -196,6 +251,39 @@ NmStatus nm_session_commit_turn_memory(
     size_t surprisal_len,
     bool emit_freq_summary,
     size_t* out_stored
+);
+
+NmStatus nm_session_commit_turn_memory_with_role(
+    NmSession* session,
+    const char* turn_text_utf8,
+    uint32_t role,
+    uint64_t turn_start_true_pos,
+    int32_t timestamp_day,
+    const float* surprisals,
+    size_t surprisal_len,
+    bool emit_freq_summary,
+    size_t* out_stored
+);
+
+NmStatus nm_session_commit_passage(
+    NmSession* session,
+    const char* text_utf8,
+    const char* prev_span_utf8,
+    uint64_t true_pos,
+    int32_t timestamp_day,
+    const float* embedding,
+    size_t embedding_dim,
+    uint64_t* out_record_id
+);
+
+NmStatus nm_session_commit_summary(
+    NmSession* session,
+    const char* text_utf8,
+    uint64_t true_pos,
+    int32_t timestamp_day,
+    const float* embedding,
+    size_t embedding_dim,
+    uint64_t* out_record_id
 );
 
 NmStatus nm_session_materialize_head(
@@ -210,6 +298,14 @@ NmStatus nm_session_materialize_head(
     NmFrameMeta* out_meta
 );
 
+NmStatus nm_session_materialize_layers_dense_interleaved(
+    const NmSession* session,
+    float* const* out_layer_ks,
+    float* const* out_layer_vs,
+    size_t max_slots,
+    size_t* out_slots
+);
+
 NmStatus nm_session_record_attention_mass(
     NmSession* session,
     size_t layer,
@@ -220,6 +316,34 @@ NmStatus nm_session_record_attention_mass(
 
 NmStatus nm_session_spill_gist(NmSession* session, uint64_t* out_bytes);
 NmStatus nm_session_ensure_gist_resident(NmSession* session);
+
+NmStatus nm_session_save_checkpoint(
+    NmSession* session,
+    const char* path_utf8,
+    uint64_t* out_bytes
+);
+
+NmStatus nm_session_load_checkpoint(
+    const char* path_utf8,
+    const NmConfig* cfg,
+    const char* spill_path_utf8,
+    NmSession** out
+);
+
+NmStatus nm_chunk_document_with_breadcrumbs(
+    const char* text_utf8,
+    size_t max_chars,
+    size_t overlap_chars,
+    NmChunkCallback cb,
+    void* user_ctx
+);
+
+NmStatus nm_profile_structured_document(
+    const char* text_utf8,
+    char* out_buf,
+    size_t out_buf_cap,
+    size_t* out_len
+);
 
 NmStatus nm_session_stats(const NmSession* session, NmStats* out);
 

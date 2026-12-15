@@ -35,19 +35,68 @@ const STOPWORDS: &[&str] = &[
     "you", "your",
 ];
 
+/// Common abbreviations that end with `.` and should not trigger a sentence break.
+const ABBREVIATIONS: &[&str] = &[
+    "dr", "e.g", "eg", "etc", "fig", "i.e", "ie", "inc", "jr", "ltd", "mr", "mrs", "ms", "no",
+    "prof", "sr", "st", "vs",
+];
+
+/// Temporal/conversational lead-in words excluded from heuristic subject keys so unrelated
+/// statements sharing a casual prefix do not falsely supersede one another.
+const SUBJECT_LEAD_STOP: &[&str] = &[
+    "actually", "also", "always", "checked", "currently", "earlier", "finally", "however",
+    "later", "maybe", "mentioned", "never", "note", "noted", "please", "really", "recently",
+    "remember", "routine", "said", "still", "today", "told", "tomorrow", "update", "updated",
+    "yesterday",
+];
+
 /// Splits a message into statement units while preserving each unit's preceding context span.
+///
+/// Fenced code blocks (` ``` ... ``` `) are kept intact as atomic units, and common abbreviations
+/// (`e.g.`, `Dr.`, `vs.`) and decimal numbers (`3.14`) do not prematurely terminate sentences.
 pub fn split_statements(text: &str, prev_span_max_chars: usize) -> Vec<StatementUnit> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let bytes = text.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
+    let mut in_fence = false;
 
     while i < bytes.len() {
+        // Detect fenced code block delimiters (``` at start of line, optionally indented).
+        if (i == 0 || bytes[i - 1] == b'\n') && is_fence_line(bytes, i) {
+            let line_end = find_line_end(bytes, i);
+            if !in_fence {
+                push_trimmed_span(text, start, i, &mut spans);
+                start = i;
+                in_fence = true;
+            } else {
+                push_trimmed_span(text, start, line_end, &mut spans);
+                start = if line_end < bytes.len() && bytes[line_end] == b'\n' {
+                    line_end + 1
+                } else {
+                    line_end
+                };
+                in_fence = false;
+            }
+            i = if line_end < bytes.len() && bytes[line_end] == b'\n' {
+                line_end + 1
+            } else {
+                line_end
+            };
+            continue;
+        }
+
+        if in_fence {
+            i += 1;
+            continue;
+        }
+
         let b = bytes[i];
         let is_break = b == b'\n'
             || ((b == b'.' || b == b'!' || b == b'?')
                 && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
-                && !is_decimal_dot(bytes, i));
+                && !is_decimal_dot(bytes, i)
+                && !(b == b'.' && is_abbreviation_dot(text, i)));
         if is_break {
             let end = if b == b'\n' { i } else { i + 1 };
             push_trimmed_span(text, start, end, &mut spans);
@@ -78,6 +127,42 @@ pub fn split_statements(text: &str, prev_span_max_chars: usize) -> Vec<Statement
         });
     }
     units
+}
+
+fn is_fence_line(bytes: &[u8], line_start: usize) -> bool {
+    let mut k = line_start;
+    while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+        k += 1;
+    }
+    k + 2 < bytes.len() && bytes[k] == b'`' && bytes[k + 1] == b'`' && bytes[k + 2] == b'`'
+}
+
+fn find_line_end(bytes: &[u8], mut k: usize) -> usize {
+    while k < bytes.len() && bytes[k] != b'\n' {
+        k += 1;
+    }
+    k
+}
+
+fn is_abbreviation_dot(text: &str, dot_idx: usize) -> bool {
+    let bytes = text.as_bytes();
+    if dot_idx == 0 {
+        return false;
+    }
+    let mut start = dot_idx;
+    while start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'.')
+    {
+        start -= 1;
+    }
+    let tok = text[start..dot_idx].trim_matches('.').to_ascii_lowercase();
+    if tok.is_empty() {
+        return false;
+    }
+    if tok.len() == 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
+        return true;
+    }
+    ABBREVIATIONS.binary_search(&tok.as_str()).is_ok()
 }
 
 fn is_decimal_dot(bytes: &[u8], i: usize) -> bool {
@@ -180,9 +265,14 @@ pub(crate) fn extract_entities_and_cues(stmt: &str) -> (Vec<String>, Option<Stri
     }
 
     // Build a normalized subject key for update/supersede linking:
-    // 1. If there is a `:` or `=` delimiter, take the normalized left-hand content words.
-    // 2. Otherwise combine the top 2 content nouns/entities when factual cues are present.
-    let subject_key = if let Some((lhs, _)) = stmt.split_once('=').or_else(|| stmt.split_once(':')) {
+    // 1. Fenced code blocks never auto-supersede conversational facts.
+    // 2. If there is a `:` or `=` delimiter (outside code), take the normalized left-hand words.
+    // 3. Otherwise require salient domain/entity words (skipping temporal/conversational lead-ins)
+    //    so unrelated sentences sharing a casual prefix do not falsely retire one another.
+    let is_code_block = stmt.starts_with("```");
+    let subject_key = if is_code_block {
+        None
+    } else if let Some((lhs, _)) = stmt.split_once('=').or_else(|| stmt.split_once(':')) {
         let lhs_words = extract_content_words(lhs);
         if !lhs_words.is_empty() && lhs_words.len() <= 5 {
             Some(lhs_words.join(" "))
@@ -191,13 +281,22 @@ pub(crate) fn extract_entities_and_cues(stmt: &str) -> (Vec<String>, Option<Stri
         }
     } else if has_factual_cue {
         let words = extract_content_words(stmt);
-        let key_words: Vec<&str> = words
-            .iter()
-            .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
-            .take(3)
-            .map(String::as_str)
-            .collect();
-        if key_words.len() >= 2 {
+        let mut key_words: Vec<&str> = Vec::with_capacity(3);
+        for w in &words {
+            if w.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if SUBJECT_LEAD_STOP.binary_search(&w.as_str()).is_ok() {
+                continue;
+            }
+            if !key_words.contains(&w.as_str()) {
+                key_words.push(w.as_str());
+            }
+            if key_words.len() == 3 {
+                break;
+            }
+        }
+        if key_words.len() >= 2 && (!entities.is_empty() || key_words.len() >= 3) {
             Some(key_words.join(" "))
         } else {
             None
@@ -260,15 +359,36 @@ pub fn is_followup_only(query: &str) -> bool {
     }
     if words.len() <= 2 {
         let generic = [
-            "continue", "more", "explain", "elaborate", "details", "example", "examples",
-            "thanks", "thank", "okay", "sure", "yes", "yeah", "nope", "great", "cool",
-            "interesting", "summary", "summarize", "history",
+            "ahead", "continue", "cool", "details", "elaborate", "example", "examples", "explain",
+            "go", "great", "history", "interesting", "more", "nope", "ok", "okay", "please",
+            "proceed", "summarize", "summary", "sure", "tell", "thank", "thanks", "yeah", "yes",
         ];
         if words.iter().all(|w| generic.contains(&w.as_str())) {
             return true;
         }
     }
     false
+}
+
+/// Returns `true` when `query` looks like a referential/anaphoric or low-cue follow-up question
+/// that benefits from blending high-IDF terms from the previous 1–2 user turns.
+pub fn needs_context_enrichment(query: &str) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_followup_only(&lower) {
+        return false;
+    }
+    let padded = format!(" {lower} ");
+    for cue in [
+        " that ", " those ", " it ", " them ", " instead", " compare ", " earlier", " previous",
+        " other one", " second one", " first one", " same ", " above", " before", " what about",
+        " how about", " why did ", " which one",
+    ] {
+        if padded.contains(cue) {
+            return true;
+        }
+    }
+    let words = extract_content_words(&lower);
+    lower.ends_with('?') && words.len() <= 3
 }
 
 /// Splits a long single-message document into `(body, tail_question)` (§3.5).

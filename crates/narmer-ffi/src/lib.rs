@@ -9,9 +9,10 @@ use std::path::Path;
 use std::slice;
 
 use narmer_core::{
-    NarmerConfig, NarmerSession, OperatingMode, RehydrateJob, RehydratedToken, Rehydrator,
-    ResidencyTier, RopeLayout,
+    NarmerConfig, NarmerSession, OperatingMode, RecordRole, RehydrateJob, RehydratedToken,
+    Rehydrator, ResidencyTier, RopeLayout,
 };
+use narmer_core::orbital::{chunk_document_with_breadcrumbs, profile_structured_document};
 
 /// Status codes returned by all `nm_*` C API functions.
 #[repr(i32)]
@@ -56,6 +57,7 @@ pub struct NmConfig {
     pub lambda_topic: f32,
     pub lambda_focus: f32,
     pub mass_bias_alpha: f32,
+    pub mass_bias_max: f32,
     pub read_ema_decay: f32,
     pub sharpness_mass_ratio: f32,
     pub monopoly_ema_threshold: f32,
@@ -74,8 +76,18 @@ pub struct NmConfig {
     pub long_doc_min_tokens: usize,
     pub freq_sketch_capacity: usize,
 
+    pub recall_rrf_k: f32,
+    pub recall_lexical_weight: f32,
+    pub recall_semantic_weight: f32,
+    pub recall_min_semantic_cosine: f32,
+    pub recall_mmr_lambda: f32,
+    pub orbital_store_all: bool,
+    pub recall_context_turns: usize,
+    pub recall_kv_cache_cap: usize,
+
     pub gist_residency: u32,
     pub orbital_residency: u32,
+    pub gist_spill_bf16: bool,
 }
 
 impl From<&NarmerConfig> for NmConfig {
@@ -100,6 +112,7 @@ impl From<&NarmerConfig> for NmConfig {
             lambda_topic: c.lambda_topic,
             lambda_focus: c.lambda_focus,
             mass_bias_alpha: c.mass_bias_alpha,
+            mass_bias_max: c.mass_bias_max,
             read_ema_decay: c.read_ema_decay,
             sharpness_mass_ratio: c.sharpness_mass_ratio,
             monopoly_ema_threshold: c.monopoly_ema_threshold,
@@ -115,8 +128,17 @@ impl From<&NarmerConfig> for NmConfig {
             recall_max_records: c.recall_max_records,
             long_doc_min_tokens: c.long_doc_min_tokens,
             freq_sketch_capacity: c.freq_sketch_capacity,
+            recall_rrf_k: c.recall_rrf_k,
+            recall_lexical_weight: c.recall_lexical_weight,
+            recall_semantic_weight: c.recall_semantic_weight,
+            recall_min_semantic_cosine: c.recall_min_semantic_cosine,
+            recall_mmr_lambda: c.recall_mmr_lambda,
+            orbital_store_all: c.orbital_store_all,
+            recall_context_turns: c.recall_context_turns,
+            recall_kv_cache_cap: c.recall_kv_cache_cap,
             gist_residency: c.gist_residency as u32,
             orbital_residency: c.orbital_residency as u32,
+            gist_spill_bf16: c.gist_spill_bf16,
         }
     }
 }
@@ -170,6 +192,7 @@ impl TryFrom<&NmConfig> for NarmerConfig {
             lambda_topic: c.lambda_topic,
             lambda_focus: c.lambda_focus,
             mass_bias_alpha: c.mass_bias_alpha,
+            mass_bias_max: c.mass_bias_max,
             read_ema_decay: c.read_ema_decay,
             sharpness_mass_ratio: c.sharpness_mass_ratio,
             monopoly_ema_threshold: c.monopoly_ema_threshold,
@@ -185,8 +208,17 @@ impl TryFrom<&NmConfig> for NarmerConfig {
             recall_max_records: c.recall_max_records,
             long_doc_min_tokens: c.long_doc_min_tokens,
             freq_sketch_capacity: c.freq_sketch_capacity,
+            recall_rrf_k: c.recall_rrf_k,
+            recall_lexical_weight: c.recall_lexical_weight,
+            recall_semantic_weight: c.recall_semantic_weight,
+            recall_min_semantic_cosine: c.recall_min_semantic_cosine,
+            recall_mmr_lambda: c.recall_mmr_lambda,
+            orbital_store_all: c.orbital_store_all,
+            recall_context_turns: c.recall_context_turns,
+            recall_kv_cache_cap: c.recall_kv_cache_cap,
             gist_residency,
             orbital_residency,
+            gist_spill_bf16: c.gist_spill_bf16,
             ..Self::default()
         })
     }
@@ -229,10 +261,19 @@ pub struct NmStats {
     pub orbital_hot_payload_bytes: usize,
     pub orbital_disk_bytes: u64,
     pub orbital_records: usize,
+    pub orbital_evicted_records: u64,
     pub total_merges: u64,
     pub last_recalled_records: usize,
     pub last_recalled_tokens: usize,
+    pub rehydrate_cache_hits: u64,
 }
+
+/// Callback invoked for each breadcrumb-framed chunk emitted by `nm_chunk_document_with_breadcrumbs`.
+pub type NmChunkCallback = extern "C" fn(
+    user_ctx: *mut c_void,
+    chunk_utf8: *const c_char,
+    chunk_len: usize,
+) -> i32;
 
 /// Token emission callback invoked by a C rehydrator to push one rehydrated token into the session.
 pub type NmEmitTokenFn = extern "C" fn(
@@ -342,13 +383,36 @@ pub unsafe extern "C" fn nm_session_create(
     spill_path_utf8: *const c_char,
     out: *mut *mut NmSession,
 ) -> NmStatus {
-    if cfg.is_null() || out.is_null() {
+    unsafe { nm_session_create_with_inv_freq(cfg, std::ptr::null(), 0, spill_path_utf8, out) }
+}
+
+/// Creates a new `NmSession` with an optional explicit RoPE inverse-frequency table
+/// (`custom_inv_freq_len == rotary_dim / 2`, for YaRN/NTK/Gemma4 models).
+///
+/// # Safety
+/// `cfg` and `out` must be valid, aligned, non-null pointers. When `custom_inv_freq_len > 0`,
+/// `custom_inv_freq` must point to at least `custom_inv_freq_len` floats. When non-null,
+/// `spill_path_utf8` must point to a NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_create_with_inv_freq(
+    cfg: *const NmConfig,
+    custom_inv_freq: *const f32,
+    custom_inv_freq_len: usize,
+    spill_path_utf8: *const c_char,
+    out: *mut *mut NmSession,
+) -> NmStatus {
+    if cfg.is_null() || out.is_null() || (custom_inv_freq_len > 0 && custom_inv_freq.is_null()) {
         return NmStatus::ErrNull;
     }
-    let rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
+    let mut rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
         Ok(c) => c,
         Err(st) => return st,
     };
+    if custom_inv_freq_len > 0 {
+        rust_cfg.custom_inv_freq = Some(
+            unsafe { slice::from_raw_parts(custom_inv_freq, custom_inv_freq_len) }.to_vec(),
+        );
+    }
     let path_str = if spill_path_utf8.is_null() {
         None
     } else {
@@ -454,6 +518,55 @@ pub unsafe extern "C" fn nm_session_push_token(
     NmStatus::Ok
 }
 
+/// Feeds a batch of `count` tokens directly from per-layer contiguous planar buffers
+/// (`layer_ks[l]` and `layer_vs[l]` each have `count * num_kv_heads * head_dim` floats).
+///
+/// # Safety
+/// `session`, `layer_ks`, `layer_vs`, `stored_positions`, and `token_ids` must be valid non-null
+/// pointers when `count > 0`. Each `layer_ks[l]` / `layer_vs[l]` (`0 <= l < num_global_layers`)
+/// must point to `count * num_kv_heads * head_dim` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_push_token_batch_planar(
+    session: *mut NmSession,
+    layer_ks: *const *const f32,
+    layer_vs: *const *const f32,
+    stored_positions: *const f32,
+    token_ids: *const u32,
+    count: usize,
+) -> NmStatus {
+    if session.is_null() {
+        return NmStatus::ErrNull;
+    }
+    if count == 0 {
+        return NmStatus::Ok;
+    }
+    if layer_ks.is_null() || layer_vs.is_null() || stored_positions.is_null() || token_ids.is_null()
+    {
+        return NmStatus::ErrNull;
+    }
+    let s = unsafe { &mut *session };
+    let cfg = s.inner.config();
+    let num_layers = cfg.num_global_layers;
+    let elems_per_layer = count * cfg.num_kv_heads * cfg.head_dim;
+
+    let k_ptrs = unsafe { slice::from_raw_parts(layer_ks, num_layers) };
+    let v_ptrs = unsafe { slice::from_raw_parts(layer_vs, num_layers) };
+    let mut k_slices = Vec::with_capacity(num_layers);
+    let mut v_slices = Vec::with_capacity(num_layers);
+    for l in 0..num_layers {
+        if k_ptrs[l].is_null() || v_ptrs[l].is_null() {
+            return NmStatus::ErrNull;
+        }
+        k_slices.push(unsafe { slice::from_raw_parts(k_ptrs[l], elems_per_layer) });
+        v_slices.push(unsafe { slice::from_raw_parts(v_ptrs[l], elems_per_layer) });
+    }
+    let pos_slice = unsafe { slice::from_raw_parts(stored_positions, count) };
+    let tok_slice = unsafe { slice::from_raw_parts(token_ids, count) };
+    s.inner
+        .push_token_batch_planar(&k_slices, &v_slices, pos_slice, tok_slice);
+    NmStatus::Ok
+}
+
 /// Flushes pending bridge batches into gist wells across all layers and heads.
 ///
 /// # Safety
@@ -479,12 +592,49 @@ pub unsafe extern "C" fn nm_session_begin_turn(
     user_ctx: *mut c_void,
     out: *mut NmTurnPrep,
 ) -> NmStatus {
-    if session.is_null() || user_text_utf8.is_null() || out.is_null() {
+    unsafe {
+        nm_session_begin_turn_with_embedding(
+            session,
+            user_text_utf8,
+            std::ptr::null(),
+            0,
+            cb,
+            user_ctx,
+            out,
+        )
+    }
+}
+
+/// Hybrid variant of `nm_session_begin_turn` fusing an optional dense query embedding with BM25 via RRF.
+///
+/// # Safety
+/// `session` and `out` must be valid pointers, `user_text_utf8` must be a NUL-terminated UTF-8 C string,
+/// and when `embedding_dim > 0`, `query_embedding` must point to `embedding_dim` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_begin_turn_with_embedding(
+    session: *mut NmSession,
+    user_text_utf8: *const c_char,
+    query_embedding: *const f32,
+    embedding_dim: usize,
+    cb: Option<NmRehydrateCallback>,
+    user_ctx: *mut c_void,
+    out: *mut NmTurnPrep,
+) -> NmStatus {
+    if session.is_null()
+        || user_text_utf8.is_null()
+        || out.is_null()
+        || (embedding_dim > 0 && query_embedding.is_null())
+    {
         return NmStatus::ErrNull;
     }
     let text = match unsafe { CStr::from_ptr(user_text_utf8) }.to_str() {
         Ok(t) => t,
         Err(_) => return NmStatus::ErrUtf8,
+    };
+    let q_emb = if embedding_dim > 0 {
+        Some(unsafe { slice::from_raw_parts(query_embedding, embedding_dim) })
+    } else {
+        None
     };
     let s = unsafe { &mut *session };
     let kv_len = {
@@ -498,7 +648,7 @@ pub unsafe extern "C" fn nm_session_begin_turn(
         kv_len,
     });
     let reh_opt: Option<&mut dyn Rehydrator> = c_reh.as_mut().map(|r| r as &mut dyn Rehydrator);
-    match s.inner.begin_user_turn(text, reh_opt) {
+    match s.inner.begin_user_turn_with_embedding(text, q_emb, reh_opt) {
         Ok(prep) => {
             unsafe {
                 *out = NmTurnPrep {
@@ -511,6 +661,19 @@ pub unsafe extern "C" fn nm_session_begin_turn(
         }
         Err(_) => NmStatus::ErrIo,
     }
+}
+
+/// Clears the cross-turn rehydrated KV cache on `session`.
+///
+/// # Safety
+/// `session` must be a valid mutable pointer from `nm_session_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_clear_rehydrate_cache(session: *mut NmSession) -> NmStatus {
+    if session.is_null() {
+        return NmStatus::ErrNull;
+    }
+    unsafe { &mut *session }.inner.clear_rehydrate_cache();
+    NmStatus::Ok
 }
 
 /// Commits user turn statements passing surprisal/factual gates to orbital memory and enforces RAM budget.
@@ -529,9 +692,44 @@ pub unsafe extern "C" fn nm_session_commit_turn_memory(
     emit_freq_summary: bool,
     out_stored: *mut usize,
 ) -> NmStatus {
+    unsafe {
+        nm_session_commit_turn_memory_with_role(
+            session,
+            turn_text_utf8,
+            RecordRole::User as u32,
+            turn_start_true_pos,
+            timestamp_day,
+            surprisals,
+            surprisal_len,
+            emit_freq_summary,
+            out_stored,
+        )
+    }
+}
+
+/// Commits statements tagged with an explicit `role` (`NM_ROLE_*`) to orbital memory.
+///
+/// # Safety
+/// `session` must be valid, `turn_text_utf8` must be a NUL-terminated UTF-8 C string, and any non-null
+/// `surprisals` / `out_stored` pointers must be valid for `surprisal_len` floats / 1 `usize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_commit_turn_memory_with_role(
+    session: *mut NmSession,
+    turn_text_utf8: *const c_char,
+    role: u32,
+    turn_start_true_pos: u64,
+    timestamp_day: i32,
+    surprisals: *const f32,
+    surprisal_len: usize,
+    emit_freq_summary: bool,
+    out_stored: *mut usize,
+) -> NmStatus {
     if session.is_null() || turn_text_utf8.is_null() {
         return NmStatus::ErrNull;
     }
+    let Some(parsed_role) = u8::try_from(role).ok().and_then(RecordRole::from_u8) else {
+        return NmStatus::ErrConfig;
+    };
     let text = match unsafe { CStr::from_ptr(turn_text_utf8) }.to_str() {
         Ok(t) => t,
         Err(_) => return NmStatus::ErrUtf8,
@@ -542,8 +740,9 @@ pub unsafe extern "C" fn nm_session_commit_turn_memory(
     } else {
         None
     };
-    match s.inner.commit_user_turn_memory(
+    match s.inner.commit_turn_memory_with_role(
         text,
+        parsed_role,
         turn_start_true_pos,
         timestamp_day,
         nlls,
@@ -553,6 +752,106 @@ pub unsafe extern "C" fn nm_session_commit_turn_memory(
             if !out_stored.is_null() {
                 unsafe {
                     *out_stored = stored;
+                }
+            }
+            NmStatus::Ok
+        }
+        Err(_) => NmStatus::ErrIo,
+    }
+}
+
+/// Indexes one pre-chunked document passage directly into Tier 2 orbital memory with optional embedding.
+///
+/// # Safety
+/// `session` and `text_utf8` must be valid non-null pointers. `prev_span_utf8` and `out_record_id`
+/// may be null. When `embedding_dim > 0`, `embedding` must point to `embedding_dim` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_commit_passage(
+    session: *mut NmSession,
+    text_utf8: *const c_char,
+    prev_span_utf8: *const c_char,
+    true_pos: u64,
+    timestamp_day: i32,
+    embedding: *const f32,
+    embedding_dim: usize,
+    out_record_id: *mut u64,
+) -> NmStatus {
+    if session.is_null()
+        || text_utf8.is_null()
+        || (embedding_dim > 0 && embedding.is_null())
+    {
+        return NmStatus::ErrNull;
+    }
+    let text = match unsafe { CStr::from_ptr(text_utf8) }.to_str() {
+        Ok(t) => t,
+        Err(_) => return NmStatus::ErrUtf8,
+    };
+    let prev = if prev_span_utf8.is_null() {
+        ""
+    } else {
+        match unsafe { CStr::from_ptr(prev_span_utf8) }.to_str() {
+            Ok(p) => p,
+            Err(_) => return NmStatus::ErrUtf8,
+        }
+    };
+    let emb = if embedding_dim > 0 {
+        Some(unsafe { slice::from_raw_parts(embedding, embedding_dim) })
+    } else {
+        None
+    };
+    let s = unsafe { &mut *session };
+    match s
+        .inner
+        .commit_passage(text, prev, true_pos, timestamp_day, emb)
+    {
+        Ok(opt_id) => {
+            if !out_record_id.is_null() {
+                unsafe {
+                    *out_record_id = opt_id.unwrap_or(u64::MAX);
+                }
+            }
+            NmStatus::Ok
+        }
+        Err(_) => NmStatus::ErrIo,
+    }
+}
+
+/// Indexes a whole-document summary or structured-data profile (`is_summary = true`) into Tier 2.
+///
+/// # Safety
+/// `session` and `text_utf8` must be valid non-null pointers. `out_record_id` may be null.
+/// When `embedding_dim > 0`, `embedding` must point to `embedding_dim` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_commit_summary(
+    session: *mut NmSession,
+    text_utf8: *const c_char,
+    true_pos: u64,
+    timestamp_day: i32,
+    embedding: *const f32,
+    embedding_dim: usize,
+    out_record_id: *mut u64,
+) -> NmStatus {
+    if session.is_null()
+        || text_utf8.is_null()
+        || (embedding_dim > 0 && embedding.is_null())
+    {
+        return NmStatus::ErrNull;
+    }
+    let text = match unsafe { CStr::from_ptr(text_utf8) }.to_str() {
+        Ok(t) => t,
+        Err(_) => return NmStatus::ErrUtf8,
+    };
+    let emb = if embedding_dim > 0 {
+        Some(unsafe { slice::from_raw_parts(embedding, embedding_dim) })
+    } else {
+        None
+    };
+    let s = unsafe { &mut *session };
+    match s.inner.commit_summary(text, true_pos, timestamp_day, emb) {
+        Ok(opt_id) => {
+            if !out_record_id.is_null() {
+                unsafe {
+                    *out_record_id = opt_id.unwrap_or(u64::MAX);
                 }
             }
             NmStatus::Ok
@@ -631,6 +930,58 @@ pub unsafe extern "C" fn nm_session_materialize_head(
     NmStatus::Ok
 }
 
+/// Materializes dense interleaved per-layer KV frames across all global layers in parallel.
+///
+/// Each `out_layer_ks[l]` and `out_layer_vs[l]` (`0 <= l < num_global_layers`) receives
+/// `[slots * num_kv_heads * head_dim]` floats. Sets `*out_slots = slots`; returns
+/// `NM_ERR_BUFFER_TOO_SMALL` if `slots > max_slots`.
+///
+/// # Safety
+/// `session`, `out_layer_ks`, `out_layer_vs`, and `out_slots` must be valid non-null pointers.
+/// Each per-layer output buffer must have capacity for at least `max_slots * num_kv_heads * head_dim` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_materialize_layers_dense_interleaved(
+    session: *const NmSession,
+    out_layer_ks: *const *mut f32,
+    out_layer_vs: *const *mut f32,
+    max_slots: usize,
+    out_slots: *mut usize,
+) -> NmStatus {
+    if session.is_null() || out_slots.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let s = unsafe { &*session };
+    let (slots, ks, vs) = s.inner.materialize_layers_dense_interleaved();
+    unsafe {
+        *out_slots = slots;
+    }
+    if slots > max_slots {
+        return NmStatus::ErrBufferTooSmall;
+    }
+    let num_layers = ks.len();
+    if slots == 0 || num_layers == 0 {
+        return NmStatus::Ok;
+    }
+    if out_layer_ks.is_null() || out_layer_vs.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let k_ptrs = unsafe { slice::from_raw_parts(out_layer_ks, num_layers) };
+    let v_ptrs = unsafe { slice::from_raw_parts(out_layer_vs, num_layers) };
+    for l in 0..num_layers {
+        if !k_ptrs[l].is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(ks[l].as_ptr(), k_ptrs[l], ks[l].len());
+            }
+        }
+        if !v_ptrs[l].is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(vs[l].as_ptr(), v_ptrs[l], vs[l].len());
+            }
+        }
+    }
+    NmStatus::Ok
+}
+
 /// Reports per-gist-well attention weights for `(layer, kv_head)`.
 ///
 /// # Safety
@@ -700,6 +1051,159 @@ pub unsafe extern "C" fn nm_session_ensure_gist_resident(session: *mut NmSession
     }
 }
 
+/// Saves a full self-contained `NMS1` checkpoint of `session` atomically to `path_utf8`.
+///
+/// # Safety
+/// `session` and `path_utf8` must be valid non-null pointers. `out_bytes` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_save_checkpoint(
+    session: *mut NmSession,
+    path_utf8: *const c_char,
+    out_bytes: *mut u64,
+) -> NmStatus {
+    if session.is_null() || path_utf8.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let path_str = match unsafe { CStr::from_ptr(path_utf8) }.to_str() {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => return NmStatus::ErrConfig,
+        Err(_) => return NmStatus::ErrUtf8,
+    };
+    let s = unsafe { &mut *session };
+    match s.inner.save_checkpoint(Path::new(path_str)) {
+        Ok(bytes) => {
+            if !out_bytes.is_null() {
+                unsafe {
+                    *out_bytes = bytes;
+                }
+            }
+            NmStatus::Ok
+        }
+        Err(_) => NmStatus::ErrIo,
+    }
+}
+
+/// Loads a previously saved `NMS1` session checkpoint from `path_utf8`.
+///
+/// # Safety
+/// `path_utf8`, `cfg`, and `out` must be valid non-null pointers. `spill_path_utf8` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_load_checkpoint(
+    path_utf8: *const c_char,
+    cfg: *const NmConfig,
+    spill_path_utf8: *const c_char,
+    out: *mut *mut NmSession,
+) -> NmStatus {
+    if path_utf8.is_null() || cfg.is_null() || out.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let path_str = match unsafe { CStr::from_ptr(path_utf8) }.to_str() {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => return NmStatus::ErrConfig,
+        Err(_) => return NmStatus::ErrUtf8,
+    };
+    let rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
+        Ok(c) => c,
+        Err(st) => return st,
+    };
+    let spill_str = if spill_path_utf8.is_null() {
+        None
+    } else {
+        match unsafe { CStr::from_ptr(spill_path_utf8) }.to_str() {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(_) => return NmStatus::ErrUtf8,
+        }
+    };
+    match NarmerSession::load_checkpoint(Path::new(path_str), rust_cfg, spill_str.map(Path::new)) {
+        Ok(inner) => {
+            let boxed = Box::new(NmSession { inner });
+            unsafe {
+                *out = Box::into_raw(boxed);
+            }
+            NmStatus::Ok
+        }
+        Err(narmer_core::SessionInitError::Config(_)) => NmStatus::ErrConfig,
+        Err(narmer_core::SessionInitError::Io(_)) => NmStatus::ErrIo,
+    }
+}
+
+/// Splits `text_utf8` into breadcrumb-framed overlapping chunks and invokes `cb` for each chunk.
+///
+/// # Safety
+/// `text_utf8` must be a valid NUL-terminated UTF-8 C string and `cb` must be non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_chunk_document_with_breadcrumbs(
+    text_utf8: *const c_char,
+    max_chars: usize,
+    overlap_chars: usize,
+    cb: Option<NmChunkCallback>,
+    user_ctx: *mut c_void,
+) -> NmStatus {
+    if text_utf8.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let Some(callback) = cb else {
+        return NmStatus::ErrNull;
+    };
+    let text = match unsafe { CStr::from_ptr(text_utf8) }.to_str() {
+        Ok(t) => t,
+        Err(_) => return NmStatus::ErrUtf8,
+    };
+    let chunks = chunk_document_with_breadcrumbs(text, max_chars, overlap_chars);
+    for chunk in chunks {
+        let len = chunk.len();
+        let Ok(cstr) = CString::new(chunk) else {
+            return NmStatus::ErrUtf8;
+        };
+        let rc = callback(user_ctx, cstr.as_ptr(), len);
+        if rc != NmStatus::Ok as i32 {
+            return NmStatus::ErrIo;
+        }
+    }
+    NmStatus::Ok
+}
+
+/// Profiles tabular or multi-record JSON documents into a compact UTF-8 summary written into
+/// `out_buf` (NUL-terminated). Sets `*out_len` to byte length excluding NUL (`0` if unstructured).
+///
+/// # Safety
+/// `text_utf8` and `out_len` must be valid non-null pointers. When `out_buf_cap > 0`, `out_buf`
+/// must point to at least `out_buf_cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_profile_structured_document(
+    text_utf8: *const c_char,
+    out_buf: *mut c_char,
+    out_buf_cap: usize,
+    out_len: *mut usize,
+) -> NmStatus {
+    if text_utf8.is_null() || out_len.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let text = match unsafe { CStr::from_ptr(text_utf8) }.to_str() {
+        Ok(t) => t,
+        Err(_) => return NmStatus::ErrUtf8,
+    };
+    let Some(summary) = profile_structured_document(text) else {
+        unsafe {
+            *out_len = 0;
+        }
+        return NmStatus::Ok;
+    };
+    let bytes = summary.as_bytes();
+    unsafe {
+        *out_len = bytes.len();
+    }
+    if out_buf.is_null() || out_buf_cap < bytes.len() + 1 {
+        return NmStatus::ErrBufferTooSmall;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+    }
+    NmStatus::Ok
+}
+
 /// Reads current session memory footprint and counters.
 ///
 /// # Safety
@@ -724,9 +1228,11 @@ pub unsafe extern "C" fn nm_session_stats(
             orbital_hot_payload_bytes: st.orbital_hot_payload_bytes,
             orbital_disk_bytes: st.orbital_disk_bytes,
             orbital_records: st.orbital_records,
+            orbital_evicted_records: st.orbital_evicted_records,
             total_merges: st.total_merges,
             last_recalled_records: st.last_recalled_records,
             last_recalled_tokens: st.last_recalled_tokens,
+            rehydrate_cache_hits: st.rehydrate_cache_hits,
         };
     }
     NmStatus::Ok

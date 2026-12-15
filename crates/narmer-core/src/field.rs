@@ -191,6 +191,22 @@ impl HeadField {
         &self.wells
     }
 
+    pub(crate) fn anchor(&self) -> &[ExactKv] {
+        &self.anchor
+    }
+
+    pub(crate) fn bridge(&self) -> &VecDeque<WindowEntry> {
+        &self.bridge
+    }
+
+    pub(crate) fn window(&self) -> &VecDeque<WindowEntry> {
+        &self.window
+    }
+
+    pub(crate) fn codebook(&self) -> &TopicCodebook {
+        &self.codebook
+    }
+
     pub(crate) fn spill_tuple(&self) -> (&[Well], u64, u64, u64) {
         (
             &self.wells,
@@ -260,6 +276,39 @@ impl HeadField {
         }
         self.sim_cache_valid = false;
         self.row_best_valid = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_checkpoint_state(
+        &mut self,
+        anchor: Vec<ExactKv>,
+        gist_snap: HeadGistSnapshot,
+        bridge: VecDeque<WindowEntry>,
+        window: VecDeque<WindowEntry>,
+        cb_count: usize,
+        cb_centroids: Vec<f32>,
+        cb_last_active: Vec<u64>,
+        cb_focus_ema: Vec<f32>,
+        rope: &RopeTable,
+    ) {
+        self.anchor_k_post.clear();
+        self.anchor_k_post.reserve(anchor.len() * self.head_dim);
+        for (idx, a) in anchor.iter().enumerate() {
+            let start = self.anchor_k_post.len();
+            self.anchor_k_post.resize(start + self.head_dim, 0.0);
+            rope.rotate(
+                &a.k_pre,
+                &mut self.anchor_k_post[start..start + self.head_dim],
+                idx as f32,
+            );
+        }
+        self.anchor = anchor;
+        self.restore_gist_wells(gist_snap);
+        self.recalled.clear();
+        self.bridge = bridge;
+        self.window = window;
+        self.codebook
+            .restore(cb_count, cb_centroids, cb_last_active, cb_focus_ema);
     }
 
     /// Appends one exact anchor token (system prompt), de-rotated to `k_pre`.
@@ -1532,6 +1581,14 @@ impl SemanticField {
         self.gist_spill_bytes
     }
 
+    pub(crate) fn sink_tokens(&self) -> &HashSet<u32> {
+        &self.sink_tokens
+    }
+
+    pub(crate) fn set_true_len(&mut self, true_len: u64) {
+        self.true_len = true_len;
+    }
+
     /// Spills all per-head gist wells to `path` on NVMe and releases host RAM for wells + Gram caches.
     pub fn spill_gist_to_nvme(&mut self, path: &Path) -> io::Result<u64> {
         if self.gist_spilled {
@@ -1542,7 +1599,7 @@ impl SemanticField {
         }
         let tuples: Vec<(&[Well], u64, u64, u64)> =
             self.heads.iter().map(HeadField::spill_tuple).collect();
-        let bytes = save_gist_pools(path, self.cfg.head_dim, &tuples)?;
+        let bytes = save_gist_pools(path, self.cfg.head_dim, &tuples, self.cfg.gist_spill_bf16)?;
         for head in &mut self.heads {
             head.release_gist_ram();
         }

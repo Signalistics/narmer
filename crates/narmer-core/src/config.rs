@@ -221,6 +221,12 @@ pub struct NarmerConfig {
     pub recall_mmr_lambda: f32,
     /// When true, bypass the surprisal/entity write gate and index every non-empty statement.
     pub orbital_store_all: bool,
+    /// Number of prior user turns whose content words enrich ambiguous/referential follow-up
+    /// queries at damped weight (`0` disables cross-turn query enrichment).
+    pub recall_context_turns: usize,
+    /// Maximum number of rehydrated orbital records cached in host RAM across consecutive turns
+    /// to avoid redundant scratch-slot KV re-prefills (`0` disables caching).
+    pub recall_kv_cache_cap: usize,
 
     // --- Memory residency tiers (GPU / sysmem / NVMe) ---
     /// Residency tier for Tier 1 gist wells (`Gpu`, `Sysmem`, or `Nvme`).
@@ -230,6 +236,9 @@ pub struct NarmerConfig {
     /// Optional explicit file path for NVMe gist-pool spill when `gist_residency == ResidencyTier::Nvme`.
     /// When `None`, `NarmerSession::new` derives a sibling `<spill_path>.gist` file.
     pub gist_spill_path: Option<PathBuf>,
+    /// When true, Tier 1 NVMe gist spills encode `k_pre` and `v` as BF16 (`NMG2`), halving
+    /// spill file size and NVMe bandwidth with negligible accuracy loss.
+    pub gist_spill_bf16: bool,
 }
 
 impl Default for NarmerConfig {
@@ -281,9 +290,12 @@ impl Default for NarmerConfig {
             recall_min_semantic_cosine: 0.22,
             recall_mmr_lambda: 0.78,
             orbital_store_all: false,
+            recall_context_turns: 2,
+            recall_kv_cache_cap: 64,
             gist_residency: ResidencyTier::Sysmem,
             orbital_residency: ResidencyTier::Nvme,
             gist_spill_path: None,
+            gist_spill_bf16: false,
         }
     }
 }

@@ -158,6 +158,26 @@ impl TopicCodebook {
             + self.last_active.capacity() * std::mem::size_of::<u64>()
             + self.focus_ema.capacity() * std::mem::size_of::<f32>()
     }
+
+    pub(crate) fn snapshot(&self) -> (usize, &[f32], &[u64], &[f32]) {
+        (self.count, &self.centroids, &self.last_active, &self.focus_ema)
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        count: usize,
+        centroids: Vec<f32>,
+        last_active: Vec<u64>,
+        focus_ema: Vec<f32>,
+    ) {
+        self.count = count.min(self.capacity);
+        self.centroids = centroids;
+        self.centroids.truncate(self.count * self.dim);
+        self.last_active = last_active;
+        self.last_active.truncate(self.count);
+        self.focus_ema = focus_ema;
+        self.focus_ema.truncate(self.count);
+    }
 }
 
 #[inline]

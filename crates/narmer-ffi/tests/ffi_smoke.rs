@@ -188,3 +188,197 @@ fn c_abi_nvme_gist_spill_and_reload() {
         let _ = std::fs::remove_file(&gist_path);
     }
 }
+
+extern "C" fn collect_chunks_cb(
+    user_ctx: *mut c_void,
+    chunk_utf8: *const c_char,
+    _chunk_len: usize,
+) -> i32 {
+    let out = unsafe { &mut *(user_ctx as *mut Vec<String>) };
+    let s = unsafe { CStr::from_ptr(chunk_utf8) }
+        .to_str()
+        .unwrap_or("")
+        .to_string();
+    out.push(s);
+    NmStatus::Ok as i32
+}
+
+#[test]
+fn c_abi_planar_batch_hybrid_checkpoint_and_document_tools() {
+    unsafe {
+        let mut cfg = std::mem::zeroed::<NmConfig>();
+        assert_eq!(nm_config_default(&mut cfg), NmStatus::Ok);
+        cfg.num_global_layers = 2;
+        cfg.num_kv_heads = 1;
+        cfg.head_dim = 16;
+        cfg.rotary_dim = 16;
+        cfg.anchor_cap = 4;
+        cfg.frame_span = 63;
+        cfg.gist_cap = 16;
+        cfg.recalled_cap = 16;
+        cfg.bridge_cap = 4;
+        cfg.window_cap = 12;
+        cfg.orbital_residency = 1; // SYSMEM
+        cfg.orbital_store_all = true;
+
+        let mut session: *mut NmSession = ptr::null_mut();
+        assert_eq!(
+            nm_session_create(&cfg, ptr::null(), &mut session),
+            NmStatus::Ok
+        );
+
+        // Role-tagged assistant turn + passage with dense embedding + summary.
+        let asst = CString::new("Assistant plan: deploy Cobalt proxy on port 9443.").unwrap();
+        let mut stored = 0usize;
+        assert_eq!(
+            nm_session_commit_turn_memory_with_role(
+                session,
+                asst.as_ptr(),
+                1, // NM_ROLE_ASSISTANT
+                1,
+                1,
+                ptr::null(),
+                0,
+                false,
+                &mut stored,
+            ),
+            NmStatus::Ok
+        );
+        assert_eq!(stored, 1);
+
+        let passage = CString::new("Engineer living in Calvinia named Mandy.").unwrap();
+        let emb = [0.0_f32, 1.0, 0.0, 0.0];
+        let mut rec_id = 0u64;
+        assert_eq!(
+            nm_session_commit_passage(
+                session,
+                passage.as_ptr(),
+                ptr::null(),
+                10,
+                2,
+                emb.as_ptr(),
+                emb.len(),
+                &mut rec_id,
+            ),
+            NmStatus::Ok
+        );
+        assert_ne!(rec_id, u64::MAX);
+
+        // Planar batch push across 2 layers x 64 tokens.
+        let count = 64usize;
+        let l0_k = vec![0.15_f32; count * 16];
+        let l1_k = vec![0.25_f32; count * 16];
+        let l0_v = vec![0.35_f32; count * 16];
+        let l1_v = vec![0.45_f32; count * 16];
+        let layer_ks = [l0_k.as_ptr(), l1_k.as_ptr()];
+        let layer_vs = [l0_v.as_ptr(), l1_v.as_ptr()];
+        let pos: Vec<f32> = (0..count).map(|i| i as f32).collect();
+        let toks: Vec<u32> = (0..count).map(|i| 100 + i as u32).collect();
+        assert_eq!(
+            nm_session_push_token_batch_planar(
+                session,
+                layer_ks.as_ptr(),
+                layer_vs.as_ptr(),
+                pos.as_ptr(),
+                toks.as_ptr(),
+                count,
+            ),
+            NmStatus::Ok
+        );
+        assert_eq!(nm_session_flush_bridges(session), NmStatus::Ok);
+
+        // Parallel dense interleaved materialization.
+        let max_slots = 64usize;
+        let mut out_k0 = vec![0.0_f32; max_slots * 16];
+        let mut out_k1 = vec![0.0_f32; max_slots * 16];
+        let mut out_v0 = vec![0.0_f32; max_slots * 16];
+        let mut out_v1 = vec![0.0_f32; max_slots * 16];
+        let out_ks = [out_k0.as_mut_ptr(), out_k1.as_mut_ptr()];
+        let out_vs = [out_v0.as_mut_ptr(), out_v1.as_mut_ptr()];
+        let mut slots = 0usize;
+        assert_eq!(
+            nm_session_materialize_layers_dense_interleaved(
+                session,
+                out_ks.as_ptr(),
+                out_vs.as_ptr(),
+                max_slots,
+                &mut slots,
+            ),
+            NmStatus::Ok
+        );
+        assert!(slots > 0 && slots <= max_slots);
+
+        // Save checkpoint & restore cold into a second C session.
+        let ckpt = std::env::temp_dir().join(format!("narmer_ffi_ckpt_{}.nms1", std::process::id()));
+        let c_ckpt = CString::new(ckpt.to_str().unwrap()).unwrap();
+        let mut ckpt_bytes = 0u64;
+        assert_eq!(
+            nm_session_save_checkpoint(session, c_ckpt.as_ptr(), &mut ckpt_bytes),
+            NmStatus::Ok
+        );
+        assert!(ckpt_bytes > 0);
+        nm_session_destroy(session);
+
+        let mut restored: *mut NmSession = ptr::null_mut();
+        assert_eq!(
+            nm_session_load_checkpoint(c_ckpt.as_ptr(), &cfg, ptr::null(), &mut restored),
+            NmStatus::Ok
+        );
+        assert!(!restored.is_null());
+
+        // Hybrid embedding recall on restored session.
+        let q = CString::new("Who visited South Africa?").unwrap();
+        let mut prep = NmTurnPrep::default();
+        assert_eq!(
+            nm_session_begin_turn_with_embedding(
+                restored,
+                q.as_ptr(),
+                emb.as_ptr(),
+                emb.len(),
+                None,
+                ptr::null_mut(),
+                &mut prep,
+            ),
+            NmStatus::Ok
+        );
+        assert!(prep.recalled_records >= 1);
+
+        // Document breadcrumb chunker & structured table profiler via C ABI.
+        let mut tbl = String::from("ID\tTeam\tScore\n");
+        for i in 0..20 {
+            let team = if i % 2 == 0 { "Alpha" } else { "Beta" };
+            tbl.push_str(&format!("P{i}\t{team}\t{}\n", 80 + i));
+        }
+        let csv = CString::new(tbl).unwrap();
+        let mut chunks: Vec<String> = Vec::new();
+        assert_eq!(
+            nm_chunk_document_with_breadcrumbs(
+                csv.as_ptr(),
+                64,
+                0,
+                Some(collect_chunks_cb),
+                (&mut chunks as *mut Vec<String>).cast::<c_void>(),
+            ),
+            NmStatus::Ok
+        );
+        assert!(!chunks.is_empty());
+
+        let mut prof_buf = vec![0 as c_char; 4096];
+        let mut prof_len = 0usize;
+        assert_eq!(
+            nm_profile_structured_document(
+                csv.as_ptr(),
+                prof_buf.as_mut_ptr(),
+                prof_buf.len(),
+                &mut prof_len,
+            ),
+            NmStatus::Ok
+        );
+        assert!(prof_len > 0);
+        let prof_str = CStr::from_ptr(prof_buf.as_ptr()).to_str().unwrap();
+        assert!(prof_str.contains("Score") && prof_str.contains("Rows: 20"));
+
+        nm_session_destroy(restored);
+        let _ = std::fs::remove_file(&ckpt);
+    }
+}

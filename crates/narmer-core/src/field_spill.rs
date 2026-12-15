@@ -1,4 +1,4 @@
-//! NVMe spill and reload codec (`NMG1`) for Tier 1 [`SemanticField`] gist pools.
+//! NVMe spill and reload codec (`NMG1` FP32 / `NMG2` BF16) for Tier 1 [`SemanticField`] gist pools.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -6,8 +6,31 @@ use std::path::Path;
 
 use crate::field::Well;
 
-const GIST_MAGIC: &[u8; 4] = b"NMG1";
-const GIST_VERSION: u32 = 1;
+const GIST_MAGIC_F32: &[u8; 4] = b"NMG1";
+const GIST_MAGIC_BF16: &[u8; 4] = b"NMG2";
+const GIST_VERSION_F32: u32 = 1;
+const GIST_VERSION_BF16: u32 = 2;
+
+/// Converts an `f32` to IEEE-style BF16 (`u16`) with round-to-nearest-even.
+#[inline]
+pub(crate) fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let exp = bits & 0x7f80_0000;
+    if exp == 0x7f80_0000 {
+        // Preserve NaN / Inf cleanly.
+        let mant = bits & 0x007f_ffff;
+        return ((bits >> 16) as u16) | u16::from(mant != 0 && (mant >> 16) == 0);
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fff_u32 + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Widens a BF16 (`u16`) back to `f32`.
+#[inline]
+pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
 
 /// Per-head persisted gist state.
 pub(crate) struct HeadGistSnapshot {
@@ -40,6 +63,13 @@ fn write_f64(w: &mut impl Write, v: f64) -> io::Result<()> {
 fn write_f32_slice(w: &mut impl Write, vals: &[f32]) -> io::Result<()> {
     for &x in vals {
         w.write_all(&x.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn write_bf16_slice(w: &mut impl Write, vals: &[f32]) -> io::Result<()> {
+    for &x in vals {
+        w.write_all(&f32_to_bf16(x).to_le_bytes())?;
     }
     Ok(())
 }
@@ -84,11 +114,22 @@ fn read_f32_vec(r: &mut impl Read, len: usize) -> io::Result<Vec<f32>> {
     Ok(out)
 }
 
+fn read_bf16_vec(r: &mut impl Read, len: usize) -> io::Result<Vec<f32>> {
+    let mut raw = vec![0u8; len * 2];
+    r.read_exact(&mut raw)?;
+    let mut out = Vec::with_capacity(len);
+    for chunk in raw.as_chunks::<2>().0 {
+        out.push(bf16_to_f32(u16::from_le_bytes(*chunk)));
+    }
+    Ok(out)
+}
+
 /// Writes all per-head gist wells to `path` (`0o600` on Unix) and returns bytes written.
 pub(crate) fn save_gist_pools(
     path: &Path,
     head_dim: usize,
     heads: &[(&[Well], u64, u64, u64)],
+    use_bf16: bool,
 ) -> io::Result<u64> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -101,8 +142,13 @@ pub(crate) fn save_gist_pools(
     let file = opts.create(true).truncate(true).write(true).open(path)?;
     let mut w = BufWriter::new(file);
 
-    w.write_all(GIST_MAGIC)?;
-    write_u32(&mut w, GIST_VERSION)?;
+    if use_bf16 {
+        w.write_all(GIST_MAGIC_BF16)?;
+        write_u32(&mut w, GIST_VERSION_BF16)?;
+    } else {
+        w.write_all(GIST_MAGIC_F32)?;
+        write_u32(&mut w, GIST_VERSION_F32)?;
+    }
     write_u32(&mut w, head_dim as u32)?;
     write_u32(&mut w, heads.len() as u32)?;
 
@@ -114,8 +160,13 @@ pub(crate) fn save_gist_pools(
         for well in wells {
             debug_assert_eq!(well.k_pre.len(), head_dim);
             debug_assert_eq!(well.v.len(), head_dim);
-            write_f32_slice(&mut w, &well.k_pre)?;
-            write_f32_slice(&mut w, &well.v)?;
+            if use_bf16 {
+                write_bf16_slice(&mut w, &well.k_pre)?;
+                write_bf16_slice(&mut w, &well.v)?;
+            } else {
+                write_f32_slice(&mut w, &well.k_pre)?;
+                write_f32_slice(&mut w, &well.v)?;
+            }
             write_f32(&mut w, well.k_norm)?;
             write_f32(&mut w, well.mass)?;
             write_f64(&mut w, well.pos)?;
@@ -145,14 +196,23 @@ pub(crate) fn load_gist_pools(
 
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
-    if &magic != GIST_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid narmer gist spill magic",
-        ));
-    }
+    let use_bf16 = match &magic {
+        m if m == GIST_MAGIC_F32 => false,
+        m if m == GIST_MAGIC_BF16 => true,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid narmer gist spill magic",
+            ));
+        }
+    };
     let version = read_u32(&mut r)?;
-    if version != GIST_VERSION {
+    let expected_version = if use_bf16 {
+        GIST_VERSION_BF16
+    } else {
+        GIST_VERSION_F32
+    };
+    if version != expected_version {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported narmer gist spill version {version}"),
@@ -177,8 +237,11 @@ pub(crate) fn load_gist_pools(
         let total_monopoly_releases = read_u64(&mut r)?;
         let mut wells = Vec::with_capacity(count);
         for _ in 0..count {
-            let k_pre = read_f32_vec(&mut r, head_dim)?;
-            let v = read_f32_vec(&mut r, head_dim)?;
+            let (k_pre, v) = if use_bf16 {
+                (read_bf16_vec(&mut r, head_dim)?, read_bf16_vec(&mut r, head_dim)?)
+            } else {
+                (read_f32_vec(&mut r, head_dim)?, read_f32_vec(&mut r, head_dim)?)
+            };
             let k_norm = read_f32(&mut r)?;
             let mass = read_f32(&mut r)?;
             let pos = read_f64(&mut r)?;

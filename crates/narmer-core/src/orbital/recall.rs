@@ -7,7 +7,7 @@ use std::io;
 use crate::codebook::dot_slice;
 use crate::config::NarmerConfig;
 use crate::orbital::gate::{extract_content_words, is_followup_only};
-use crate::orbital::store::{OrbitalStore, normalize_l2_vec};
+use crate::orbital::store::{OrbitalStore, RecordRole, normalize_l2_vec};
 
 /// Device- or host-resident dense similarity scorer (`Q @ D^T`) for orbital recall.
 ///
@@ -30,6 +30,7 @@ pub struct RehydrateJob {
     pub statement: String,
     pub true_pos: u64,
     pub timestamp_day: i32,
+    pub role: RecordRole,
     pub score: f32,
     pub is_retired: bool,
 }
@@ -116,6 +117,7 @@ pub fn select_for_recall_multi_query(
         cfg,
         (cfg.recall_max_records * 6).max(64),
         None,
+        &[],
     )?;
     Ok(pack_reranked_jobs(store, ranked, hybrid_active, cfg))
 }
@@ -147,6 +149,7 @@ pub fn select_candidates_for_rerank(
         cfg,
         max_candidates.max(cfg.recall_max_records),
         None,
+        &[],
     )
 }
 
@@ -177,6 +180,38 @@ pub fn select_candidates_with_scorer(
         cfg,
         max_candidates.max(cfg.recall_max_records),
         scorer,
+        &[],
+    )
+}
+
+/// Variant of [`select_candidates_with_scorer`] that also accepts damped cross-turn
+/// `context_terms` (content words from prior user turns) to enrich referential follow-ups.
+#[allow(clippy::too_many_arguments)]
+pub fn select_candidates_with_context(
+    store: &mut OrbitalStore,
+    query_text: &str,
+    context_terms: &[String],
+    query_key_sig: Option<&[f32]>,
+    query_embeddings: &[(&[f32], f32)],
+    true_len: u64,
+    live_recent_span: u64,
+    current_turn: u64,
+    cfg: &NarmerConfig,
+    max_candidates: usize,
+    scorer: Option<&mut dyn DenseScorer>,
+) -> io::Result<(Vec<RehydrateJob>, bool)> {
+    select_candidates_inner(
+        store,
+        query_text,
+        query_key_sig,
+        query_embeddings,
+        true_len,
+        live_recent_span,
+        current_turn,
+        cfg,
+        max_candidates.max(cfg.recall_max_records),
+        scorer,
+        context_terms,
     )
 }
 
@@ -192,6 +227,7 @@ fn select_candidates_inner(
     cfg: &NarmerConfig,
     candidate_limit: usize,
     scorer: Option<&mut dyn DenseScorer>,
+    context_terms: &[String],
 ) -> io::Result<(Vec<RehydrateJob>, bool)> {
     if store.is_empty() || is_followup_only(query_text) {
         return Ok((Vec::new(), false));
@@ -207,7 +243,7 @@ fn select_candidates_inner(
     } else {
         Vec::new()
     };
-    if query_words.is_empty() && q_embs_norm.is_empty() {
+    if query_words.is_empty() && context_terms.is_empty() && q_embs_norm.is_empty() {
         return Ok((Vec::new(), false));
     }
 
@@ -285,6 +321,37 @@ fn select_candidates_inner(
     // short zero-overlap queries still damp single-common-word distractors.
     query_term_idfs.sort_by(|a, b| b.total_cmp(a));
     let query_total_idf = query_term_idfs.iter().take(6).sum::<f32>().max(1.0);
+
+    // Optional damped cross-turn context enrichment for referential / low-cue follow-ups.
+    // Current-turn terms always take full weight; prior-turn terms not already in `seen_q_words`
+    // contribute at 0.35x BM25 weight without inflating `query_total_idf`.
+    if !context_terms.is_empty() {
+        let mut seen_ctx: HashSet<&str> = HashSet::new();
+        for word in context_terms {
+            if seen_q_words.contains(word.as_str()) || !seen_ctx.insert(word.as_str()) {
+                continue;
+            }
+            let Some(postings) = store.inverted_postings(word) else {
+                continue;
+            };
+            let df = postings.len() as f32;
+            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
+            for &(rec_id, tf) in postings {
+                let Some(meta) = store.meta(rec_id) else {
+                    continue;
+                };
+                if meta.true_pos >= window_floor && !meta.is_summary {
+                    continue;
+                }
+                let tf_f = f32::from(tf);
+                let dl = meta.content_word_count.max(1) as f32;
+                let tf_sat = (tf_f * (bm25_k1 + 1.0))
+                    / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
+                *lex_scores.entry(rec_id).or_insert(0.0) += 0.35 * idf * tf_sat;
+                *matched_idf.entry(rec_id).or_insert(0.0) += 0.35 * idf;
+            }
+        }
+    }
 
     // Include frequency and structured-data summary records directly on whole-document
     // aggregation / comparison / table queries (§3.5).
@@ -488,9 +555,12 @@ fn select_candidates_inner(
             let ent_scale = if hybrid_active { 0.35 } else { 0.55 };
             for ent in &meta.entities {
                 if let Some(neighbors) = store.entity_records(ent) {
-                    // Cap fanout on very common entities.
+                    // Cap fanout on very common entities; scan newest-first and prioritize
+                    // active (non-retired) mentions unless the user explicitly asks history.
                     let fanout_scale = 1.0 / (1.0 + (neighbors.len() as f32).ln());
-                    for &nbr_id in neighbors.iter().take(16) {
+                    let mut active_nbrs = Vec::with_capacity(16);
+                    let mut retired_nbrs = Vec::with_capacity(16);
+                    for &nbr_id in neighbors.iter().rev() {
                         if nbr_id == seed_id {
                             continue;
                         }
@@ -500,6 +570,31 @@ fn select_candidates_inner(
                         if nm.true_pos >= window_floor && !nm.is_summary {
                             continue;
                         }
+                        if nm.superseded_by.is_some() {
+                            if retired_nbrs.len() < 16 {
+                                retired_nbrs.push(nbr_id);
+                            }
+                        } else {
+                            active_nbrs.push(nbr_id);
+                            if active_nbrs.len() >= 16 && !asks_history {
+                                break;
+                            }
+                        }
+                    }
+                    let chosen: Vec<u64> = if asks_history {
+                        retired_nbrs
+                            .into_iter()
+                            .chain(active_nbrs)
+                            .take(16)
+                            .collect()
+                    } else {
+                        active_nbrs
+                            .into_iter()
+                            .chain(retired_nbrs)
+                            .take(16)
+                            .collect()
+                    };
+                    for nbr_id in chosen {
                         let boost = seed_score * ent_scale * decay * fanout_scale;
                         let entry = scores.entry(nbr_id).or_insert(0.0);
                         *entry = entry.max(boost);
@@ -633,12 +728,18 @@ fn select_candidates_inner(
             final_score += if hybrid_active { 6.0 } else { 8.0 };
         }
 
+        // Mild user-role tie-breaker so user instructions edge out equal-scoring secondary notes.
+        if rec.meta.role == RecordRole::User {
+            final_score += 0.02;
+        }
+
         ranked.push(RehydrateJob {
             record_id: id,
             prev_span: rec.payload.prev_span.clone(),
             statement: rec.payload.statement.clone(),
             true_pos: rec.meta.true_pos,
             timestamp_day: rec.meta.timestamp_day,
+            role: rec.meta.role,
             score: final_score,
             is_retired,
         });

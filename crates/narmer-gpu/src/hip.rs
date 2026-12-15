@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr;
 
-use narmer_core::{DenseScorer, NarmerConfig};
+use narmer_core::{DenseScorer, NarmerConfig, SemanticField};
 
 use crate::NmMergeParams;
 
@@ -18,6 +18,7 @@ pub struct NmPairResult {
 
 const HIP_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 const HIP_MEMCPY_DEVICE_TO_HOST: i32 = 2;
+const MAX_FUSED_WELLS: usize = 1024;
 
 unsafe extern "C" {
     fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> i32;
@@ -671,6 +672,280 @@ pub fn launch_materialize_frame_batched(
         )?;
     }
     device_synchronize()
+}
+
+/// Reusable ROCm/HIP workspace for batched multi-head `SemanticField` compaction on GPU.
+///
+/// Preallocates device and host staging buffers once and executes all global attention
+/// heads concurrently via `nm_merge_loop_fused` (splitting automatically into rounds
+/// whenever `n_wells > 1024`).
+pub struct HipFieldCompactor {
+    num_heads: usize,
+    head_dim: usize,
+    cap_wells: usize,
+    d_k: HipBuf<f32>,
+    d_v: HipBuf<f32>,
+    d_kn: HipBuf<f32>,
+    d_m: HipBuf<f32>,
+    d_tp: HipBuf<f64>,
+    d_r: HipBuf<f32>,
+    d_t: HipBuf<u16>,
+    d_rb: HipBuf<NmPairResult>,
+    d_gb: HipBuf<NmPairResult>,
+    h_k: Vec<f32>,
+    h_v: Vec<f32>,
+    h_kn: Vec<f32>,
+    h_m: Vec<f32>,
+    h_tp: Vec<f64>,
+    h_r: Vec<f32>,
+    h_t: Vec<u16>,
+}
+
+// SAFETY: `HipFieldCompactor` owns its device allocations exclusively and only accesses
+// them under `&mut self`.
+unsafe impl Send for HipFieldCompactor {}
+
+impl HipFieldCompactor {
+    pub fn new(num_heads: usize, max_wells: usize, head_dim: usize) -> Result<Self, i32> {
+        let cap_wells = max_wells.clamp(1, MAX_FUSED_WELLS);
+        let total = num_heads * cap_wells;
+        let vec_len = total * head_dim;
+        Ok(Self {
+            num_heads,
+            head_dim,
+            cap_wells,
+            d_k: HipBuf::alloc(vec_len)?,
+            d_v: HipBuf::alloc(vec_len)?,
+            d_kn: HipBuf::alloc(total)?,
+            d_m: HipBuf::alloc(total)?,
+            d_tp: HipBuf::alloc(total)?,
+            d_r: HipBuf::alloc(total)?,
+            d_t: HipBuf::alloc(total)?,
+            d_rb: HipBuf::alloc(total)?,
+            d_gb: HipBuf::alloc(num_heads.max(1))?,
+            h_k: vec![0.0_f32; vec_len],
+            h_v: vec![0.0_f32; vec_len],
+            h_kn: vec![0.0_f32; total],
+            h_m: vec![0.0_f32; total],
+            h_tp: vec![0.0_f64; total],
+            h_r: vec![0.0_f32; total],
+            h_t: vec![0_u16; total],
+        })
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        num_heads: usize,
+        wells_needed: usize,
+        head_dim: usize,
+    ) -> Result<(), i32> {
+        let want = wells_needed.clamp(1, MAX_FUSED_WELLS);
+        if num_heads == self.num_heads && head_dim == self.head_dim && want <= self.cap_wells {
+            return Ok(());
+        }
+        let fresh = Self::new(num_heads, want, head_dim)?;
+        *self = fresh;
+        Ok(())
+    }
+
+    /// Drains pending bridges in `field` and compacts all heads to `cfg.gist_cap` on ROCm GPU.
+    /// Returns the total number of pairwise merges executed across all heads.
+    pub fn compact_field(&mut self, field: &mut SemanticField) -> Result<u64, i32> {
+        field.drain_bridges_unmerged();
+        let cfg = field.config().clone();
+        let target_cap = cfg.gist_cap;
+        let num_heads = field.heads().len();
+        if num_heads == 0 {
+            return Ok(0);
+        }
+        let n0 = field.heads()[0].gist_len();
+        if n0 <= target_cap && field.heads().iter().all(|h| h.gist_len() <= target_cap) {
+            return Ok(0);
+        }
+
+        let uniform = field.heads().iter().all(|h| h.gist_len() == n0);
+        let d = cfg.head_dim;
+        if uniform && n0 > target_cap {
+            let mut total_merges = 0u64;
+            let focus = field.heads()[0].active_focus_topic();
+            let max_chunk = MAX_FUSED_WELLS.saturating_sub(target_cap).max(1);
+
+            let mut cursor = target_cap;
+            let mut cur_k: Vec<Vec<f32>> = (0..num_heads)
+                .map(|h| {
+                    let mut v = Vec::with_capacity(target_cap * d);
+                    for w in field.heads()[h].wells().iter().take(target_cap) {
+                        v.extend_from_slice(&w.k_pre);
+                    }
+                    v
+                })
+                .collect();
+            let mut cur_v: Vec<Vec<f32>> = (0..num_heads)
+                .map(|h| {
+                    let mut v = Vec::with_capacity(target_cap * d);
+                    for w in field.heads()[h].wells().iter().take(target_cap) {
+                        v.extend_from_slice(&w.v);
+                    }
+                    v
+                })
+                .collect();
+            let mut cur_kn: Vec<Vec<f32>> = (0..num_heads)
+                .map(|h| {
+                    field.heads()[h]
+                        .wells()
+                        .iter()
+                        .take(target_cap)
+                        .map(|w| w.k_norm)
+                        .collect()
+                })
+                .collect();
+            let mut cur_m: Vec<Vec<f32>> = (0..num_heads)
+                .map(|h| {
+                    field.heads()[h]
+                        .wells()
+                        .iter()
+                        .take(target_cap)
+                        .map(|w| w.mass)
+                        .collect()
+                })
+                .collect();
+            let mut cur_tp: Vec<Vec<f64>> = (0..num_heads)
+                .map(|h| {
+                    field.heads()[h]
+                        .wells()
+                        .iter()
+                        .take(target_cap)
+                        .map(|w| w.pos)
+                        .collect()
+                })
+                .collect();
+            let mut cur_r: Vec<Vec<f32>> = (0..num_heads)
+                .map(|h| {
+                    field.heads()[h]
+                        .wells()
+                        .iter()
+                        .take(target_cap)
+                        .map(|w| w.read_ema)
+                        .collect()
+                })
+                .collect();
+            let mut cur_t: Vec<Vec<u16>> = (0..num_heads)
+                .map(|h| {
+                    field.heads()[h]
+                        .wells()
+                        .iter()
+                        .take(target_cap)
+                        .map(|w| w.topic_id)
+                        .collect()
+                })
+                .collect();
+
+            while cursor < n0 {
+                let take = (n0 - cursor).min(max_chunk);
+                let n_round = target_cap + take;
+                self.ensure_capacity(num_heads, n_round, d)?;
+
+                let round_total = num_heads * n_round;
+                let round_vec = round_total * d;
+                for h in 0..num_heads {
+                    let dst_base = h * n_round;
+                    let dst_vec_base = dst_base * d;
+                    self.h_k[dst_vec_base..dst_vec_base + target_cap * d]
+                        .copy_from_slice(&cur_k[h]);
+                    self.h_v[dst_vec_base..dst_vec_base + target_cap * d]
+                        .copy_from_slice(&cur_v[h]);
+                    self.h_kn[dst_base..dst_base + target_cap].copy_from_slice(&cur_kn[h]);
+                    self.h_m[dst_base..dst_base + target_cap].copy_from_slice(&cur_m[h]);
+                    self.h_tp[dst_base..dst_base + target_cap].copy_from_slice(&cur_tp[h]);
+                    self.h_r[dst_base..dst_base + target_cap].copy_from_slice(&cur_r[h]);
+                    self.h_t[dst_base..dst_base + target_cap].copy_from_slice(&cur_t[h]);
+
+                    let wells = field.heads()[h].wells();
+                    for j in 0..take {
+                        let w = &wells[cursor + j];
+                        let slot = dst_base + target_cap + j;
+                        let voff = slot * d;
+                        self.h_k[voff..voff + d].copy_from_slice(&w.k_pre);
+                        self.h_v[voff..voff + d].copy_from_slice(&w.v);
+                        self.h_kn[slot] = w.k_norm;
+                        self.h_m[slot] = w.mass;
+                        self.h_tp[slot] = w.pos;
+                        self.h_r[slot] = w.read_ema;
+                        self.h_t[slot] = w.topic_id;
+                    }
+                }
+
+                self.d_k.upload(&self.h_k[..round_vec])?;
+                self.d_v.upload(&self.h_v[..round_vec])?;
+                self.d_kn.upload(&self.h_kn[..round_total])?;
+                self.d_m.upload(&self.h_m[..round_total])?;
+                self.d_tp.upload(&self.h_tp[..round_total])?;
+                self.d_r.upload(&self.h_r[..round_total])?;
+                self.d_t.upload(&self.h_t[..round_total])?;
+
+                launch_merge_to_budget_batched(
+                    &mut self.d_k,
+                    &mut self.d_v,
+                    &mut self.d_kn,
+                    &mut self.d_m,
+                    &mut self.d_tp,
+                    &mut self.d_r,
+                    &mut self.d_t,
+                    &mut self.d_rb,
+                    &mut self.d_gb,
+                    num_heads,
+                    n_round,
+                    target_cap,
+                    &cfg,
+                    focus,
+                )?;
+
+                self.d_k.download(&mut self.h_k[..round_vec])?;
+                self.d_v.download(&mut self.h_v[..round_vec])?;
+                self.d_kn.download(&mut self.h_kn[..round_total])?;
+                self.d_m.download(&mut self.h_m[..round_total])?;
+                self.d_tp.download(&mut self.h_tp[..round_total])?;
+                self.d_r.download(&mut self.h_r[..round_total])?;
+                self.d_t.download(&mut self.h_t[..round_total])?;
+
+                for h in 0..num_heads {
+                    let src_base = h * n_round;
+                    let src_vec_base = src_base * d;
+                    cur_k[h]
+                        .copy_from_slice(&self.h_k[src_vec_base..src_vec_base + target_cap * d]);
+                    cur_v[h]
+                        .copy_from_slice(&self.h_v[src_vec_base..src_vec_base + target_cap * d]);
+                    cur_kn[h].copy_from_slice(&self.h_kn[src_base..src_base + target_cap]);
+                    cur_m[h].copy_from_slice(&self.h_m[src_base..src_base + target_cap]);
+                    cur_tp[h].copy_from_slice(&self.h_tp[src_base..src_base + target_cap]);
+                    cur_r[h].copy_from_slice(&self.h_r[src_base..src_base + target_cap]);
+                    cur_t[h].copy_from_slice(&self.h_t[src_base..src_base + target_cap]);
+                }
+
+                total_merges += (take as u64) * (num_heads as u64);
+                cursor += take;
+            }
+
+            let per_head_merges = (n0 - target_cap) as u64;
+            for (h, head) in field.heads_mut().iter_mut().enumerate() {
+                head.apply_external_merge(
+                    target_cap,
+                    &cur_k[h],
+                    &cur_v[h],
+                    &cur_kn[h],
+                    &cur_m[h],
+                    &cur_tp[h],
+                    &cur_r[h],
+                    &cur_t[h],
+                    per_head_merges,
+                );
+            }
+            return Ok(total_merges);
+        }
+
+        field.flush_bridges();
+        Ok(0)
+    }
 }
 
 /// Launches `nm_dense_score_batch` asynchronously on `stream` without synchronizing.

@@ -3,14 +3,17 @@
 //! Coordinates Tier 1 (`SemanticField`) and Tier 2 (`OrbitalStore` + recall) while
 //! delegating model-specific KV rehydration to the host engine via `Rehydrator`.
 
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::checkpoint::{load_session_checkpoint, save_session_checkpoint};
 use crate::config::{ConfigError, NarmerConfig, OperatingMode, ResidencyTier};
 use crate::field::{MaterializedFrame, SemanticField};
 use crate::orbital::{
-    DenseScorer, FrequencySketch, OrbitalStore, RecordPayload, RehydrateJob, fuse_rerank_scores,
-    pack_reranked_jobs, passes_write_gate, select_candidates_with_scorer, split_long_document,
+    DenseScorer, FrequencySketch, OrbitalStore, RecordPayload, RecordRole, RehydrateJob,
+    extract_content_words, fuse_rerank_scores, is_followup_only, needs_context_enrichment,
+    pack_reranked_jobs, passes_write_gate, select_candidates_with_context, split_long_document,
     split_statements,
 };
 
@@ -46,9 +49,11 @@ pub struct SessionStats {
     pub orbital_hot_payload_bytes: usize,
     pub orbital_disk_bytes: u64,
     pub orbital_records: usize,
+    pub orbital_evicted_records: u64,
     pub total_merges: u64,
     pub last_recalled_records: usize,
     pub last_recalled_tokens: usize,
+    pub rehydrate_cache_hits: u64,
 }
 
 /// Result of preparing a user turn before the engine feeds its prompt tokens.
@@ -71,6 +76,11 @@ pub struct NarmerSession {
     turn_id: u64,
     last_recalled_records: usize,
     last_recalled_tokens: usize,
+    /// Content words from recent substantive user turns for referential follow-up enrichment.
+    recent_query_terms: VecDeque<Vec<String>>,
+    /// Bounded LRU cache of rehydrated KV slices keyed by `record_id`: `(last_used_turn, tokens)`.
+    rehydrate_cache: HashMap<u64, (u64, Vec<RehydratedToken>)>,
+    rehydrate_cache_hits: u64,
 }
 
 fn derive_gist_spill_path(spill_path: &Path) -> PathBuf {
@@ -121,6 +131,9 @@ impl NarmerSession {
             turn_id: 0,
             last_recalled_records: 0,
             last_recalled_tokens: 0,
+            recent_query_terms: VecDeque::new(),
+            rehydrate_cache: HashMap::new(),
+            rehydrate_cache_hits: 0,
         })
     }
 
@@ -190,8 +203,20 @@ impl NarmerSession {
     }
 
     /// Feeds one anchor (system prompt) token across all global layers & KV heads.
+    /// Invalidates any cached rehydrated KV slices since they were prefilled against the prior anchor.
     pub fn push_anchor_token(&mut self, k_post: &[f32], v: &[f32], stored_pos: f32) {
+        self.rehydrate_cache.clear();
         self.field.push_anchor_token(k_post, v, stored_pos);
+    }
+
+    /// Clears the cross-turn rehydrated KV cache (for example, if model weights or prompt format change).
+    pub fn clear_rehydrate_cache(&mut self) {
+        self.rehydrate_cache.clear();
+    }
+
+    /// Number of orbital record rehydrations satisfied from the cross-turn KV cache.
+    pub fn rehydrate_cache_hits(&self) -> u64 {
+        self.rehydrate_cache_hits
     }
 
     /// Feeds one prefill/decode token into the Tier 1 field.
@@ -360,14 +385,26 @@ impl NarmerSession {
         let q_sig = self.field.pooled_signature(32);
         let q_sig_opt = q_sig.iter().any(|&x| x != 0.0).then_some(q_sig.as_slice());
 
+        // Blend damped terms from prior 1-2 turns on short/referential follow-up queries.
+        let mut ctx_terms: Vec<String> = Vec::new();
+        if cfg.recall_context_turns > 0
+            && !self.recent_query_terms.is_empty()
+            && needs_context_enrichment(query_text)
+        {
+            for prev in &self.recent_query_terms {
+                ctx_terms.extend(prev.iter().cloned());
+            }
+        }
+
         let pool = if rerank_pool > 0 {
             rerank_pool.max(cfg.recall_max_records)
         } else {
             (cfg.recall_max_records * 6).max(64)
         };
-        let (mut candidates, hybrid_active) = select_candidates_with_scorer(
+        let (mut candidates, hybrid_active) = select_candidates_with_context(
             &mut self.orbital,
             query_text,
+            &ctx_terms,
             q_sig_opt,
             query_embeddings,
             self.field.true_len(),
@@ -379,6 +416,17 @@ impl NarmerSession {
                 .as_deref_mut()
                 .map(|s| s as &mut dyn DenseScorer),
         )?;
+
+        if cfg.recall_context_turns > 0 && !is_followup_only(query_text) {
+            let mut terms = extract_content_words(query_text);
+            terms.truncate(24);
+            if !terms.is_empty() {
+                self.recent_query_terms.push_back(terms);
+                while self.recent_query_terms.len() > cfg.recall_context_turns {
+                    self.recent_query_terms.pop_front();
+                }
+            }
+        }
 
         if rerank_pool > 0 && candidates.len() > 1 {
             let texts: Vec<&str> = candidates.iter().map(|j| j.statement.as_str()).collect();
@@ -393,9 +441,34 @@ impl NarmerSession {
 
         let mut injected = 0usize;
         if let Some(ref mut reh) = rehydrator {
+            let cache_cap = cfg.recall_kv_cache_cap;
             for job in &jobs {
+                if injected >= cfg.recalled_cap {
+                    break;
+                }
+                if cache_cap > 0
+                    && let Some((last_used, cached_toks)) =
+                        self.rehydrate_cache.get_mut(&job.record_id)
+                {
+                    *last_used = self.turn_id;
+                    self.rehydrate_cache_hits += 1;
+                    for tok in cached_toks.iter() {
+                        if injected >= cfg.recalled_cap {
+                            break;
+                        }
+                        self.field.push_recalled_token(
+                            &tok.k_post,
+                            &tok.v,
+                            tok.rehydrate_pos,
+                            job.true_pos,
+                        );
+                        injected += 1;
+                    }
+                    continue;
+                }
+
                 let toks = reh.rehydrate(job)?;
-                for tok in toks {
+                for tok in &toks {
                     if injected >= cfg.recalled_cap {
                         break;
                     }
@@ -407,8 +480,18 @@ impl NarmerSession {
                     );
                     injected += 1;
                 }
-                if injected >= cfg.recalled_cap {
-                    break;
+                if cache_cap > 0 && !toks.is_empty() {
+                    if self.rehydrate_cache.len() >= cache_cap
+                        && !self.rehydrate_cache.contains_key(&job.record_id)
+                        && let Some((&lru_id, _)) = self
+                            .rehydrate_cache
+                            .iter()
+                            .min_by_key(|(_, (used, _))| *used)
+                    {
+                        self.rehydrate_cache.remove(&lru_id);
+                    }
+                    self.rehydrate_cache
+                        .insert(job.record_id, (self.turn_id, toks));
                 }
             }
         }
@@ -435,8 +518,68 @@ impl NarmerSession {
         token_surprisals: Option<&[f32]>,
         emit_freq_summary: bool,
     ) -> io::Result<usize> {
-        self.commit_user_turn_memory_with_embedder(
+        self.commit_turn_memory_with_role_and_embedder(
             turn_text,
+            RecordRole::User,
+            turn_start_true_pos,
+            timestamp_day,
+            token_surprisals,
+            emit_freq_summary,
+            |_| Ok(Vec::new()),
+        )
+    }
+
+    /// Ingests an assistant turn (agreed decisions, plans, generated code, answers) into orbital
+    /// memory tagged with [`RecordRole::Assistant`].
+    pub fn commit_assistant_turn_memory(
+        &mut self,
+        turn_text: &str,
+        turn_start_true_pos: u64,
+        timestamp_day: i32,
+        token_surprisals: Option<&[f32]>,
+    ) -> io::Result<usize> {
+        self.commit_turn_memory_with_role_and_embedder(
+            turn_text,
+            RecordRole::Assistant,
+            turn_start_true_pos,
+            timestamp_day,
+            token_surprisals,
+            false,
+            |_| Ok(Vec::new()),
+        )
+    }
+
+    /// Ingests a tool output into orbital memory tagged with [`RecordRole::Tool`].
+    pub fn commit_tool_output_memory(
+        &mut self,
+        tool_text: &str,
+        turn_start_true_pos: u64,
+        timestamp_day: i32,
+    ) -> io::Result<usize> {
+        self.commit_turn_memory_with_role_and_embedder(
+            tool_text,
+            RecordRole::Tool,
+            turn_start_true_pos,
+            timestamp_day,
+            None,
+            false,
+            |_| Ok(Vec::new()),
+        )
+    }
+
+    /// Ingests a turn tagged with an explicit [`RecordRole`] into orbital memory.
+    pub fn commit_turn_memory_with_role(
+        &mut self,
+        turn_text: &str,
+        role: RecordRole,
+        turn_start_true_pos: u64,
+        timestamp_day: i32,
+        token_surprisals: Option<&[f32]>,
+        emit_freq_summary: bool,
+    ) -> io::Result<usize> {
+        self.commit_turn_memory_with_role_and_embedder(
+            turn_text,
+            role,
             turn_start_true_pos,
             timestamp_day,
             token_surprisals,
@@ -450,6 +593,32 @@ impl NarmerSession {
     pub fn commit_user_turn_memory_with_embedder<F>(
         &mut self,
         turn_text: &str,
+        turn_start_true_pos: u64,
+        timestamp_day: i32,
+        token_surprisals: Option<&[f32]>,
+        emit_freq_summary: bool,
+        embed_batch: F,
+    ) -> io::Result<usize>
+    where
+        F: FnMut(&[&str]) -> io::Result<Vec<Vec<f32>>>,
+    {
+        self.commit_turn_memory_with_role_and_embedder(
+            turn_text,
+            RecordRole::User,
+            turn_start_true_pos,
+            timestamp_day,
+            token_surprisals,
+            emit_freq_summary,
+            embed_batch,
+        )
+    }
+
+    /// Role-tagged hybrid turn commit with batched dense embedding callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_turn_memory_with_role_and_embedder<F>(
+        &mut self,
+        turn_text: &str,
+        role: RecordRole,
         turn_start_true_pos: u64,
         timestamp_day: i32,
         token_surprisals: Option<&[f32]>,
@@ -507,12 +676,12 @@ impl NarmerSession {
             let approx_tok_offset = (unit.byte_start as u64) / 4;
             let payload = RecordPayload {
                 statement: unit.text,
-                turn_text: turn_text.to_string(),
+                turn_text: String::new(),
                 prev_span: unit.prev_span,
                 key_sig: key_sig.clone(),
             };
             let emb = embeddings.get(idx).map(Vec::as_slice);
-            let rec_id = self.orbital.insert_with_embedding(
+            let rec_id = self.orbital.insert_with_role_and_embedding(
                 payload,
                 &unit.content_words,
                 unit.entities,
@@ -520,6 +689,7 @@ impl NarmerSession {
                 turn_start_true_pos + approx_tok_offset,
                 self.turn_id,
                 timestamp_day,
+                role,
                 false,
                 emb,
             );
@@ -535,8 +705,8 @@ impl NarmerSession {
             let words = crate::orbital::extract_content_words(&summary);
             self.orbital.insert(
                 RecordPayload {
-                    statement: summary.clone(),
-                    turn_text: summary,
+                    statement: summary,
+                    turn_text: String::new(),
                     prev_span: String::new(),
                     key_sig,
                 },
@@ -604,11 +774,11 @@ impl NarmerSession {
         let key_sig = self.field.pooled_signature(32);
         let payload = RecordPayload {
             statement: trimmed.to_string(),
-            turn_text: trimmed.to_string(),
+            turn_text: String::new(),
             prev_span: prev_span.to_string(),
             key_sig,
         };
-        let id = self.orbital.insert_with_embedding(
+        let id = self.orbital.insert_with_role_and_embedding(
             payload,
             &content_words,
             entities,
@@ -616,6 +786,7 @@ impl NarmerSession {
             true_pos,
             self.turn_id,
             timestamp_day,
+            RecordRole::Document,
             is_summary,
             embedding,
         );
@@ -626,6 +797,35 @@ impl NarmerSession {
         }
         self.orbital.enforce_ram_budget()?;
         Ok(Some(id))
+    }
+
+    /// Saves a full self-contained `NMS1` binary checkpoint of this session (Tier 1 anchor,
+    /// gist wells, bridge, window, codebook + Tier 2 orbital records, payloads, embeddings,
+    /// and conversational context) atomically to `path`.
+    pub fn save_checkpoint(&mut self, path: &Path) -> io::Result<u64> {
+        save_session_checkpoint(
+            path,
+            &mut self.field,
+            &mut self.orbital,
+            self.turn_id,
+            self.rehydrate_cache_hits,
+            &self.recent_query_terms,
+        )
+    }
+
+    /// Restores a previously saved `NMS1` session checkpoint from `path` with the given `cfg`
+    /// and optional new `spill_path`, validating model geometry before restoring state.
+    pub fn load_checkpoint(
+        path: &Path,
+        cfg: NarmerConfig,
+        spill_path: Option<&Path>,
+    ) -> Result<Self, SessionInitError> {
+        let mut session = Self::new(cfg.clone(), spill_path)?;
+        let meta = load_session_checkpoint(path, &cfg, &mut session.field, &mut session.orbital)?;
+        session.turn_id = meta.turn_id;
+        session.rehydrate_cache_hits = meta.rehydrate_cache_hits;
+        session.recent_query_terms = meta.recent_query_terms;
+        Ok(session)
     }
 
     /// Returns a snapshot of current memory footprint and counters.
@@ -640,9 +840,11 @@ impl NarmerSession {
             orbital_hot_payload_bytes: self.orbital.hot_payload_bytes(),
             orbital_disk_bytes: self.orbital.disk_bytes(),
             orbital_records: self.orbital.len(),
+            orbital_evicted_records: self.orbital.evicted_records(),
             total_merges: self.field.total_merges(),
             last_recalled_records: self.last_recalled_records,
             last_recalled_tokens: self.last_recalled_tokens,
+            rehydrate_cache_hits: self.rehydrate_cache_hits,
         }
     }
 }

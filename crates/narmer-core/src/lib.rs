@@ -1,5 +1,6 @@
 //! `narmer-core`: Engine-agnostic fixed-memory long-context KV field & orbital recall.
 
+mod checkpoint;
 pub mod codebook;
 pub mod config;
 pub mod field;
@@ -16,7 +17,7 @@ pub use field::{
 pub use frame::{FramePlan, compute_frame_plan};
 pub use orbital::{
     DenseScorer, FrequencySketch, OrbitalRecord, OrbitalStore, RecordMeta, RecordPayload,
-    RehydrateJob, StatementUnit,
+    RecordRole, RehydrateJob, StatementUnit,
 };
 pub use rope::RopeTable;
 pub use session::{

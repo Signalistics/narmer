@@ -9,12 +9,12 @@ pub mod store;
 pub use document::{chunk_document_with_breadcrumbs, profile_structured_document};
 pub use freq::FrequencySketch;
 pub use gate::{
-    StatementUnit, extract_content_words, is_followup_only, passes_write_gate, split_long_document,
-    split_statements,
+    StatementUnit, extract_content_words, is_followup_only, needs_context_enrichment,
+    passes_write_gate, split_long_document, split_statements,
 };
 pub use recall::{
     DenseScorer, RehydrateJob, fuse_rerank_scores, pack_reranked_jobs,
-    select_candidates_for_rerank, select_candidates_with_scorer, select_for_recall,
-    select_for_recall_hybrid, select_for_recall_multi_query,
+    select_candidates_for_rerank, select_candidates_with_context, select_candidates_with_scorer,
+    select_for_recall, select_for_recall_hybrid, select_for_recall_multi_query,
 };
-pub use store::{OrbitalRecord, OrbitalStore, RecordMeta, RecordPayload};
+pub use store::{OrbitalRecord, OrbitalStore, RecordMeta, RecordPayload, RecordRole};
