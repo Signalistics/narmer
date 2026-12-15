@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.1] - 2026-12-15
+
+### Added
+- `narmer-core`: Exposed `NarmerSession::set_true_len` and `NarmerSession::advance_true_len` so Tier 2 orbital recall tracks true sequence position when Tier 1 runs externally on GPU via `AnyZeroCopyField`.
+
+### Fixed
+- `narmer-core`: Eliminated overlapping `&mut [f32]` slice aliasing in `SemanticField::materialize_layers_dense_interleaved_into` by parallelizing over `num_layers` with strictly disjoint per-layer buffers, with bit-exact multi-layer reuse regression coverage.
+- `narmer-core`: Replaced the x86-64 AVX-512 polynomial `sin/cos` approximation in `RopeTable::fill_sin_cos` with exact `libm` `sin_cos()` so RoPE angles remain bit-identical across CPU backends (retaining `rotate_split_pairs_avx512`).
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
