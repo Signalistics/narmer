@@ -15,6 +15,12 @@ pub mod hip;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 
+pub mod zero_copy;
+pub use zero_copy::{
+    AnyZeroCopyField, AsKvCacheView, GpuDeviceKind, KvCacheView, ZeroCopyError, ZeroCopyField,
+    ZeroCopyStep,
+};
+
 /// Shared HIP/CUDA device header containing all four Tier 1 field kernels.
 pub const NARMER_COMMON_H: &str = include_str!("../../../kernels/narmer_common.h");
 

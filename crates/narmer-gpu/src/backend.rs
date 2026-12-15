@@ -8,7 +8,7 @@ use std::ptr;
 
 use narmer_core::{DenseScorer, NarmerConfig, RopeTable, SemanticField};
 
-use crate::{KvCacheLayout, KvDtype};
+use crate::{KvCacheLayout, KvDtype, KvCacheView, ZeroCopyError, ZeroCopyField, ZeroCopyStep};
 
 pub(crate) const MAX_FUSED_WELLS: usize = 1024;
 
@@ -1676,20 +1676,17 @@ impl<B: GpuBackend> GpuZeroCopyField<B> {
         Ok(merges)
     }
 
-    /// Zero-copy materialization of all active VRAM gist wells directly into the engine's
-    /// `FP32` / `BF16` / `FP16` KV cache at `[dst_slot_start .. dst_slot_start + self.num_wells)`.
-    ///
-    /// Pass `delta_pos: None` for contiguous dense frame positions `dst_pos_start + slot` (zero
-    /// host-to-device bytes), or `Some(positions)` for custom per-slot RoPE positions.
+    /// Raw-pointer variant of [`Self::materialize_gist_to_kv_cache_on_stream`] accepting an
+    /// engine-owned `attn_bias_out: Option<(*mut f32, usize)>` device pointer directly.
     ///
     /// # Safety
     /// Engine layer pointers and optional `attn_bias_out` must remain valid until `stream` completes.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn materialize_gist_to_kv_cache_on_stream(
+    pub unsafe fn materialize_gist_to_kv_cache_raw_on_stream(
         &mut self,
         layer_k_ptrs: &[*mut c_void],
         layer_v_ptrs: &[*mut c_void],
-        attn_bias_out: Option<(&mut GpuBuf<B, f32>, usize)>,
+        attn_bias_out: Option<(*mut f32, usize)>,
         layout: KvCacheLayout,
         dst_slot_start: usize,
         dst_pos_start: f32,
@@ -1723,12 +1720,11 @@ impl<B: GpuBackend> GpuZeroCopyField<B> {
         };
 
         let (bias_ptr, bias_stride) = match attn_bias_out {
-            Some((buf, stride)) => {
+            Some((ptr_raw, stride)) if !ptr_raw.is_null() => {
                 assert!(dst_slot_start + n_slots <= stride);
-                assert!(self.num_heads * stride <= buf.len);
-                (buf.as_mut_ptr(), stride)
+                (ptr_raw, stride)
             }
-            None => (ptr::null_mut(), 0),
+            _ => (ptr::null_mut(), 0),
         };
 
         unsafe {
@@ -1751,6 +1747,44 @@ impl<B: GpuBackend> GpuZeroCopyField<B> {
                 bias_stride,
                 dst_pos_start,
                 &self.cfg,
+                stream,
+            )
+        }
+    }
+
+    /// Zero-copy materialization of all active VRAM gist wells directly into the engine's
+    /// `FP32` / `BF16` / `FP16` KV cache at `[dst_slot_start .. dst_slot_start + self.num_wells)`.
+    ///
+    /// Pass `delta_pos: None` for contiguous dense frame positions `dst_pos_start + slot` (zero
+    /// host-to-device bytes), or `Some(positions)` for custom per-slot RoPE positions.
+    ///
+    /// # Safety
+    /// Engine layer pointers and optional `attn_bias_out` must remain valid until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn materialize_gist_to_kv_cache_on_stream(
+        &mut self,
+        layer_k_ptrs: &[*mut c_void],
+        layer_v_ptrs: &[*mut c_void],
+        attn_bias_out: Option<(&mut GpuBuf<B, f32>, usize)>,
+        layout: KvCacheLayout,
+        dst_slot_start: usize,
+        dst_pos_start: f32,
+        delta_pos: Option<&[f32]>,
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        let raw_bias = attn_bias_out.map(|(buf, stride)| {
+            assert!(self.num_heads * stride <= buf.len);
+            (buf.as_mut_ptr(), stride)
+        });
+        unsafe {
+            self.materialize_gist_to_kv_cache_raw_on_stream(
+                layer_k_ptrs,
+                layer_v_ptrs,
+                raw_bias,
+                layout,
+                dst_slot_start,
+                dst_pos_start,
+                delta_pos,
                 stream,
             )
         }
@@ -1944,6 +1978,174 @@ impl<B: GpuBackend> GpuZeroCopyField<B> {
                 layout,
                 gist_dst_slot,
                 gist_dst_pos_start,
+                None,
+                stream,
+            )?;
+            Ok((merges, self.num_wells))
+        }
+    }
+}
+
+impl<B: GpuBackend> ZeroCopyField for GpuZeroCopyField<B> {
+    fn backend_name(&self) -> &'static str {
+        B::NAME
+    }
+
+    fn num_wells(&self) -> usize {
+        self.num_wells
+    }
+
+    fn max_wells(&self) -> usize {
+        self.max_wells
+    }
+
+    fn well_stride(&self) -> usize {
+        self.well_stride
+    }
+
+    fn total_merges(&self) -> u64 {
+        self.total_merges
+    }
+
+    fn reset(&mut self) {
+        GpuZeroCopyField::reset(self);
+    }
+
+    fn config(&self) -> &NarmerConfig {
+        &self.cfg
+    }
+
+    fn device_synchronize(&self) -> Result<(), ZeroCopyError> {
+        B::device_synchronize().map_err(|code| ZeroCopyError::RuntimeCode {
+            backend: B::NAME,
+            code,
+        })
+    }
+
+    unsafe fn ingest_on_stream(
+        &mut self,
+        kv: &KvCacheView<'_>,
+        src_slot_start: usize,
+        count: usize,
+        stored_pos_start: f32,
+        stored_pos_arr: Option<&[f32]>,
+        true_pos_start: u64,
+        stream: *mut c_void,
+    ) -> Result<usize, ZeroCopyError> {
+        unsafe {
+            self.ingest_from_kv_cache_on_stream(
+                kv.layer_k_ptrs,
+                kv.layer_v_ptrs,
+                kv.layout,
+                src_slot_start,
+                count,
+                stored_pos_start,
+                stored_pos_arr,
+                true_pos_start,
+                stream,
+            )
+        }
+        .map_err(|code| ZeroCopyError::RuntimeCode {
+            backend: B::NAME,
+            code,
+        })
+    }
+
+    unsafe fn compact_on_stream(
+        &mut self,
+        focus_topic: Option<u16>,
+        stream: *mut c_void,
+    ) -> Result<u64, ZeroCopyError> {
+        unsafe { self.compact_in_vram_on_stream(focus_topic, stream) }.map_err(|code| {
+            ZeroCopyError::RuntimeCode {
+                backend: B::NAME,
+                code,
+            }
+        })
+    }
+
+    unsafe fn materialize_gist_on_stream(
+        &mut self,
+        kv: &KvCacheView<'_>,
+        dst_slot_start: usize,
+        dst_pos_start: f32,
+        delta_pos: Option<&[f32]>,
+        stream: *mut c_void,
+    ) -> Result<(), ZeroCopyError> {
+        unsafe {
+            self.materialize_gist_to_kv_cache_raw_on_stream(
+                kv.layer_k_ptrs,
+                kv.layer_v_ptrs,
+                kv.attn_bias_raw(),
+                kv.layout,
+                dst_slot_start,
+                dst_pos_start,
+                delta_pos,
+                stream,
+            )
+        }
+        .map_err(|code| ZeroCopyError::RuntimeCode {
+            backend: B::NAME,
+            code,
+        })
+    }
+
+    unsafe fn shift_window_on_stream(
+        &mut self,
+        kv: &KvCacheView<'_>,
+        src_slot_start: usize,
+        dst_slot_start: usize,
+        count: usize,
+        delta_pos: f32,
+        stream: *mut c_void,
+    ) -> Result<(), ZeroCopyError> {
+        unsafe {
+            self.shift_window_in_kv_cache_on_stream(
+                kv.layer_k_ptrs,
+                kv.layer_v_ptrs,
+                kv.layout,
+                src_slot_start,
+                dst_slot_start,
+                count,
+                delta_pos,
+                stream,
+            )
+        }
+        .map_err(|code| ZeroCopyError::RuntimeCode {
+            backend: B::NAME,
+            code,
+        })
+    }
+
+    unsafe fn step_on_stream(
+        &mut self,
+        kv: &KvCacheView<'_>,
+        step: &ZeroCopyStep,
+        stream: *mut c_void,
+    ) -> Result<(u64, usize), ZeroCopyError> {
+        unsafe {
+            self.ingest_on_stream(
+                kv,
+                step.evict_slot_start,
+                step.evict_count,
+                step.evict_stored_pos_start,
+                None,
+                step.evict_true_pos_start,
+                stream,
+            )?;
+            let merges = self.compact_on_stream(step.focus_topic, stream)?;
+            self.shift_window_on_stream(
+                kv,
+                step.window_src_slot,
+                step.window_dst_slot,
+                step.window_count,
+                step.window_delta_pos,
+                stream,
+            )?;
+            self.materialize_gist_on_stream(
+                kv,
+                step.gist_dst_slot,
+                step.gist_dst_pos_start,
                 None,
                 stream,
             )?;

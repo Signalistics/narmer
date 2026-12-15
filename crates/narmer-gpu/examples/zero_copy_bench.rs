@@ -12,16 +12,15 @@ fn run_bench() {
     use std::time::Instant;
 
     use narmer_core::{NarmerConfig, RopeLayout};
-    use narmer_gpu::{KvCacheLayout, KvDtype};
+    use narmer_gpu::{
+        AnyZeroCopyField, GpuDeviceKind, KvCacheLayout, KvCacheView, KvDtype, ZeroCopyField,
+        ZeroCopyStep,
+    };
 
     #[cfg(feature = "rocm")]
-    use narmer_gpu::hip::{
-        HipBuf as DevBuf, HipZeroCopyField as ZeroCopyField, device_synchronize,
-    };
+    use narmer_gpu::hip::HipBuf as DevBuf;
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    use narmer_gpu::cuda::{
-        CudaBuf as DevBuf, CudaZeroCopyField as ZeroCopyField, device_synchronize,
-    };
+    use narmer_gpu::cuda::CudaBuf as DevBuf;
 
     let cfg = NarmerConfig {
         num_global_layers: 10,
@@ -81,78 +80,62 @@ fn run_bench() {
             }
         }
 
-        let mut zc = ZeroCopyField::new(cfg.clone()).unwrap();
+        let mut zc = AnyZeroCopyField::new(cfg.clone(), GpuDeviceKind::Auto).unwrap();
         let mut d_bias = DevBuf::<f32>::alloc(num_heads * max_slots).unwrap();
+        let kv = KvCacheView::new(&k_ptrs, &v_ptrs, layout)
+            .with_attn_bias(d_bias.as_mut_ptr(), max_slots);
 
         // Seed 384 gist wells in VRAM once.
         unsafe {
-            zc.ingest_from_kv_cache_on_stream(
-                &k_ptrs,
-                &v_ptrs,
-                layout,
-                128,
-                384,
-                128.0,
-                None,
-                128,
-                std::ptr::null_mut(),
-            )
-            .unwrap();
+            zc.ingest_on_stream(&kv, 128, 384, 128.0, None, 128, std::ptr::null_mut())
+                .unwrap();
         }
-        device_synchronize().unwrap();
+        zc.device_synchronize().unwrap();
 
         // Warmup 5 full cycles (ingest 96 -> compact 480->384 -> shift 256 window -> materialize 384 gist).
         for step in 0..5usize {
+            let params = ZeroCopyStep {
+                evict_slot_start: 512,
+                evict_count: 96,
+                evict_stored_pos_start: 512.0 + (step as f32) * 96.0,
+                evict_true_pos_start: 512 + (step as u64) * 96,
+                gist_dst_slot: 128,
+                gist_dst_pos_start: 128.0,
+                window_src_slot: 608,
+                window_dst_slot: 512,
+                window_count: 256,
+                window_delta_pos: -96.0,
+                focus_topic: None,
+            };
             unsafe {
-                zc.step_compact_and_materialize_on_stream(
-                    &k_ptrs,
-                    &v_ptrs,
-                    Some((&mut d_bias, max_slots)),
-                    layout,
-                    512,
-                    96,
-                    512.0 + (step as f32) * 96.0,
-                    512 + (step as u64) * 96,
-                    128,
-                    128.0,
-                    608,
-                    512,
-                    256,
-                    -96.0,
-                    None,
-                    std::ptr::null_mut(),
-                )
-                .unwrap();
+                zc.step_on_stream(&kv, &params, std::ptr::null_mut())
+                    .unwrap();
             }
         }
-        device_synchronize().unwrap();
+        zc.device_synchronize().unwrap();
 
         let iters = 40usize;
         let t0 = Instant::now();
         for step in 0..iters {
+            let params = ZeroCopyStep {
+                evict_slot_start: 512,
+                evict_count: 96,
+                evict_stored_pos_start: 1024.0 + (step as f32) * 96.0,
+                evict_true_pos_start: 1024 + (step as u64) * 96,
+                gist_dst_slot: 128,
+                gist_dst_pos_start: 128.0,
+                window_src_slot: 608,
+                window_dst_slot: 512,
+                window_count: 256,
+                window_delta_pos: -96.0,
+                focus_topic: None,
+            };
             unsafe {
-                zc.step_compact_and_materialize_on_stream(
-                    &k_ptrs,
-                    &v_ptrs,
-                    Some((&mut d_bias, max_slots)),
-                    layout,
-                    512,
-                    96,
-                    1024.0 + (step as f32) * 96.0,
-                    1024 + (step as u64) * 96,
-                    128,
-                    128.0,
-                    608,
-                    512,
-                    256,
-                    -96.0,
-                    None,
-                    std::ptr::null_mut(),
-                )
-                .unwrap();
+                zc.step_on_stream(&kv, &params, std::ptr::null_mut())
+                    .unwrap();
             }
         }
-        device_synchronize().unwrap();
+        zc.device_synchronize().unwrap();
         let full_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
         // Also measure ingest + compact only (excluding window shift + materialize) for apples-to-apples
@@ -160,10 +143,8 @@ fn run_bench() {
         let t1 = Instant::now();
         for step in 0..iters {
             unsafe {
-                zc.ingest_from_kv_cache_on_stream(
-                    &k_ptrs,
-                    &v_ptrs,
-                    layout,
+                zc.ingest_on_stream(
+                    &kv,
                     512,
                     96,
                     5000.0 + (step as f32) * 96.0,
@@ -172,15 +153,15 @@ fn run_bench() {
                     std::ptr::null_mut(),
                 )
                 .unwrap();
-                zc.compact_in_vram_on_stream(None, std::ptr::null_mut())
-                    .unwrap();
+                zc.compact_on_stream(None, std::ptr::null_mut()).unwrap();
             }
         }
-        device_synchronize().unwrap();
+        zc.device_synchronize().unwrap();
         let compact_only_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
         println!(
-            "dtype={dtype:?} (20 heads, 480->384 gist + 256 win): ingest+compact={compact_only_us:.1} us | full_zero_copy_cycle={full_us:.1} us ({:.0} tok/s)",
+            "[{}] dtype={dtype:?} (20 heads, 480->384 gist + 256 win): ingest+compact={compact_only_us:.1} us | full_zero_copy_cycle={full_us:.1} us ({:.0} tok/s)",
+            zc.backend_name(),
             96.0 / (full_us * 1e-6)
         );
         let _ = (&dev_k_f32, &dev_v_f32, &dev_k_u16, &dev_v_u16);
