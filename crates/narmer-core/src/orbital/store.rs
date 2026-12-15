@@ -79,6 +79,15 @@ impl RecordRole {
             _ => None,
         }
     }
+
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::User => "User",
+            Self::Assistant => "Assistant",
+            Self::Tool => "Tool",
+            Self::Document => "Document",
+        }
+    }
 }
 
 /// Compact always-resident index metadata for one orbital record.

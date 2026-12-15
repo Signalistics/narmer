@@ -35,6 +35,51 @@ pub struct RehydrateJob {
     pub is_retired: bool,
 }
 
+impl RehydrateJob {
+    /// Formats a single recalled record with chronological day, role, and supersession framing
+    /// suitable for single-pass scratch-slot rehydration.
+    pub fn format_line(&self) -> String {
+        let mut out = String::with_capacity(self.statement.len() + self.prev_span.len() + 48);
+        out.push('[');
+        if self.timestamp_day > 0 {
+            out.push_str("Day ");
+            out.push_str(&self.timestamp_day.to_string());
+            out.push_str(" | ");
+        }
+        out.push_str(self.role.as_label());
+        if self.is_retired {
+            out.push_str(" | SUPERSEDED");
+        }
+        out.push_str("] ");
+        let prev = self.prev_span.trim();
+        let stmt = self.statement.trim();
+        if !prev.is_empty() && prev != stmt && !stmt.contains(prev) {
+            out.push_str(prev);
+            out.push(' ');
+        }
+        out.push_str(stmt);
+        out
+    }
+}
+
+/// Formats a batch of recalled jobs into a single chronologically ordered block with role and
+/// supersession headers for joint scratch-slot rehydration.
+pub fn format_rehydrate_block(jobs: &[RehydrateJob]) -> String {
+    if jobs.is_empty() {
+        return String::new();
+    }
+    let mut ordered: Vec<&RehydrateJob> = jobs.iter().collect();
+    ordered.sort_by_key(|j| (j.true_pos, j.record_id));
+    let mut out = String::new();
+    for (idx, job) in ordered.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&job.format_line());
+    }
+    out
+}
+
 /// Selects orbital records relevant to `query_text`, faults paged candidates from disk,
 /// and returns budgeted `RehydrateJob` items ready for second-context KV rehydration.
 #[allow(clippy::too_many_arguments)]
@@ -1581,6 +1626,43 @@ mod tests {
         assert!(
             hits.iter().any(|h| h.statement.contains("Kiasma")),
             "buried needle should surface via dual-channel centered cosine: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn format_rehydrate_block_sorts_chronologically_with_role_and_supersede_tags() {
+        let jobs = vec![
+            RehydrateJob {
+                record_id: 2,
+                prev_span: String::new(),
+                statement: "Switched deployment target to eu-west-1.".into(),
+                true_pos: 500,
+                timestamp_day: 4,
+                role: RecordRole::Assistant,
+                score: 10.0,
+                is_retired: false,
+            },
+            RehydrateJob {
+                record_id: 1,
+                prev_span: "Region setup:".into(),
+                statement: "Deployment target is us-east-1.".into(),
+                true_pos: 100,
+                timestamp_day: 1,
+                role: RecordRole::User,
+                score: 5.0,
+                is_retired: true,
+            },
+        ];
+        let block = format_rehydrate_block(&jobs);
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            "[Day 1 | User | SUPERSEDED] Region setup: Deployment target is us-east-1."
+        );
+        assert_eq!(
+            lines[1],
+            "[Day 4 | Assistant] Switched deployment target to eu-west-1."
         );
     }
 }

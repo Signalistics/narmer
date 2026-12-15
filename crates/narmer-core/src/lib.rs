@@ -19,7 +19,7 @@ pub use field::{
 pub use frame::{FramePlan, compute_frame_plan};
 pub use orbital::{
     DenseScorer, FrequencySketch, OrbitalRecord, OrbitalStore, RecordMeta, RecordPayload,
-    RecordRole, RehydrateJob, StatementUnit,
+    RecordRole, RehydrateJob, StatementUnit, format_rehydrate_block,
 };
 pub use rope::RopeTable;
 pub use session::{

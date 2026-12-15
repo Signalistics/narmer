@@ -25,10 +25,11 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 
 | Operation | Hardware | Latency / Throughput |
 | --- | --- | ---: |
-| `narmer-core` parallel ingest (`AVX-512F` + `O(N)` Gram) | x86-64 CPU | **46,825 tok/s** |
+| `narmer-core` parallel ingest (`AVX-512F` + `O(N)` Gram) | x86-64 CPU (Ryzen 9 9900X3D) | **44,000–46,800 tok/s** |
 | `narmer-core` parallel ingest (`NEON` + `O(N)` Gram) | ARM64 Cortex-X925 | **34,342 tok/s** |
-| `narmer-core` 20-head frame materialize | x86-64 / ARM64 | **1.15 ms** / **1.26 ms** |
-| `narmer-gpu` fused bilinear-Gram compaction (HIP) | AMD Radeon AI PRO R9700 (`gfx1201`) | **700 µs** (`0` spills / `0` scratch) |
+| `narmer-core` 20-head interleaved materialize (reusable buffers, `AVX-512F` RoPE) | x86-64 CPU (Ryzen 9 9900X3D) | **0.43 ms** (`0.31 ms` best) |
+| `narmer-core` 10K × 1024d dense recall (1-query / 5-query RRF, `AVX-512F` slab) | x86-64 CPU (Ryzen 9 9900X3D) | **0.29 ms** / **1.24 ms** |
+| `narmer-gpu` fused bilinear-Gram compaction (HIP, kernel / VRAM-resident compactor) | AMD Radeon AI PRO R9700 (`gfx1201`) | **700 µs** / **1.12 ms** (`0` spills / `0` scratch) |
 | `narmer-gpu` fused bilinear-Gram compaction (CUDA) | NVIDIA GB10 (`sm_121`, Linux) | **580 µs** (`1.79e-7` max error) |
 | `narmer-gpu` fused batched 20-head compaction (CUDA) | NVIDIA GeForce RTX 5070 Ti (`sm_120`, Windows 11) | **669 µs** (`725 µs` full 3-stage async pipeline) |
 
@@ -122,12 +123,12 @@ See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the step-by-step recipe to wi
 
 ### Architecture & Kernel Verification
 
-- **Fixed KV frame layout:** `[anchor][gist][recalled][bridge][window]` per global attention layer, supporting `RotateHalf`, `Interleaved`, and Gemma 4 `ProportionalHalf` RoPE (including partial rotary / `NOPE` dims), online spherical topic codebook, `O(N)` bilinear Gram + incremental row-minimum merge caching, L1-resident SoA well metadata, and log-mass attention bias (`α · ln(M)`).
-- **Orbital memory:** Statement segmentation with preceding context spans, NLL surprisal gating, automatic update/supersede chain linking, IDF/BM25 + optional multi-query dense RRF + multi-hop entity/variable graph recall, and Space-Saving frequency sketch.
-- **GPU ISA & parity:** Fused persistent-workgroup bilinear-Gram compaction, batched multi-head dispatch, and async `*_on_stream` 3-stage pipelines verified across:
-  - **AMD R9700 (`gfx1201`, ROCm):** 6/6 parity tests (`<=2.38e-7` RoPE/mat error, `0.00e0` batched vs single-head diff, including Gemma 4 `ProportionalHalf`), `18` kernels, `0` VGPR spills, `0` scratch.
+- **Fixed KV frame layout:** `[anchor][gist][recalled][bridge][window]` per global attention layer, supporting `RotateHalf`, `Interleaved`, and Gemma 4 `ProportionalHalf` RoPE (including partial rotary / `NOPE` dims), online spherical topic codebook, `O(N)` bilinear Gram + incremental row-minimum merge caching, L1-resident SoA well metadata, bounded log-mass attention bias (`min(α · ln(M), mass_bias_max)`), optional BF16 NVMe gist spill (`NMG2`), and full cold session checkpoints (`NMS1`).
+- **Orbital memory:** Statement segmentation with preceding context spans, `RecordRole` (`User`/`Assistant`/`Tool`/`Document`) attribution, cross-turn follow-up enrichment, NLL surprisal gating, automatic update/supersede chain linking, bounded disk-budget eviction, flat contiguous embedding slab with 4-row SIMD scoring, IDF/BM25 + optional multi-query dense RRF + multi-hop entity/variable graph recall, per-record rehydrated KV LRU cache, and Space-Saving frequency sketch.
+- **GPU ISA & parity:** Unified `GpuBackend` (`HipFieldCompactor`/`CudaFieldCompactor`, `HipDenseScorer`/`CudaDenseScorer`) with pinned async 2D DMA VRAM-resident compaction, fused persistent-workgroup bilinear-Gram compaction, batched multi-head dispatch, and async `*_on_stream` 3-stage pipelines verified across:
+  - **AMD R9700 (`gfx1201`, ROCm):** 8/8 parity tests (`<=2.38e-7` RoPE/mat error, `0.00e0` batched vs single-head diff, including Gemma 4 `ProportionalHalf`, `HipDenseScorer`, and VRAM-resident `HipFieldCompactor`), `18` kernels, `0` VGPR spills, `0` scratch.
   - **AMD Strix Halo (`gfx1151`, ROCm):** Fused persistent-workgroup + 20-WGP batched dispatch verified.
-  - **NVIDIA GB10 (`sm_121`, Linux CUDA) & RTX 5070 Ti (`sm_120`, Windows 11 CUDA 13.5):** 7/7 parity tests pass (`<=2.38e-7` error, including Gemma 4 `ProportionalHalf` `8 × 512d`, unaligned `head_dim`, async `*_on_stream` batched pipeline, and `CudaFieldCompactor` end-to-end).
+  - **NVIDIA GB10 (`sm_121`, Linux CUDA) & RTX 5070 Ti (`sm_120`, Windows 11 CUDA 13.5):** 8/8 parity tests pass on GB10 (`<=2.38e-7` error, including Gemma 4 `ProportionalHalf` `8 × 512d`, unaligned `head_dim`, async `*_on_stream` batched pipeline, `CudaDenseScorer`, and VRAM-resident `CudaFieldCompactor` end-to-end).
 
 ## References and Attribution
 

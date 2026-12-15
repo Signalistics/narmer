@@ -853,6 +853,57 @@ fn cuda_field_compactor_end_to_end_parity() {
     eprintln!(
         "CudaFieldCompactor end-to-end (4x2x512d Gemma4, {batch} toks -> {n_slots} slots, {merges} GPU merges): PASS"
     );
+
+    // Verify GPU-resident steady-state compaction matches host-synced compaction exactly.
+    let mut cfg_res = cfg;
+    cfg_res.gist_cap = 128;
+    cfg_res.bridge_cap = 64;
+    cfg_res.window_cap = 64;
+    let mut f_sync = SemanticField::new(cfg_res.clone()).unwrap();
+    let mut f_res = SemanticField::new(cfg_res.clone()).unwrap();
+    let mut c_sync = CudaFieldCompactor::new(num_heads, 1024, cfg_res.head_dim).unwrap();
+    let mut c_res = CudaFieldCompactor::new(num_heads, 1024, cfg_res.head_dim).unwrap();
+
+    let seed = 256usize;
+    let s_ks: Vec<&[f32]> = layer_ks.iter().map(|v| &v[..seed * row_w]).collect();
+    let s_vs: Vec<&[f32]> = layer_vs.iter().map(|v| &v[..seed * row_w]).collect();
+    f_sync.push_token_batch_planar_deferred(&s_ks, &s_vs, &pos[..seed], &toks[..seed]);
+    f_res.push_token_batch_planar_deferred(&s_ks, &s_vs, &pos[..seed], &toks[..seed]);
+    c_sync.compact_field(&mut f_sync).unwrap();
+    c_res.compact_field_resident(&mut f_res).unwrap();
+    assert!(c_res.is_resident());
+
+    for step in 0..5usize {
+        let off = seed + step * 64;
+        let end = off + 64;
+        let step_ks: Vec<&[f32]> = layer_ks.iter().map(|v| &v[off * row_w..end * row_w]).collect();
+        let step_vs: Vec<&[f32]> = layer_vs.iter().map(|v| &v[off * row_w..end * row_w]).collect();
+        f_sync.push_token_batch_planar_deferred(&step_ks, &step_vs, &pos[off..end], &toks[off..end]);
+        f_res.push_token_batch_planar_deferred(&step_ks, &step_vs, &pos[off..end], &toks[off..end]);
+        c_sync.compact_field(&mut f_sync).unwrap();
+        c_res.compact_field_resident(&mut f_res).unwrap();
+    }
+    c_res.sync_resident_to_host(&mut f_res).unwrap();
+
+    let (ns1, k1, v1) = f_sync.materialize_layers_dense_interleaved();
+    let (ns2, k2, v2) = f_res.materialize_layers_dense_interleaved();
+    assert_eq!(ns1, ns2);
+    for l in 0..cfg_res.num_global_layers {
+        let max_k = k1[l]
+            .iter()
+            .zip(&k2[l])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let max_v = v1[l]
+            .iter()
+            .zip(&v2[l])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_k < 1e-4 && max_v < 1e-4,
+            "CUDA resident parity layer {l}: k={max_k} v={max_v}"
+        );
+    }
 }
 
 #[test]
