@@ -2254,28 +2254,26 @@ impl SemanticField {
 
         let true_len = self.true_len;
         let rope = &self.rope;
-        let total_heads = self.heads.len();
-        crate::pool::parallel_for(total_heads, |h_idx| {
-            let l = h_idx / kv_heads;
-            let h = h_idx % kv_heads;
-            // SAFETY: Each `h_idx` writes strictly to columns `[slot * row_w + h * d .. + d]`
-            // within layer `l`, disjoint from every other head `h' != h` and layer `l' != l`.
+        crate::pool::parallel_for(num_layers, |l| {
+            // SAFETY: Each `l` owns `layer_k[l]` and `layer_v[l]` exclusively (strictly disjoint across threads).
             let k_slice = unsafe {
-                let bk = &*(lk_ptr as *const Vec<f32>).add(l);
-                std::slice::from_raw_parts_mut(bk.as_ptr() as *mut f32, needed)
+                let bk = &mut *(lk_ptr as *mut Vec<f32>).add(l);
+                bk.as_mut_slice()
             };
             let v_slice = unsafe {
-                let bv = &*(lv_ptr as *const Vec<f32>).add(l);
-                std::slice::from_raw_parts_mut(bv.as_ptr() as *mut f32, needed)
+                let bv = &mut *(lv_ptr as *mut Vec<f32>).add(l);
+                bv.as_mut_slice()
             };
-            self.heads[h_idx].materialize_dense_into_strided(
-                true_len,
-                rope,
-                k_slice,
-                v_slice,
-                h * d,
-                row_w,
-            );
+            for h in 0..kv_heads {
+                self.heads[l * kv_heads + h].materialize_dense_into_strided(
+                    true_len,
+                    rope,
+                    k_slice,
+                    v_slice,
+                    h * d,
+                    row_w,
+                );
+            }
         });
         n_slots
     }
@@ -2384,5 +2382,97 @@ mod tests {
             "bilinear Gram cache drift too large after {} merges: {max_err}",
             head.total_merges
         );
+    }
+
+    #[test]
+    fn materialize_layers_dense_interleaved_into_matches_dense_reference() {
+        let cfg = NarmerConfig {
+            num_global_layers: 4,
+            num_kv_heads: 2,
+            head_dim: 64,
+            rotary_dim: 32,
+            frame_span: 512,
+            gist_cap: 32,
+            recalled_cap: 64,
+            bridge_cap: 16,
+            window_cap: 32,
+            anchor_cap: 8,
+            ..NarmerConfig::default()
+        };
+        let mut field = SemanticField::new(cfg.clone()).unwrap();
+        let row_w = cfg.num_kv_heads * cfg.head_dim;
+        let total_w = cfg.num_global_layers * row_w;
+
+        for pos in 0..4usize {
+            let k: Vec<f32> = (0..total_w)
+                .map(|i| ((pos * 17 + i) as f32 * 0.07).sin())
+                .collect();
+            let v: Vec<f32> = (0..total_w)
+                .map(|i| ((pos * 13 + i) as f32 * 0.05).cos())
+                .collect();
+            field.push_anchor_token(&k, &v, pos as f32);
+        }
+
+        let n = 128usize;
+        let ks: Vec<Vec<f32>> = (0..cfg.num_global_layers)
+            .map(|l| {
+                (0..n * row_w)
+                    .map(|i| (((l + 1) * 31 + i) as f32 * 0.03).sin())
+                    .collect()
+            })
+            .collect();
+        let vs: Vec<Vec<f32>> = (0..cfg.num_global_layers)
+            .map(|l| {
+                (0..n * row_w)
+                    .map(|i| (((l + 1) * 29 + i) as f32 * 0.04).cos())
+                    .collect()
+            })
+            .collect();
+        let k_refs: Vec<&[f32]> = ks.iter().map(Vec::as_slice).collect();
+        let v_refs: Vec<&[f32]> = vs.iter().map(Vec::as_slice).collect();
+        let pos: Vec<f32> = (0..n).map(|i| (4 + i) as f32).collect();
+        let tids: Vec<u32> = (0..n).map(|i| (10 + i) as u32).collect();
+        field.push_token_batch_planar(&k_refs, &v_refs, &pos, &tids);
+        field.flush_bridges();
+
+        for i in 0..24usize {
+            let k: Vec<f32> = (0..total_w)
+                .map(|j| ((i * 19 + j) as f32 * 0.06).sin())
+                .collect();
+            let v: Vec<f32> = (0..total_w)
+                .map(|j| ((i * 23 + j) as f32 * 0.08).cos())
+                .collect();
+            field.push_recalled_token(&k, &v, (4 + i) as f32, 20 + i as u64);
+        }
+
+        let frames = field.materialize_all_dense();
+        let n_ref = frames[0].len;
+        let mut lk = vec![Vec::new(); cfg.num_global_layers];
+        let mut lv = vec![Vec::new(); cfg.num_global_layers];
+
+        // Run twice to exercise both fresh allocation and buffer reuse.
+        for _ in 0..2 {
+            let n_got = field.materialize_layers_dense_interleaved_into(&mut lk, &mut lv);
+            assert_eq!(n_got, n_ref);
+            for l in 0..cfg.num_global_layers {
+                for slot in 0..n_ref {
+                    for h in 0..cfg.num_kv_heads {
+                        let f = &frames[l * cfg.num_kv_heads + h];
+                        let src_off = slot * cfg.head_dim;
+                        let dst_off = slot * row_w + h * cfg.head_dim;
+                        assert_eq!(
+                            &lk[l][dst_off..dst_off + cfg.head_dim],
+                            &f.k_frame[src_off..src_off + cfg.head_dim],
+                            "K mismatch at layer={l} head={h} slot={slot}"
+                        );
+                        assert_eq!(
+                            &lv[l][dst_off..dst_off + cfg.head_dim],
+                            &f.v_frame[src_off..src_off + cfg.head_dim],
+                            "V mismatch at layer={l} head={h} slot={slot}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
