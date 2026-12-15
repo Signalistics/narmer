@@ -1768,7 +1768,8 @@ impl SemanticField {
         &self.sink_tokens
     }
 
-    pub(crate) fn set_true_len(&mut self, true_len: u64) {
+    /// Sets the logical chronological token length (used when Tier 1 runs externally on GPU via `ZeroCopyField`).
+    pub fn set_true_len(&mut self, true_len: u64) {
         self.true_len = true_len;
     }
 

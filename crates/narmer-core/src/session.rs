@@ -158,6 +158,19 @@ impl NarmerSession {
         self.dense_scorer.is_some()
     }
 
+    /// Sets the logical chronological token length when Tier 1 is managed externally (for example
+    /// on GPU via `narmer_gpu::AnyZeroCopyField`) so Tier 2 orbital recall knows which records
+    /// have aged past the live window.
+    pub fn set_true_len(&mut self, true_len: u64) {
+        self.field.set_true_len(true_len);
+    }
+
+    /// Advances the logical chronological token length by `delta` when Tier 1 is managed externally.
+    pub fn advance_true_len(&mut self, delta: u64) {
+        let next = self.field.true_len().saturating_add(delta);
+        self.field.set_true_len(next);
+    }
+
     /// Spills Tier 1 gist wells to NVMe using the configured `gist_spill_path` and frees host RAM.
     pub fn spill_gist_to_nvme(&mut self) -> io::Result<u64> {
         let path = self
