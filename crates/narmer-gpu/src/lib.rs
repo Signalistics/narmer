@@ -35,6 +35,60 @@ pub mod kernel_names {
     pub const INIT_SIM_TILED64_BATCHED: &str = "nm_init_sim_tiled64_batched";
     pub const MERGE_LOOP_FUSED: &str = "nm_merge_loop_fused";
     pub const DENSE_SCORE_BATCH: &str = "nm_dense_score_batch";
+    pub const INGEST_KV_CACHE_BATCHED: &str = "nm_ingest_kv_cache_batched";
+    pub const MATERIALIZE_WELLS_TO_KV_CACHE_BATCHED: &str =
+        "nm_materialize_wells_to_kv_cache_batched";
+    pub const SHIFT_KV_CACHE_BATCHED: &str = "nm_shift_kv_cache_batched";
+    pub const REPACK_WELLS_BATCHED: &str = "nm_repack_wells_batched";
+}
+
+/// Element data type of an engine's GPU-resident KV cache tensor.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvDtype {
+    F32 = 0,
+    Bf16 = 1,
+    F16 = 2,
+}
+
+impl KvDtype {
+    pub const fn elem_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 | Self::F16 => 2,
+        }
+    }
+}
+
+/// Stride and dtype description of a per-layer engine KV cache tensor on GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvCacheLayout {
+    /// Stride in elements between consecutive token slots (`slot + 1`).
+    pub slot_stride: u64,
+    /// Stride in elements between consecutive KV heads (`kv_head + 1`).
+    pub head_stride: u64,
+    /// Element storage dtype in the engine KV cache (`F32`, `Bf16`, or `F16`).
+    pub dtype: KvDtype,
+}
+
+impl KvCacheLayout {
+    /// Standard interleaved layout `[max_slots, num_kv_heads, head_dim]` (Hipfire, Tessera, llama.cpp).
+    pub const fn interleaved(num_kv_heads: usize, head_dim: usize, dtype: KvDtype) -> Self {
+        Self {
+            slot_stride: (num_kv_heads * head_dim) as u64,
+            head_stride: head_dim as u64,
+            dtype,
+        }
+    }
+
+    /// Head-major planar layout `[num_kv_heads, max_slots, head_dim]` (vLLM, FlashAttention).
+    pub const fn head_major(max_slots: usize, head_dim: usize, dtype: KvDtype) -> Self {
+        Self {
+            slot_stride: head_dim as u64,
+            head_stride: (max_slots * head_dim) as u64,
+            dtype,
+        }
+    }
 }
 
 /// Device launch grid dimensions `(grid_x, block_x)` for each Tier 1 GPU op.

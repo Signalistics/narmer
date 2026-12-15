@@ -5,8 +5,10 @@ use std::ptr;
 
 use narmer_core::NarmerConfig;
 
-use crate::NmMergeParams;
-pub use crate::backend::{GpuBackend, GpuBuf, GpuDenseScorer, GpuFieldCompactor, NmPairResult};
+use crate::{KvCacheLayout, NmMergeParams};
+pub use crate::backend::{
+    GpuBackend, GpuBuf, GpuDenseScorer, GpuFieldCompactor, GpuZeroCopyField, NmPairResult,
+};
 
 const HIP_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 const HIP_MEMCPY_DEVICE_TO_HOST: i32 = 2;
@@ -155,6 +157,110 @@ unsafe extern "C" {
         dim: u32,
         stream: *mut c_void,
     ) -> i32;
+
+    fn nm_hip_launch_ingest_kv_cache_batched(
+        layer_k_ptrs: *const *const c_void,
+        layer_v_ptrs: *const *const c_void,
+        stored_pos_arr: *const f32,
+        inv_freq: *const f32,
+        k_pre_wells: *mut f32,
+        v_wells: *mut f32,
+        k_norm_wells: *mut f32,
+        mass_wells: *mut f32,
+        true_pos_wells: *mut f64,
+        read_ema_wells: *mut f32,
+        topic_wells: *mut u16,
+        num_global_layers: u32,
+        num_kv_heads: u32,
+        kv_slot_stride: u64,
+        kv_head_stride: u64,
+        kv_dtype: u32,
+        src_slot_start: u32,
+        count: u32,
+        stored_pos_start: f32,
+        true_pos_start: u64,
+        well_stride: u32,
+        dst_well_offset: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        rope_layout: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn nm_hip_launch_materialize_wells_to_kv_cache_batched(
+        k_pre_wells: *const f32,
+        v_wells: *const f32,
+        mass_wells: *const f32,
+        delta_pos: *const f32,
+        inv_freq: *const f32,
+        layer_k_ptrs: *const *mut c_void,
+        layer_v_ptrs: *const *mut c_void,
+        attn_bias_out: *mut f32,
+        num_global_layers: u32,
+        num_kv_heads: u32,
+        kv_slot_stride: u64,
+        kv_head_stride: u64,
+        kv_dtype: u32,
+        well_stride: u32,
+        src_well_offset: u32,
+        dst_slot_start: u32,
+        n_slots: u32,
+        bias_stride: u32,
+        dst_pos_start: f32,
+        head_dim: u32,
+        rotary_dim: u32,
+        rope_layout: u32,
+        mass_bias_alpha: f32,
+        mass_bias_max: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn nm_hip_launch_shift_kv_cache_batched(
+        src_k_ptrs: *const *const c_void,
+        src_v_ptrs: *const *const c_void,
+        dst_k_ptrs: *const *mut c_void,
+        dst_v_ptrs: *const *mut c_void,
+        inv_freq: *const f32,
+        num_global_layers: u32,
+        num_kv_heads: u32,
+        src_slot_stride: u64,
+        src_head_stride: u64,
+        src_dtype: u32,
+        src_slot_start: u32,
+        dst_slot_stride: u64,
+        dst_head_stride: u64,
+        dst_dtype: u32,
+        dst_slot_start: u32,
+        count: u32,
+        delta_pos: f32,
+        head_dim: u32,
+        rotary_dim: u32,
+        rope_layout: u32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn nm_hip_launch_repack_wells_batched(
+        src_k: *const f32,
+        src_v: *const f32,
+        src_kn: *const f32,
+        src_m: *const f32,
+        src_tp: *const f64,
+        src_r: *const f32,
+        src_t: *const u16,
+        dst_k: *mut f32,
+        dst_v: *mut f32,
+        dst_kn: *mut f32,
+        dst_m: *mut f32,
+        dst_tp: *mut f64,
+        dst_r: *mut f32,
+        dst_t: *mut u16,
+        num_heads: u32,
+        src_stride: u32,
+        dst_stride: u32,
+        count: u32,
+        head_dim: u32,
+        stream: *mut c_void,
+    ) -> i32;
 }
 
 /// Marker type for the ROCm/HIP [`GpuBackend`].
@@ -185,6 +291,15 @@ impl GpuBackend for HipBackend {
 
     unsafe fn memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32 {
         unsafe { hipMemcpyAsync(dst, src, bytes, HIP_MEMCPY_HOST_TO_DEVICE, ptr::null_mut()) }
+    }
+
+    unsafe fn memcpy_h2d_on_stream(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32 {
+        unsafe { hipMemcpyAsync(dst, src, bytes, HIP_MEMCPY_HOST_TO_DEVICE, stream) }
     }
 
     unsafe fn memcpy_h2d_2d(
@@ -303,6 +418,248 @@ impl GpuBackend for HipBackend {
         )
     }
 
+    unsafe fn launch_merge_to_budget_batched_on_stream(
+        k_pre: &mut HipBuf<f32>,
+        v: &mut HipBuf<f32>,
+        k_norm: &mut HipBuf<f32>,
+        mass: &mut HipBuf<f32>,
+        true_pos: &mut HipBuf<f64>,
+        read_ema: &mut HipBuf<f32>,
+        topics: &mut HipBuf<u16>,
+        row_best: &mut HipBuf<NmPairResult>,
+        global_best: &mut HipBuf<NmPairResult>,
+        num_heads: usize,
+        n_wells: usize,
+        target_cap: usize,
+        cfg: &NarmerConfig,
+        focus_topic: Option<u16>,
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        unsafe {
+            launch_merge_to_budget_batched_on_stream(
+                k_pre,
+                v,
+                k_norm,
+                mass,
+                true_pos,
+                read_ema,
+                topics,
+                row_best,
+                global_best,
+                num_heads,
+                n_wells,
+                target_cap,
+                cfg,
+                focus_topic,
+                stream,
+            )
+        }
+    }
+
+    unsafe fn launch_ingest_kv_cache_batched(
+        layer_k_ptrs: *const *const c_void,
+        layer_v_ptrs: *const *const c_void,
+        stored_pos_arr: *const f32,
+        inv_freq: &HipBuf<f32>,
+        k_pre_wells: &mut HipBuf<f32>,
+        v_wells: &mut HipBuf<f32>,
+        k_norm_wells: &mut HipBuf<f32>,
+        mass_wells: &mut HipBuf<f32>,
+        true_pos_wells: &mut HipBuf<f64>,
+        read_ema_wells: &mut HipBuf<f32>,
+        topic_wells: &mut HipBuf<u16>,
+        num_global_layers: usize,
+        num_kv_heads: usize,
+        layout: KvCacheLayout,
+        src_slot_start: usize,
+        count: usize,
+        stored_pos_start: f32,
+        true_pos_start: u64,
+        well_stride: usize,
+        dst_well_offset: usize,
+        cfg: &NarmerConfig,
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        let rc = unsafe {
+            nm_hip_launch_ingest_kv_cache_batched(
+                layer_k_ptrs,
+                layer_v_ptrs,
+                stored_pos_arr,
+                inv_freq.as_ptr(),
+                k_pre_wells.as_mut_ptr(),
+                v_wells.as_mut_ptr(),
+                k_norm_wells.as_mut_ptr(),
+                mass_wells.as_mut_ptr(),
+                true_pos_wells.as_mut_ptr(),
+                read_ema_wells.as_mut_ptr(),
+                topic_wells.as_mut_ptr(),
+                num_global_layers as u32,
+                num_kv_heads as u32,
+                layout.slot_stride,
+                layout.head_stride,
+                layout.dtype as u32,
+                src_slot_start as u32,
+                count as u32,
+                stored_pos_start,
+                true_pos_start,
+                well_stride as u32,
+                dst_well_offset as u32,
+                cfg.head_dim as u32,
+                cfg.rotary_dim as u32,
+                cfg.rope_layout as u32,
+                stream,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    unsafe fn launch_materialize_wells_to_kv_cache_batched(
+        k_pre_wells: &HipBuf<f32>,
+        v_wells: &HipBuf<f32>,
+        mass_wells: &HipBuf<f32>,
+        delta_pos: *const f32,
+        inv_freq: &HipBuf<f32>,
+        layer_k_ptrs: *const *mut c_void,
+        layer_v_ptrs: *const *mut c_void,
+        attn_bias_out: *mut f32,
+        num_global_layers: usize,
+        num_kv_heads: usize,
+        layout: KvCacheLayout,
+        well_stride: usize,
+        src_well_offset: usize,
+        dst_slot_start: usize,
+        n_slots: usize,
+        bias_stride: usize,
+        dst_pos_start: f32,
+        cfg: &NarmerConfig,
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        let rc = unsafe {
+            nm_hip_launch_materialize_wells_to_kv_cache_batched(
+                k_pre_wells.as_ptr(),
+                v_wells.as_ptr(),
+                mass_wells.as_ptr(),
+                delta_pos,
+                inv_freq.as_ptr(),
+                layer_k_ptrs,
+                layer_v_ptrs,
+                attn_bias_out,
+                num_global_layers as u32,
+                num_kv_heads as u32,
+                layout.slot_stride,
+                layout.head_stride,
+                layout.dtype as u32,
+                well_stride as u32,
+                src_well_offset as u32,
+                dst_slot_start as u32,
+                n_slots as u32,
+                bias_stride as u32,
+                dst_pos_start,
+                cfg.head_dim as u32,
+                cfg.rotary_dim as u32,
+                cfg.rope_layout as u32,
+                cfg.mass_bias_alpha,
+                cfg.mass_bias_max,
+                stream,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    unsafe fn launch_shift_kv_cache_batched(
+        src_k_ptrs: *const *const c_void,
+        src_v_ptrs: *const *const c_void,
+        dst_k_ptrs: *const *mut c_void,
+        dst_v_ptrs: *const *mut c_void,
+        inv_freq: &HipBuf<f32>,
+        num_global_layers: usize,
+        num_kv_heads: usize,
+        src_layout: KvCacheLayout,
+        src_slot_start: usize,
+        dst_layout: KvCacheLayout,
+        dst_slot_start: usize,
+        count: usize,
+        delta_pos: f32,
+        cfg: &NarmerConfig,
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        let rc = unsafe {
+            nm_hip_launch_shift_kv_cache_batched(
+                src_k_ptrs,
+                src_v_ptrs,
+                dst_k_ptrs,
+                dst_v_ptrs,
+                inv_freq.as_ptr(),
+                num_global_layers as u32,
+                num_kv_heads as u32,
+                src_layout.slot_stride,
+                src_layout.head_stride,
+                src_layout.dtype as u32,
+                src_slot_start as u32,
+                dst_layout.slot_stride,
+                dst_layout.head_stride,
+                dst_layout.dtype as u32,
+                dst_slot_start as u32,
+                count as u32,
+                delta_pos,
+                cfg.head_dim as u32,
+                cfg.rotary_dim as u32,
+                cfg.rope_layout as u32,
+                stream,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    unsafe fn launch_repack_wells_batched(
+        src_k: &HipBuf<f32>,
+        src_v: &HipBuf<f32>,
+        src_kn: &HipBuf<f32>,
+        src_m: &HipBuf<f32>,
+        src_tp: &HipBuf<f64>,
+        src_r: &HipBuf<f32>,
+        src_t: &HipBuf<u16>,
+        dst_k: &mut HipBuf<f32>,
+        dst_v: &mut HipBuf<f32>,
+        dst_kn: &mut HipBuf<f32>,
+        dst_m: &mut HipBuf<f32>,
+        dst_tp: &mut HipBuf<f64>,
+        dst_r: &mut HipBuf<f32>,
+        dst_t: &mut HipBuf<u16>,
+        num_heads: usize,
+        src_stride: usize,
+        dst_stride: usize,
+        count: usize,
+        head_dim: usize,
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        let rc = unsafe {
+            nm_hip_launch_repack_wells_batched(
+                src_k.as_ptr(),
+                src_v.as_ptr(),
+                src_kn.as_ptr(),
+                src_m.as_ptr(),
+                src_tp.as_ptr(),
+                src_r.as_ptr(),
+                src_t.as_ptr(),
+                dst_k.as_mut_ptr(),
+                dst_v.as_mut_ptr(),
+                dst_kn.as_mut_ptr(),
+                dst_m.as_mut_ptr(),
+                dst_tp.as_mut_ptr(),
+                dst_r.as_mut_ptr(),
+                dst_t.as_mut_ptr(),
+                num_heads as u32,
+                src_stride as u32,
+                dst_stride as u32,
+                count as u32,
+                head_dim as u32,
+                stream,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
     fn launch_dense_score_batch(
         queries: &HipBuf<f32>,
         docs: &HipBuf<f32>,
@@ -323,6 +680,9 @@ pub type HipFieldCompactor = GpuFieldCompactor<HipBackend>;
 
 /// GPU VRAM-resident orbital dense similarity scorer (`Q @ D^T`) over ROCm/HIP.
 pub type HipDenseScorer = GpuDenseScorer<HipBackend>;
+
+/// 100% zero-copy GPU-to-GPU Tier 1 field workspace over ROCm/HIP (native FP32/BF16/FP16 KV caches).
+pub type HipZeroCopyField = GpuZeroCopyField<HipBackend>;
 
 /// Synchronizes the active HIP device.
 pub fn device_synchronize() -> Result<(), i32> {

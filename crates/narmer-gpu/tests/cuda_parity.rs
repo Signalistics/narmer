@@ -1016,3 +1016,270 @@ fn cuda_dense_scorer_matches_cpu_and_session_recall() {
             .any(|j| j.statement.contains("SAPPHIRE-ORBIT-42"))
     );
 }
+
+#[test]
+fn cuda_zero_copy_kv_cache_f32_bf16_f16_parity() {
+    use narmer_core::RopeTable;
+    use narmer_gpu::{KvCacheLayout, KvDtype, cuda::CudaZeroCopyField};
+    use std::ffi::c_void;
+
+    fn f32_to_bf16_bits(x: f32) -> u16 {
+        let u = x.to_bits();
+        if (u & 0x7f80_0000) == 0x7f80_0000 && (u & 0x007f_ffff) != 0 {
+            return ((u >> 16) | 0x0040) as u16;
+        }
+        let bias = 0x0000_7fff + ((u >> 16) & 1);
+        ((u.wrapping_add(bias)) >> 16) as u16
+    }
+
+    fn bf16_bits_to_f32(h: u16) -> f32 {
+        f32::from_bits(u32::from(h) << 16)
+    }
+
+    fn f32_to_f16_bits(x: f32) -> u16 {
+        let u = x.to_bits();
+        let sign = (u >> 16) & 0x8000;
+        let exp = (u >> 23) & 0xff;
+        let mant = u & 0x007f_ffff;
+        if exp == 0xff {
+            return (sign | if mant != 0 { 0x7e00 | (mant >> 13) } else { 0x7c00 }) as u16;
+        }
+        let unbiased = exp as i32 - 127;
+        if unbiased > 15 {
+            return (sign | 0x7c00) as u16;
+        }
+        if unbiased < -14 {
+            if unbiased < -25 {
+                return sign as u16;
+            }
+            let sig = mant | 0x0080_0000;
+            let shift = (-14 - unbiased) as u32 + 13;
+            let half = 1u32 << (shift - 1);
+            let lsb = (sig >> shift) & 1;
+            return (sign | ((sig + half - 1 + lsb) >> shift)) as u16;
+        }
+        let mut h_bits = (((unbiased + 15) as u32) << 10) | (mant >> 13);
+        let rem = mant & 0x1fff;
+        if rem > 0x1000 || (rem == 0x1000 && (h_bits & 1) != 0) {
+            h_bits += 1;
+        }
+        (sign | h_bits) as u16
+    }
+
+    fn f16_bits_to_f32(h: u16) -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let mant = u32::from(h & 0x03ff);
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let f = (mant as f32) * (1.0 / 16_777_216.0);
+            return if sign != 0 { -f } else { f };
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
+        }
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+
+    let cases = [
+        (KvDtype::F32, true, RopeLayout::RotateHalf, 256usize, 64usize, 1e-4_f32),
+        (KvDtype::Bf16, true, RopeLayout::RotateHalf, 256, 64, 2.5e-2),
+        (KvDtype::F16, false, RopeLayout::ProportionalHalf, 256, 64, 5e-3),
+    ];
+
+    for (dtype, interleaved, rope_layout, head_dim, rotary_dim, tol) in cases {
+        let cfg = NarmerConfig {
+            num_global_layers: 2,
+            num_kv_heads: 2,
+            head_dim,
+            rotary_dim,
+            rope_layout,
+            rope_theta: 1_000_000.0,
+            anchor_cap: 16,
+            gist_cap: 64,
+            recalled_cap: 0,
+            bridge_cap: 32,
+            window_cap: 48,
+            frame_span: 256,
+            mass_bias_alpha: 1.0,
+            mass_bias_max: 2.0,
+            ..NarmerConfig::default()
+        };
+        let max_slots = 256usize;
+        let layout = if interleaved {
+            KvCacheLayout::interleaved(cfg.num_kv_heads, head_dim, dtype)
+        } else {
+            KvCacheLayout::head_major(max_slots, head_dim, dtype)
+        };
+        let layer_elems = max_slots * cfg.num_kv_heads * head_dim;
+        let num_heads = cfg.num_global_layers * cfg.num_kv_heads;
+        let rope = RopeTable::new(head_dim, rotary_dim, rope_layout, cfg.rope_theta, 1.0, None);
+
+        let total_prefill = 160usize;
+        let mut h_k_f32 = vec![vec![0.0_f32; layer_elems]; cfg.num_global_layers];
+        let mut h_v_f32 = vec![vec![0.0_f32; layer_elems]; cfg.num_global_layers];
+        for l in 0..cfg.num_global_layers {
+            for s in 0..total_prefill {
+                for kh in 0..cfg.num_kv_heads {
+                    let base = s * layout.slot_stride as usize + kh * layout.head_stride as usize;
+                    for d in 0..head_dim {
+                        h_k_f32[l][base + d] =
+                            ((l * 13 + kh * 7 + s) as f32 * 0.11 + d as f32 * 0.017).sin();
+                        h_v_f32[l][base + d] =
+                            ((l * 11 + kh * 5 + s) as f32 * 0.09 + d as f32 * 0.023).cos();
+                    }
+                }
+            }
+        }
+
+        let mut dev_k_f32: Vec<CudaBuf<f32>> = Vec::new();
+        let mut dev_v_f32: Vec<CudaBuf<f32>> = Vec::new();
+        let mut dev_k_u16: Vec<CudaBuf<u16>> = Vec::new();
+        let mut dev_v_u16: Vec<CudaBuf<u16>> = Vec::new();
+        let mut k_ptrs: Vec<*mut c_void> = Vec::new();
+        let mut v_ptrs: Vec<*mut c_void> = Vec::new();
+
+        for l in 0..cfg.num_global_layers {
+            match dtype {
+                KvDtype::F32 => {
+                    let bk = CudaBuf::from_slice(&h_k_f32[l]).unwrap();
+                    let bv = CudaBuf::from_slice(&h_v_f32[l]).unwrap();
+                    k_ptrs.push(bk.as_ptr() as *mut c_void);
+                    v_ptrs.push(bv.as_ptr() as *mut c_void);
+                    dev_k_f32.push(bk);
+                    dev_v_f32.push(bv);
+                }
+                KvDtype::Bf16 | KvDtype::F16 => {
+                    let enc = if dtype == KvDtype::Bf16 {
+                        f32_to_bf16_bits
+                    } else {
+                        f32_to_f16_bits
+                    };
+                    let ku: Vec<u16> = h_k_f32[l].iter().map(|&x| enc(x)).collect();
+                    let vu: Vec<u16> = h_v_f32[l].iter().map(|&x| enc(x)).collect();
+                    let bk = CudaBuf::from_slice(&ku).unwrap();
+                    let bv = CudaBuf::from_slice(&vu).unwrap();
+                    k_ptrs.push(bk.as_ptr() as *mut c_void);
+                    v_ptrs.push(bv.as_ptr() as *mut c_void);
+                    dev_k_u16.push(bk);
+                    dev_v_u16.push(bv);
+                }
+            }
+        }
+
+        let mut zc = CudaZeroCopyField::new(cfg.clone()).expect("CudaZeroCopyField::new");
+        let mut d_bias = CudaBuf::<f32>::alloc(num_heads * max_slots).unwrap();
+        d_bias.upload(&vec![0.0_f32; num_heads * max_slots]).unwrap();
+
+        let (merges, active_wells) = unsafe {
+            zc.step_compact_and_materialize_on_stream(
+                &k_ptrs,
+                &v_ptrs,
+                Some((&mut d_bias, max_slots)),
+                layout,
+                16,
+                96,
+                16.0,
+                16,
+                16,
+                16.0,
+                112,
+                80,
+                48,
+                80.0 - 112.0,
+                None,
+                std::ptr::null_mut(),
+            )
+            .expect("step_compact_and_materialize_on_stream")
+        };
+        device_synchronize().expect("sync");
+        assert_eq!(active_wells, 64);
+        assert_eq!(merges, ((96 - 64) * num_heads) as u64);
+
+        let mut h_bias = vec![0.0_f32; num_heads * max_slots];
+        d_bias.download(&mut h_bias).unwrap();
+        for h in 0..num_heads {
+            let mut nonzero_bias = 0usize;
+            for s in 16..80 {
+                let b = h_bias[h * max_slots + s];
+                assert!(b.is_finite() && (0.0..=cfg.mass_bias_max + 1e-5).contains(&b));
+                if b > 0.0 {
+                    nonzero_bias += 1;
+                }
+            }
+            assert!(nonzero_bias > 0, "expected merged gist wells with mass > 1");
+        }
+
+        let mut max_win_k_err = 0.0_f32;
+        let mut max_win_v_err = 0.0_f32;
+        let mut cpu_rot = vec![0.0_f32; head_dim];
+        for l in 0..cfg.num_global_layers {
+            let (out_k, out_v): (Vec<f32>, Vec<f32>) = match dtype {
+                KvDtype::F32 => {
+                    let mut ok = vec![0.0_f32; layer_elems];
+                    let mut ov = vec![0.0_f32; layer_elems];
+                    dev_k_f32[l].download(&mut ok).unwrap();
+                    dev_v_f32[l].download(&mut ov).unwrap();
+                    (ok, ov)
+                }
+                KvDtype::Bf16 | KvDtype::F16 => {
+                    let dec = if dtype == KvDtype::Bf16 {
+                        bf16_bits_to_f32
+                    } else {
+                        f16_bits_to_f32
+                    };
+                    let mut ok = vec![0_u16; layer_elems];
+                    let mut ov = vec![0_u16; layer_elems];
+                    dev_k_u16[l].download(&mut ok).unwrap();
+                    dev_v_u16[l].download(&mut ov).unwrap();
+                    (
+                        ok.into_iter().map(dec).collect(),
+                        ov.into_iter().map(dec).collect(),
+                    )
+                }
+            };
+
+            for w in 0..48usize {
+                for kh in 0..cfg.num_kv_heads {
+                    let orig_base =
+                        (112 + w) * layout.slot_stride as usize + kh * layout.head_stride as usize;
+                    let dst_base =
+                        (80 + w) * layout.slot_stride as usize + kh * layout.head_stride as usize;
+                    rope.rotate(
+                        &h_k_f32[l][orig_base..orig_base + head_dim],
+                        &mut cpu_rot,
+                        -32.0,
+                    );
+                    for d in 0..head_dim {
+                        max_win_k_err = max_win_k_err.max((out_k[dst_base + d] - cpu_rot[d]).abs());
+                        max_win_v_err =
+                            max_win_v_err.max((out_v[dst_base + d] - h_v_f32[l][orig_base + d]).abs());
+                    }
+                }
+            }
+            for s in 16..80usize {
+                for kh in 0..cfg.num_kv_heads {
+                    let base = s * layout.slot_stride as usize + kh * layout.head_stride as usize;
+                    let norm: f32 = out_k[base..base + head_dim]
+                        .iter()
+                        .map(|&x| {
+                            assert!(x.is_finite());
+                            x * x
+                        })
+                        .sum::<f32>()
+                        .sqrt();
+                    assert!(norm > 0.1, "gist slot {s} collapsed unexpectedly");
+                }
+            }
+        }
+        assert!(
+            max_win_k_err < tol && max_win_v_err < tol,
+            "CUDA zero-copy dtype={dtype:?} interleaved={interleaved} window err: k={max_win_k_err} v={max_win_v_err} (tol={tol})"
+        );
+        eprintln!(
+            "CUDA CudaZeroCopyField dtype={dtype:?} interleaved={interleaved} layout={rope_layout:?} PASS: win_k_err={max_win_k_err:.2e}, win_v_err={max_win_v_err:.2e}"
+        );
+    }
+}

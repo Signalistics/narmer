@@ -6,7 +6,9 @@ use std::io;
 use std::marker::PhantomData;
 use std::ptr;
 
-use narmer_core::{DenseScorer, NarmerConfig, SemanticField};
+use narmer_core::{DenseScorer, NarmerConfig, RopeTable, SemanticField};
+
+use crate::{KvCacheLayout, KvDtype};
 
 pub(crate) const MAX_FUSED_WELLS: usize = 1024;
 
@@ -40,6 +42,14 @@ pub trait GpuBackend: 'static {
     /// # Safety
     /// Asynchronous default-stream H2D copy; `src` must remain valid until device sync.
     unsafe fn memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    /// # Safety
+    /// Asynchronous stream-specific H2D copy; `src` must remain valid until `stream` completes.
+    unsafe fn memcpy_h2d_on_stream(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
     /// # Safety
     /// Strided 2D host-to-device copy (`height` rows of `width` bytes).
     unsafe fn memcpy_h2d_2d(
@@ -107,6 +117,137 @@ pub trait GpuBackend: 'static {
         target_cap: usize,
         cfg: &NarmerConfig,
         focus_topic: Option<u16>,
+    ) -> Result<(), i32>
+    where
+        Self: Sized;
+
+    /// # Safety
+    /// Enqueues batched merge on `stream` without syncing; buffers must remain live until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_merge_to_budget_batched_on_stream(
+        k_pre: &mut GpuBuf<Self, f32>,
+        v: &mut GpuBuf<Self, f32>,
+        k_norm: &mut GpuBuf<Self, f32>,
+        mass: &mut GpuBuf<Self, f32>,
+        true_pos: &mut GpuBuf<Self, f64>,
+        read_ema: &mut GpuBuf<Self, f32>,
+        topics: &mut GpuBuf<Self, u16>,
+        row_best: &mut GpuBuf<Self, NmPairResult>,
+        global_best: &mut GpuBuf<Self, NmPairResult>,
+        num_heads: usize,
+        n_wells: usize,
+        target_cap: usize,
+        cfg: &NarmerConfig,
+        focus_topic: Option<u16>,
+        stream: *mut c_void,
+    ) -> Result<(), i32>
+    where
+        Self: Sized;
+
+    /// # Safety
+    /// Enqueues zero-copy KV-cache ingest into VRAM wells on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_ingest_kv_cache_batched(
+        layer_k_ptrs: *const *const c_void,
+        layer_v_ptrs: *const *const c_void,
+        stored_pos_arr: *const f32,
+        inv_freq: &GpuBuf<Self, f32>,
+        k_pre_wells: &mut GpuBuf<Self, f32>,
+        v_wells: &mut GpuBuf<Self, f32>,
+        k_norm_wells: &mut GpuBuf<Self, f32>,
+        mass_wells: &mut GpuBuf<Self, f32>,
+        true_pos_wells: &mut GpuBuf<Self, f64>,
+        read_ema_wells: &mut GpuBuf<Self, f32>,
+        topic_wells: &mut GpuBuf<Self, u16>,
+        num_global_layers: usize,
+        num_kv_heads: usize,
+        layout: KvCacheLayout,
+        src_slot_start: usize,
+        count: usize,
+        stored_pos_start: f32,
+        true_pos_start: u64,
+        well_stride: usize,
+        dst_well_offset: usize,
+        cfg: &NarmerConfig,
+        stream: *mut c_void,
+    ) -> Result<(), i32>
+    where
+        Self: Sized;
+
+    /// # Safety
+    /// Enqueues zero-copy well materialization directly into engine KV cache device pointers on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_materialize_wells_to_kv_cache_batched(
+        k_pre_wells: &GpuBuf<Self, f32>,
+        v_wells: &GpuBuf<Self, f32>,
+        mass_wells: &GpuBuf<Self, f32>,
+        delta_pos: *const f32,
+        inv_freq: &GpuBuf<Self, f32>,
+        layer_k_ptrs: *const *mut c_void,
+        layer_v_ptrs: *const *mut c_void,
+        attn_bias_out: *mut f32,
+        num_global_layers: usize,
+        num_kv_heads: usize,
+        layout: KvCacheLayout,
+        well_stride: usize,
+        src_well_offset: usize,
+        dst_slot_start: usize,
+        n_slots: usize,
+        bias_stride: usize,
+        dst_pos_start: f32,
+        cfg: &NarmerConfig,
+        stream: *mut c_void,
+    ) -> Result<(), i32>
+    where
+        Self: Sized;
+
+    /// # Safety
+    /// Enqueues zero-copy composed-RoPE KV cache shift between device pointer tables on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_shift_kv_cache_batched(
+        src_k_ptrs: *const *const c_void,
+        src_v_ptrs: *const *const c_void,
+        dst_k_ptrs: *const *mut c_void,
+        dst_v_ptrs: *const *mut c_void,
+        inv_freq: &GpuBuf<Self, f32>,
+        num_global_layers: usize,
+        num_kv_heads: usize,
+        src_layout: KvCacheLayout,
+        src_slot_start: usize,
+        dst_layout: KvCacheLayout,
+        dst_slot_start: usize,
+        count: usize,
+        delta_pos: f32,
+        cfg: &NarmerConfig,
+        stream: *mut c_void,
+    ) -> Result<(), i32>
+    where
+        Self: Sized;
+
+    /// # Safety
+    /// Enqueues VRAM well-stride repack on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_repack_wells_batched(
+        src_k: &GpuBuf<Self, f32>,
+        src_v: &GpuBuf<Self, f32>,
+        src_kn: &GpuBuf<Self, f32>,
+        src_m: &GpuBuf<Self, f32>,
+        src_tp: &GpuBuf<Self, f64>,
+        src_r: &GpuBuf<Self, f32>,
+        src_t: &GpuBuf<Self, u16>,
+        dst_k: &mut GpuBuf<Self, f32>,
+        dst_v: &mut GpuBuf<Self, f32>,
+        dst_kn: &mut GpuBuf<Self, f32>,
+        dst_m: &mut GpuBuf<Self, f32>,
+        dst_tp: &mut GpuBuf<Self, f64>,
+        dst_r: &mut GpuBuf<Self, f32>,
+        dst_t: &mut GpuBuf<Self, u16>,
+        num_heads: usize,
+        src_stride: usize,
+        dst_stride: usize,
+        count: usize,
+        head_dim: usize,
+        stream: *mut c_void,
     ) -> Result<(), i32>
     where
         Self: Sized;
@@ -1136,5 +1277,677 @@ impl<B: GpuBackend> DenseScorer for GpuDenseScorer<B> {
                 .copy_from_slice(&raw[qi * n_docs..(qi + 1) * n_docs]);
         }
         Ok(padded)
+    }
+}
+
+/// Optional VRAM scratch workspace allocated lazily for stride repacking inside [`GpuZeroCopyField`].
+struct RepackScratch<B: GpuBackend> {
+    d_k: GpuBuf<B, f32>,
+    d_v: GpuBuf<B, f32>,
+    d_kn: GpuBuf<B, f32>,
+    d_m: GpuBuf<B, f32>,
+    d_tp: GpuBuf<B, f64>,
+    d_r: GpuBuf<B, f32>,
+    d_t: GpuBuf<B, u16>,
+}
+
+/// Optional VRAM staging buffers allocated lazily for overlapping window shifts in [`GpuZeroCopyField`].
+struct WindowStaging<B: GpuBackend> {
+    cap_slots: usize,
+    k_buf: GpuBuf<B, f32>,
+    v_buf: GpuBuf<B, f32>,
+    h_k_ptrs: PinnedBuf<B, *mut c_void>,
+    h_v_ptrs: PinnedBuf<B, *mut c_void>,
+    d_k_ptrs: GpuBuf<B, *mut c_void>,
+    d_v_ptrs: GpuBuf<B, *mut c_void>,
+}
+
+/// 100% zero-copy GPU-to-GPU Tier 1 field workspace for unmodified inference engines.
+///
+/// Accepts raw per-layer engine KV cache device pointers in native `FP32`, `BF16`, or `FP16`
+/// (interleaved or head-major) and executes inverse-RoPE ingest, fused bilinear-Gram compaction,
+/// forward-RoPE gist materialization, and composed-RoPE window shifting completely in VRAM with
+/// **zero K/V transfers across PCIe**.
+pub struct GpuZeroCopyField<B: GpuBackend> {
+    cfg: NarmerConfig,
+    num_global_layers: usize,
+    num_kv_heads: usize,
+    num_heads: usize,
+    head_dim: usize,
+    max_wells: usize,
+    well_stride: usize,
+    num_wells: usize,
+    total_merges: u64,
+    d_inv_freq: GpuBuf<B, f32>,
+    d_k: GpuBuf<B, f32>,
+    d_v: GpuBuf<B, f32>,
+    d_kn: GpuBuf<B, f32>,
+    d_m: GpuBuf<B, f32>,
+    d_tp: GpuBuf<B, f64>,
+    d_r: GpuBuf<B, f32>,
+    d_t: GpuBuf<B, u16>,
+    d_rb: GpuBuf<B, NmPairResult>,
+    d_gb: GpuBuf<B, NmPairResult>,
+    /// Cached device arrays of per-layer engine K/V pointers (uploaded only when pointers change).
+    cached_k_ptrs: Vec<usize>,
+    cached_v_ptrs: Vec<usize>,
+    h_layer_k_ptrs: PinnedBuf<B, *mut c_void>,
+    h_layer_v_ptrs: PinnedBuf<B, *mut c_void>,
+    d_layer_k_ptrs: GpuBuf<B, *mut c_void>,
+    d_layer_v_ptrs: GpuBuf<B, *mut c_void>,
+    /// Pinned + device buffer for optional per-slot position arrays (`stored_pos` / `delta_pos`).
+    h_pos: PinnedBuf<B, f32>,
+    d_pos: GpuBuf<B, f32>,
+    repack: Option<RepackScratch<B>>,
+    win_staging: Option<WindowStaging<B>>,
+}
+
+impl<B: GpuBackend> GpuZeroCopyField<B> {
+    /// Allocates a VRAM-resident zero-copy field sized for `cfg.gist_cap + cfg.bridge_cap`
+    /// (up to `1024` wells per head) and uploads the model's RoPE `inv_freq` table once.
+    pub fn new(cfg: NarmerConfig) -> Result<Self, i32> {
+        let num_global_layers = cfg.num_global_layers.max(1);
+        let num_kv_heads = cfg.num_kv_heads.max(1);
+        let num_heads = num_global_layers * num_kv_heads;
+        let head_dim = cfg.head_dim;
+        let max_wells = (cfg.gist_cap + cfg.bridge_cap).clamp(1, MAX_FUSED_WELLS);
+        let total = num_heads * max_wells;
+        let vec_len = total * head_dim;
+
+        let rope = RopeTable::new(
+            cfg.head_dim,
+            cfg.rotary_dim,
+            cfg.rope_layout,
+            cfg.rope_theta,
+            cfg.rope_scale,
+            cfg.custom_inv_freq.as_deref(),
+        );
+        let inv_freq = rope.inv_freq();
+        let d_inv_freq = if inv_freq.is_empty() {
+            GpuBuf::alloc(1)?
+        } else {
+            GpuBuf::from_slice(inv_freq)?
+        };
+
+        Ok(Self {
+            cfg,
+            num_global_layers,
+            num_kv_heads,
+            num_heads,
+            head_dim,
+            max_wells,
+            well_stride: max_wells,
+            num_wells: 0,
+            total_merges: 0,
+            d_inv_freq,
+            d_k: GpuBuf::alloc(vec_len)?,
+            d_v: GpuBuf::alloc(vec_len)?,
+            d_kn: GpuBuf::alloc(total)?,
+            d_m: GpuBuf::alloc(total)?,
+            d_tp: GpuBuf::alloc(total)?,
+            d_r: GpuBuf::alloc(total)?,
+            d_t: GpuBuf::alloc(total)?,
+            d_rb: GpuBuf::alloc(total)?,
+            d_gb: GpuBuf::alloc(num_heads)?,
+            cached_k_ptrs: Vec::new(),
+            cached_v_ptrs: Vec::new(),
+            h_layer_k_ptrs: PinnedBuf::alloc(num_global_layers),
+            h_layer_v_ptrs: PinnedBuf::alloc(num_global_layers),
+            d_layer_k_ptrs: GpuBuf::alloc(num_global_layers)?,
+            d_layer_v_ptrs: GpuBuf::alloc(num_global_layers)?,
+            h_pos: PinnedBuf::alloc(max_wells),
+            d_pos: GpuBuf::alloc(max_wells)?,
+            repack: None,
+            win_staging: None,
+        })
+    }
+
+    /// Number of active gist/uncompacted wells currently held in VRAM per head.
+    pub fn num_wells(&self) -> usize {
+        self.num_wells
+    }
+
+    /// Maximum well capacity per head before compaction is required (`gist_cap + bridge_cap`).
+    pub fn max_wells(&self) -> usize {
+        self.max_wells
+    }
+
+    /// Current per-head well row stride in VRAM.
+    pub fn well_stride(&self) -> usize {
+        self.well_stride
+    }
+
+    /// Cumulative pairwise merges executed in VRAM across all heads.
+    pub fn total_merges(&self) -> u64 {
+        self.total_merges
+    }
+
+    /// Resets active well count to zero (retaining all VRAM allocations for reuse).
+    pub fn reset(&mut self) {
+        self.num_wells = 0;
+        self.well_stride = self.max_wells;
+        self.total_merges = 0;
+    }
+
+    /// Returns a reference to the immutable configuration this field was built with.
+    pub fn config(&self) -> &NarmerConfig {
+        &self.cfg
+    }
+
+    fn upload_layer_ptrs_if_changed(
+        &mut self,
+        layer_k_ptrs: &[*mut c_void],
+        layer_v_ptrs: &[*mut c_void],
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        assert_eq!(layer_k_ptrs.len(), self.num_global_layers);
+        assert_eq!(layer_v_ptrs.len(), self.num_global_layers);
+        let k_same = self.cached_k_ptrs.len() == self.num_global_layers
+            && self
+                .cached_k_ptrs
+                .iter()
+                .zip(layer_k_ptrs.iter())
+                .all(|(&a, &b)| a == b as usize);
+        let v_same = self.cached_v_ptrs.len() == self.num_global_layers
+            && self
+                .cached_v_ptrs
+                .iter()
+                .zip(layer_v_ptrs.iter())
+                .all(|(&a, &b)| a == b as usize);
+        if k_same && v_same {
+            return Ok(());
+        }
+        self.cached_k_ptrs.clear();
+        self.cached_v_ptrs.clear();
+        for i in 0..self.num_global_layers {
+            self.h_layer_k_ptrs[i] = layer_k_ptrs[i];
+            self.h_layer_v_ptrs[i] = layer_v_ptrs[i];
+            self.cached_k_ptrs.push(layer_k_ptrs[i] as usize);
+            self.cached_v_ptrs.push(layer_v_ptrs[i] as usize);
+        }
+        let bytes = self.num_global_layers * std::mem::size_of::<*mut c_void>();
+        unsafe {
+            let rc1 = B::memcpy_h2d_on_stream(
+                self.d_layer_k_ptrs.as_mut_ptr().cast::<c_void>(),
+                self.h_layer_k_ptrs.as_ptr().cast::<c_void>(),
+                bytes,
+                stream,
+            );
+            if rc1 != 0 {
+                return Err(rc1);
+            }
+            let rc2 = B::memcpy_h2d_on_stream(
+                self.d_layer_v_ptrs.as_mut_ptr().cast::<c_void>(),
+                self.h_layer_v_ptrs.as_ptr().cast::<c_void>(),
+                bytes,
+                stream,
+            );
+            if rc2 != 0 {
+                return Err(rc2);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_well_stride(&mut self, want_stride: usize, stream: *mut c_void) -> Result<(), i32> {
+        if self.well_stride == want_stride {
+            return Ok(());
+        }
+        if self.num_wells == 0 {
+            self.well_stride = want_stride;
+            return Ok(());
+        }
+        if self.repack.is_none() {
+            let total = self.num_heads * self.max_wells;
+            let vec_len = total * self.head_dim;
+            self.repack = Some(RepackScratch {
+                d_k: GpuBuf::alloc(vec_len)?,
+                d_v: GpuBuf::alloc(vec_len)?,
+                d_kn: GpuBuf::alloc(total)?,
+                d_m: GpuBuf::alloc(total)?,
+                d_tp: GpuBuf::alloc(total)?,
+                d_r: GpuBuf::alloc(total)?,
+                d_t: GpuBuf::alloc(total)?,
+            });
+        }
+        let scratch = self.repack.as_mut().expect("repack scratch allocated");
+        unsafe {
+            B::launch_repack_wells_batched(
+                &self.d_k,
+                &self.d_v,
+                &self.d_kn,
+                &self.d_m,
+                &self.d_tp,
+                &self.d_r,
+                &self.d_t,
+                &mut scratch.d_k,
+                &mut scratch.d_v,
+                &mut scratch.d_kn,
+                &mut scratch.d_m,
+                &mut scratch.d_tp,
+                &mut scratch.d_r,
+                &mut scratch.d_t,
+                self.num_heads,
+                self.well_stride,
+                want_stride,
+                self.num_wells,
+                self.head_dim,
+                stream,
+            )?;
+        }
+        std::mem::swap(&mut self.d_k, &mut scratch.d_k);
+        std::mem::swap(&mut self.d_v, &mut scratch.d_v);
+        std::mem::swap(&mut self.d_kn, &mut scratch.d_kn);
+        std::mem::swap(&mut self.d_m, &mut scratch.d_m);
+        std::mem::swap(&mut self.d_tp, &mut scratch.d_tp);
+        std::mem::swap(&mut self.d_r, &mut scratch.d_r);
+        std::mem::swap(&mut self.d_t, &mut scratch.d_t);
+        self.well_stride = want_stride;
+        Ok(())
+    }
+
+    /// Zero-copy ingest of `count` slots `[src_slot_start .. src_slot_start + count)` directly
+    /// from the engine's GPU KV cache (`FP32` / `BF16` / `FP16`) into VRAM wells with fused
+    /// inverse-RoPE and L2 norm calculation.
+    ///
+    /// # Safety
+    /// Each pointer in `layer_k_ptrs` and `layer_v_ptrs` must be a valid device allocation for the
+    /// described `layout` covering `[src_slot_start .. src_slot_start + count)`, and remain live
+    /// until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn ingest_from_kv_cache_on_stream(
+        &mut self,
+        layer_k_ptrs: &[*mut c_void],
+        layer_v_ptrs: &[*mut c_void],
+        layout: KvCacheLayout,
+        src_slot_start: usize,
+        count: usize,
+        stored_pos_start: f32,
+        stored_pos_arr: Option<&[f32]>,
+        true_pos_start: u64,
+        stream: *mut c_void,
+    ) -> Result<usize, i32> {
+        if count == 0 {
+            return Ok(self.num_wells);
+        }
+        assert!(
+            self.num_wells + count <= self.max_wells,
+            "ingest count ({count}) + active wells ({}) exceeds max_wells ({}); compact first",
+            self.num_wells,
+            self.max_wells
+        );
+        self.upload_layer_ptrs_if_changed(layer_k_ptrs, layer_v_ptrs, stream)?;
+        // Ensure well_stride can fit `num_wells + count`. In steady state (`gist_cap + bridge_cap`),
+        // `well_stride` is already `gist_cap + bridge_cap`, so this is a zero-cost no-op.
+        let needed_stride = self.num_wells + count;
+        if self.well_stride < needed_stride {
+            self.ensure_well_stride(needed_stride.max(self.max_wells), stream)?;
+        }
+
+        let pos_dev_ptr = if let Some(arr) = stored_pos_arr {
+            assert_eq!(arr.len(), count);
+            self.h_pos[..count].copy_from_slice(arr);
+            let bytes = std::mem::size_of_val(arr);
+            let rc = unsafe {
+                B::memcpy_h2d_on_stream(
+                    self.d_pos.as_mut_ptr().cast::<c_void>(),
+                    self.h_pos.as_ptr().cast::<c_void>(),
+                    bytes,
+                    stream,
+                )
+            };
+            if rc != 0 {
+                return Err(rc);
+            }
+            self.d_pos.as_ptr()
+        } else {
+            ptr::null()
+        };
+
+        unsafe {
+            B::launch_ingest_kv_cache_batched(
+                self.d_layer_k_ptrs.as_ptr().cast::<*const c_void>(),
+                self.d_layer_v_ptrs.as_ptr().cast::<*const c_void>(),
+                pos_dev_ptr,
+                &self.d_inv_freq,
+                &mut self.d_k,
+                &mut self.d_v,
+                &mut self.d_kn,
+                &mut self.d_m,
+                &mut self.d_tp,
+                &mut self.d_r,
+                &mut self.d_t,
+                self.num_global_layers,
+                self.num_kv_heads,
+                layout,
+                src_slot_start,
+                count,
+                stored_pos_start,
+                true_pos_start,
+                self.well_stride,
+                self.num_wells,
+                &self.cfg,
+                stream,
+            )?;
+        }
+        self.num_wells += count;
+        Ok(self.num_wells)
+    }
+
+    /// Compacts active VRAM wells down to `self.cfg.gist_cap` completely in-place on `stream`.
+    /// Returns the number of pairwise merges queued across all heads.
+    ///
+    /// # Safety
+    /// `stream` must be null (default stream) or a valid GPU stream handle.
+    pub unsafe fn compact_in_vram_on_stream(
+        &mut self,
+        focus_topic: Option<u16>,
+        stream: *mut c_void,
+    ) -> Result<u64, i32> {
+        let target_cap = self.cfg.gist_cap;
+        if self.num_wells <= target_cap {
+            return Ok(0);
+        }
+        // `nm_merge_to_budget_batched` indexes head `h` with stride `n_wells`.
+        self.ensure_well_stride(self.num_wells, stream)?;
+        let n_start = self.num_wells;
+        unsafe {
+            B::launch_merge_to_budget_batched_on_stream(
+                &mut self.d_k,
+                &mut self.d_v,
+                &mut self.d_kn,
+                &mut self.d_m,
+                &mut self.d_tp,
+                &mut self.d_r,
+                &mut self.d_t,
+                &mut self.d_rb,
+                &mut self.d_gb,
+                self.num_heads,
+                n_start,
+                target_cap,
+                &self.cfg,
+                focus_topic,
+                stream,
+            )?;
+        }
+        let merges = ((n_start - target_cap) * self.num_heads) as u64;
+        self.num_wells = target_cap;
+        self.total_merges += merges;
+        Ok(merges)
+    }
+
+    /// Zero-copy materialization of all active VRAM gist wells directly into the engine's
+    /// `FP32` / `BF16` / `FP16` KV cache at `[dst_slot_start .. dst_slot_start + self.num_wells)`.
+    ///
+    /// Pass `delta_pos: None` for contiguous dense frame positions `dst_pos_start + slot` (zero
+    /// host-to-device bytes), or `Some(positions)` for custom per-slot RoPE positions.
+    ///
+    /// # Safety
+    /// Engine layer pointers and optional `attn_bias_out` must remain valid until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn materialize_gist_to_kv_cache_on_stream(
+        &mut self,
+        layer_k_ptrs: &[*mut c_void],
+        layer_v_ptrs: &[*mut c_void],
+        attn_bias_out: Option<(&mut GpuBuf<B, f32>, usize)>,
+        layout: KvCacheLayout,
+        dst_slot_start: usize,
+        dst_pos_start: f32,
+        delta_pos: Option<&[f32]>,
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        let n_slots = self.num_wells;
+        if n_slots == 0 {
+            return Ok(());
+        }
+        self.upload_layer_ptrs_if_changed(layer_k_ptrs, layer_v_ptrs, stream)?;
+
+        let pos_dev_ptr = if let Some(arr) = delta_pos {
+            assert_eq!(arr.len(), n_slots);
+            self.h_pos[..n_slots].copy_from_slice(arr);
+            let bytes = std::mem::size_of_val(arr);
+            let rc = unsafe {
+                B::memcpy_h2d_on_stream(
+                    self.d_pos.as_mut_ptr().cast::<c_void>(),
+                    self.h_pos.as_ptr().cast::<c_void>(),
+                    bytes,
+                    stream,
+                )
+            };
+            if rc != 0 {
+                return Err(rc);
+            }
+            self.d_pos.as_ptr()
+        } else {
+            ptr::null()
+        };
+
+        let (bias_ptr, bias_stride) = match attn_bias_out {
+            Some((buf, stride)) => {
+                assert!(dst_slot_start + n_slots <= stride);
+                assert!(self.num_heads * stride <= buf.len);
+                (buf.as_mut_ptr(), stride)
+            }
+            None => (ptr::null_mut(), 0),
+        };
+
+        unsafe {
+            B::launch_materialize_wells_to_kv_cache_batched(
+                &self.d_k,
+                &self.d_v,
+                &self.d_m,
+                pos_dev_ptr,
+                &self.d_inv_freq,
+                self.d_layer_k_ptrs.as_ptr(),
+                self.d_layer_v_ptrs.as_ptr(),
+                bias_ptr,
+                self.num_global_layers,
+                self.num_kv_heads,
+                layout,
+                self.well_stride,
+                0,
+                dst_slot_start,
+                n_slots,
+                bias_stride,
+                dst_pos_start,
+                &self.cfg,
+                stream,
+            )
+        }
+    }
+
+    /// Zero-copy composed-RoPE shift of `count` exact tokens from `src_slot_start` to
+    /// `dst_slot_start` inside the engine's `FP32` / `BF16` / `FP16` KV cache (`R(delta_pos)`).
+    ///
+    /// Automatically uses an internal VRAM staging pass when `[src..src+count)` and
+    /// `[dst..dst+count)` overlap, and runs in 1 single kernel launch when non-overlapping.
+    ///
+    /// # Safety
+    /// Engine layer pointers must be valid for both source and destination ranges until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn shift_window_in_kv_cache_on_stream(
+        &mut self,
+        layer_k_ptrs: &[*mut c_void],
+        layer_v_ptrs: &[*mut c_void],
+        layout: KvCacheLayout,
+        src_slot_start: usize,
+        dst_slot_start: usize,
+        count: usize,
+        delta_pos: f32,
+        stream: *mut c_void,
+    ) -> Result<(), i32> {
+        if count == 0 || (src_slot_start == dst_slot_start && delta_pos == 0.0) {
+            return Ok(());
+        }
+        self.upload_layer_ptrs_if_changed(layer_k_ptrs, layer_v_ptrs, stream)?;
+
+        let disjoint =
+            src_slot_start + count <= dst_slot_start || dst_slot_start + count <= src_slot_start;
+        if disjoint {
+            return unsafe {
+                B::launch_shift_kv_cache_batched(
+                    self.d_layer_k_ptrs.as_ptr().cast::<*const c_void>(),
+                    self.d_layer_v_ptrs.as_ptr().cast::<*const c_void>(),
+                    self.d_layer_k_ptrs.as_ptr(),
+                    self.d_layer_v_ptrs.as_ptr(),
+                    &self.d_inv_freq,
+                    self.num_global_layers,
+                    self.num_kv_heads,
+                    layout,
+                    src_slot_start,
+                    layout,
+                    dst_slot_start,
+                    count,
+                    delta_pos,
+                    &self.cfg,
+                    stream,
+                )
+            };
+        }
+
+        // Overlapping move: stage shifted FP32 copy in VRAM, then write cleanly to `dst_slot_start`.
+        let need_alloc = self
+            .win_staging
+            .as_ref()
+            .is_none_or(|s| s.cap_slots < count);
+        if need_alloc {
+            let cap = count.next_power_of_two().max(64);
+            let layer_elems = cap * self.num_kv_heads * self.head_dim;
+            let total_elems = self.num_global_layers * layer_elems;
+            let k_buf = GpuBuf::<B, f32>::alloc(total_elems)?;
+            let v_buf = GpuBuf::<B, f32>::alloc(total_elems)?;
+            let mut h_k_ptrs = PinnedBuf::<B, *mut c_void>::alloc(self.num_global_layers);
+            let mut h_v_ptrs = PinnedBuf::<B, *mut c_void>::alloc(self.num_global_layers);
+            for l in 0..self.num_global_layers {
+                unsafe {
+                    h_k_ptrs[l] = k_buf.as_ptr().add(l * layer_elems) as *mut c_void;
+                    h_v_ptrs[l] = v_buf.as_ptr().add(l * layer_elems) as *mut c_void;
+                }
+            }
+            let mut d_k_ptrs = GpuBuf::<B, *mut c_void>::alloc(self.num_global_layers)?;
+            let mut d_v_ptrs = GpuBuf::<B, *mut c_void>::alloc(self.num_global_layers)?;
+            d_k_ptrs.upload(&h_k_ptrs)?;
+            d_v_ptrs.upload(&h_v_ptrs)?;
+            self.win_staging = Some(WindowStaging {
+                cap_slots: cap,
+                k_buf,
+                v_buf,
+                h_k_ptrs,
+                h_v_ptrs,
+                d_k_ptrs,
+                d_v_ptrs,
+            });
+        }
+        let st = self.win_staging.as_ref().expect("window staging allocated");
+        let _ = (&st.k_buf, &st.v_buf, &st.h_k_ptrs, &st.h_v_ptrs);
+        let stage_layout = KvCacheLayout::interleaved(self.num_kv_heads, self.head_dim, KvDtype::F32);
+
+        unsafe {
+            B::launch_shift_kv_cache_batched(
+                self.d_layer_k_ptrs.as_ptr().cast::<*const c_void>(),
+                self.d_layer_v_ptrs.as_ptr().cast::<*const c_void>(),
+                st.d_k_ptrs.as_ptr(),
+                st.d_v_ptrs.as_ptr(),
+                &self.d_inv_freq,
+                self.num_global_layers,
+                self.num_kv_heads,
+                layout,
+                src_slot_start,
+                stage_layout,
+                0,
+                count,
+                delta_pos,
+                &self.cfg,
+                stream,
+            )?;
+            B::launch_shift_kv_cache_batched(
+                st.d_k_ptrs.as_ptr().cast::<*const c_void>(),
+                st.d_v_ptrs.as_ptr().cast::<*const c_void>(),
+                self.d_layer_k_ptrs.as_ptr(),
+                self.d_layer_v_ptrs.as_ptr(),
+                &self.d_inv_freq,
+                self.num_global_layers,
+                self.num_kv_heads,
+                stage_layout,
+                0,
+                layout,
+                dst_slot_start,
+                count,
+                0.0,
+                &self.cfg,
+                stream,
+            )
+        }
+    }
+
+    /// Executes a complete 100% zero-copy compaction cycle asynchronously on `stream`:
+    /// 1. Ingest `[evict_slot_start .. +evict_count)` from engine KV cache → VRAM wells (`inv_rope`).
+    /// 2. Compact VRAM wells down to `cfg.gist_cap` in place (`merge_to_budget_batched`).
+    /// 3. Materialize compacted gist wells directly into engine KV cache at `[gist_dst_slot ..)`.
+    /// 4. Shift live window `[window_src_slot .. +window_count)` to `[window_dst_slot ..)` with
+    ///    composed RoPE `R(window_dst_pos - window_src_pos)`.
+    ///
+    /// Returns `(merges_queued, active_gist_wells)`.
+    ///
+    /// # Safety
+    /// All engine KV pointers and optional `attn_bias_out` must remain valid until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn step_compact_and_materialize_on_stream(
+        &mut self,
+        layer_k_ptrs: &[*mut c_void],
+        layer_v_ptrs: &[*mut c_void],
+        attn_bias_out: Option<(&mut GpuBuf<B, f32>, usize)>,
+        layout: KvCacheLayout,
+        evict_slot_start: usize,
+        evict_count: usize,
+        evict_stored_pos_start: f32,
+        evict_true_pos_start: u64,
+        gist_dst_slot: usize,
+        gist_dst_pos_start: f32,
+        window_src_slot: usize,
+        window_dst_slot: usize,
+        window_count: usize,
+        window_delta_pos: f32,
+        focus_topic: Option<u16>,
+        stream: *mut c_void,
+    ) -> Result<(u64, usize), i32> {
+        unsafe {
+            self.ingest_from_kv_cache_on_stream(
+                layer_k_ptrs,
+                layer_v_ptrs,
+                layout,
+                evict_slot_start,
+                evict_count,
+                evict_stored_pos_start,
+                None,
+                evict_true_pos_start,
+                stream,
+            )?;
+            let merges = self.compact_in_vram_on_stream(focus_topic, stream)?;
+            // Shift window first when `window_src_slot` overlaps `gist_dst_slot`, otherwise order
+            // doesn't matter; doing window shift when `window_dst_slot >= gist_dst_slot + num_wells`
+            // is always safe in either order, and shifting window first preserves any overlap!
+            self.shift_window_in_kv_cache_on_stream(
+                layer_k_ptrs,
+                layer_v_ptrs,
+                layout,
+                window_src_slot,
+                window_dst_slot,
+                window_count,
+                window_delta_pos,
+                stream,
+            )?;
+            self.materialize_gist_to_kv_cache_on_stream(
+                layer_k_ptrs,
+                layer_v_ptrs,
+                attn_bias_out,
+                layout,
+                gist_dst_slot,
+                gist_dst_pos_start,
+                None,
+                stream,
+            )?;
+            Ok((merges, self.num_wells))
+        }
     }
 }

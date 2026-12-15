@@ -494,4 +494,225 @@ cudaError_t nm_cuda_launch_dense_score_batch(
     return cudaGetLastError();
 }
 
+static uint32_t nm_cuda_head_threads(uint32_t head_dim) {
+    if (head_dim <= 64u) return 64u;
+    if (head_dim <= 128u) return 128u;
+    return 256u;
+}
+
+cudaError_t nm_cuda_launch_ingest_kv_cache_batched(
+    const void* const* layer_k_ptrs,
+    const void* const* layer_v_ptrs,
+    const float* stored_pos_arr,
+    const float* inv_freq,
+    float* k_pre_wells,
+    float* v_wells,
+    float* k_norm_wells,
+    float* mass_wells,
+    double* true_pos_wells,
+    float* read_ema_wells,
+    uint16_t* topic_wells,
+    uint32_t num_global_layers,
+    uint32_t num_kv_heads,
+    uint64_t kv_slot_stride,
+    uint64_t kv_head_stride,
+    uint32_t kv_dtype,
+    uint32_t src_slot_start,
+    uint32_t count,
+    float stored_pos_start,
+    uint64_t true_pos_start,
+    uint32_t well_stride,
+    uint32_t dst_well_offset,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout,
+    cudaStream_t stream
+) {
+    uint32_t num_heads = num_global_layers * num_kv_heads;
+    if (num_heads == 0u || count == 0u) return cudaSuccess;
+    uint32_t threads = nm_cuda_head_threads(head_dim);
+    nm_ingest_kv_cache_batched<<<dim3(count, num_heads, 1), dim3(threads, 1, 1), 0, stream>>>(
+        layer_k_ptrs,
+        layer_v_ptrs,
+        stored_pos_arr,
+        inv_freq,
+        k_pre_wells,
+        v_wells,
+        k_norm_wells,
+        mass_wells,
+        true_pos_wells,
+        read_ema_wells,
+        topic_wells,
+        num_kv_heads,
+        kv_slot_stride,
+        kv_head_stride,
+        kv_dtype,
+        src_slot_start,
+        count,
+        stored_pos_start,
+        true_pos_start,
+        well_stride,
+        dst_well_offset,
+        head_dim,
+        rotary_dim,
+        rope_layout
+    );
+    return cudaGetLastError();
+}
+
+cudaError_t nm_cuda_launch_materialize_wells_to_kv_cache_batched(
+    const float* k_pre_wells,
+    const float* v_wells,
+    const float* mass_wells,
+    const float* delta_pos,
+    const float* inv_freq,
+    void* const* layer_k_ptrs,
+    void* const* layer_v_ptrs,
+    float* attn_bias_out,
+    uint32_t num_global_layers,
+    uint32_t num_kv_heads,
+    uint64_t kv_slot_stride,
+    uint64_t kv_head_stride,
+    uint32_t kv_dtype,
+    uint32_t well_stride,
+    uint32_t src_well_offset,
+    uint32_t dst_slot_start,
+    uint32_t n_slots,
+    uint32_t bias_stride,
+    float dst_pos_start,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout,
+    float mass_bias_alpha,
+    float mass_bias_max,
+    cudaStream_t stream
+) {
+    uint32_t num_heads = num_global_layers * num_kv_heads;
+    if (num_heads == 0u || n_slots == 0u) return cudaSuccess;
+    uint32_t threads = nm_cuda_head_threads(head_dim);
+    nm_materialize_wells_to_kv_cache_batched<<<dim3(n_slots, num_heads, 1), dim3(threads, 1, 1), 0, stream>>>(
+        k_pre_wells,
+        v_wells,
+        mass_wells,
+        delta_pos,
+        inv_freq,
+        layer_k_ptrs,
+        layer_v_ptrs,
+        attn_bias_out,
+        num_kv_heads,
+        kv_slot_stride,
+        kv_head_stride,
+        kv_dtype,
+        well_stride,
+        src_well_offset,
+        dst_slot_start,
+        n_slots,
+        bias_stride,
+        dst_pos_start,
+        head_dim,
+        rotary_dim,
+        rope_layout,
+        mass_bias_alpha,
+        mass_bias_max
+    );
+    return cudaGetLastError();
+}
+
+cudaError_t nm_cuda_launch_shift_kv_cache_batched(
+    const void* const* src_k_ptrs,
+    const void* const* src_v_ptrs,
+    void* const* dst_k_ptrs,
+    void* const* dst_v_ptrs,
+    const float* inv_freq,
+    uint32_t num_global_layers,
+    uint32_t num_kv_heads,
+    uint64_t src_slot_stride,
+    uint64_t src_head_stride,
+    uint32_t src_dtype,
+    uint32_t src_slot_start,
+    uint64_t dst_slot_stride,
+    uint64_t dst_head_stride,
+    uint32_t dst_dtype,
+    uint32_t dst_slot_start,
+    uint32_t count,
+    float delta_pos,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout,
+    cudaStream_t stream
+) {
+    uint32_t num_heads = num_global_layers * num_kv_heads;
+    if (num_heads == 0u || count == 0u) return cudaSuccess;
+    uint32_t threads = nm_cuda_head_threads(head_dim);
+    nm_shift_kv_cache_batched<<<dim3(count, num_heads, 1), dim3(threads, 1, 1), 0, stream>>>(
+        src_k_ptrs,
+        src_v_ptrs,
+        dst_k_ptrs,
+        dst_v_ptrs,
+        inv_freq,
+        num_kv_heads,
+        src_slot_stride,
+        src_head_stride,
+        src_dtype,
+        src_slot_start,
+        dst_slot_stride,
+        dst_head_stride,
+        dst_dtype,
+        dst_slot_start,
+        count,
+        delta_pos,
+        head_dim,
+        rotary_dim,
+        rope_layout
+    );
+    return cudaGetLastError();
+}
+
+cudaError_t nm_cuda_launch_repack_wells_batched(
+    const float* src_k,
+    const float* src_v,
+    const float* src_kn,
+    const float* src_m,
+    const double* src_tp,
+    const float* src_r,
+    const uint16_t* src_t,
+    float* dst_k,
+    float* dst_v,
+    float* dst_kn,
+    float* dst_m,
+    double* dst_tp,
+    float* dst_r,
+    uint16_t* dst_t,
+    uint32_t num_heads,
+    uint32_t src_stride,
+    uint32_t dst_stride,
+    uint32_t count,
+    uint32_t head_dim,
+    cudaStream_t stream
+) {
+    if (num_heads == 0u || count == 0u) return cudaSuccess;
+    uint32_t threads = nm_cuda_head_threads(head_dim);
+    nm_repack_wells_batched<<<dim3(count, num_heads, 1), dim3(threads, 1, 1), 0, stream>>>(
+        src_k,
+        src_v,
+        src_kn,
+        src_m,
+        src_tp,
+        src_r,
+        src_t,
+        dst_k,
+        dst_v,
+        dst_kn,
+        dst_m,
+        dst_tp,
+        dst_r,
+        dst_t,
+        src_stride,
+        dst_stride,
+        count,
+        head_dim
+    );
+    return cudaGetLastError();
+}
+
 } // extern "C"

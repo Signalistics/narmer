@@ -32,6 +32,11 @@
 #define NM_ROPE_INTERLEAVED 1u
 #define NM_ROPE_PROPORTIONAL_HALF 2u
 
+// Engine KV cache element dtype codes matching Rust `KvDtype`.
+#define NM_KV_DTYPE_F32  0u
+#define NM_KV_DTYPE_BF16 1u
+#define NM_KV_DTYPE_F16  2u
+
 struct NmMergeParams {
     float lambda_mass;
     float lambda_read;
@@ -1971,6 +1976,402 @@ NM_GLOBAL void nm_dense_score_batch(
             total += s_wave[w];
         }
         scores_out[(uint64_t)q_idx * num_docs + d_idx] = total;
+    }
+}
+
+// ============================================================================
+// Zero-Copy GPU-to-GPU KV Cache Kernels (FP32 / BF16 / FP16, Arbitrary Stride)
+// ============================================================================
+
+NM_DEVICE float nm_bf16_to_f32(uint16_t h) {
+    uint32_t u = ((uint32_t)h) << 16u;
+    return __uint_as_float(u);
+}
+
+NM_DEVICE uint16_t nm_f32_to_bf16_rne(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) {
+        return (uint16_t)((u >> 16u) | 0x0040u);
+    }
+    uint32_t rounding_bias = 0x00007fffu + ((u >> 16u) & 1u);
+    return (uint16_t)((u + rounding_bias) >> 16u);
+}
+
+NM_DEVICE float nm_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16u;
+    uint32_t exp = (uint32_t)((h >> 10u) & 0x1fu);
+    uint32_t mant = (uint32_t)(h & 0x03ffu);
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return __uint_as_float(sign);
+        }
+        float f = (float)mant * (1.0f / 16777216.0f);
+        return (sign != 0u) ? -f : f;
+    }
+    uint32_t u;
+    if (exp == 31u) {
+        u = sign | 0x7f800000u | (mant << 13u);
+    } else {
+        u = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    return __uint_as_float(u);
+}
+
+NM_DEVICE uint16_t nm_f32_to_f16_rne(float x) {
+    uint32_t u = __float_as_uint(x);
+    uint32_t sign = (u >> 16u) & 0x8000u;
+    uint32_t exp = (u >> 23u) & 0xffu;
+    uint32_t mant = u & 0x007fffffu;
+    if (exp == 0xffu) {
+        if (mant != 0u) {
+            return (uint16_t)(sign | 0x7e00u | (mant >> 13u));
+        }
+        return (uint16_t)(sign | 0x7c00u);
+    }
+    int32_t unbiased = (int32_t)exp - 127;
+    if (unbiased > 15) {
+        return (uint16_t)(sign | 0x7c00u);
+    }
+    if (unbiased < -14) {
+        if (unbiased < -25) {
+            return (uint16_t)sign;
+        }
+        uint32_t sig = mant | 0x00800000u;
+        uint32_t shift = (uint32_t)(-14 - unbiased) + 13u;
+        uint32_t half_ulp = 1u << (shift - 1u);
+        uint32_t lsb = (sig >> shift) & 1u;
+        uint32_t rounded = (sig + half_ulp - 1u + lsb) >> shift;
+        return (uint16_t)(sign | rounded);
+    }
+    uint32_t h_exp = (uint32_t)(unbiased + 15);
+    uint32_t h_bits = (h_exp << 10u) | (mant >> 13u);
+    uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h_bits & 1u) != 0u)) {
+        h_bits += 1u;
+    }
+    return (uint16_t)(sign | h_bits);
+}
+
+NM_DEVICE float nm_kv_load(const void* base, uint64_t idx, uint32_t kv_dtype) {
+    if (kv_dtype == NM_KV_DTYPE_BF16) {
+        return nm_bf16_to_f32(reinterpret_cast<const uint16_t*>(base)[idx]);
+    } else if (kv_dtype == NM_KV_DTYPE_F16) {
+        return nm_f16_to_f32(reinterpret_cast<const uint16_t*>(base)[idx]);
+    }
+    return reinterpret_cast<const float*>(base)[idx];
+}
+
+NM_DEVICE void nm_kv_store(void* base, uint64_t idx, float val, uint32_t kv_dtype) {
+    if (kv_dtype == NM_KV_DTYPE_BF16) {
+        reinterpret_cast<uint16_t*>(base)[idx] = nm_f32_to_bf16_rne(val);
+    } else if (kv_dtype == NM_KV_DTYPE_F16) {
+        reinterpret_cast<uint16_t*>(base)[idx] = nm_f32_to_f16_rne(val);
+    } else {
+        reinterpret_cast<float*>(base)[idx] = val;
+    }
+}
+
+// Kernel Z1: Zero-copy ingest directly from engine's FP32/BF16/FP16 KV cache device pointers
+// into Narmer's VRAM-resident well pool with fused inverse-RoPE and L2 norm computation.
+// Grid: (count, num_global_layers * num_kv_heads, 1), Block: (min(256, next_pow2(head_dim)), 1, 1)
+NM_GLOBAL void nm_ingest_kv_cache_batched(
+    const void* const* __restrict__ layer_k_ptrs, // [num_global_layers]
+    const void* const* __restrict__ layer_v_ptrs, // [num_global_layers]
+    const float* __restrict__ stored_pos_arr,     // optional [count] (null -> stored_pos_start + b)
+    const float* __restrict__ inv_freq,           // [rotary_dim / 2]
+    float* __restrict__ k_pre_wells,              // [H, well_stride, head_dim]
+    float* __restrict__ v_wells,                  // [H, well_stride, head_dim]
+    float* __restrict__ k_norm_wells,             // [H, well_stride]
+    float* __restrict__ mass_wells,               // [H, well_stride]
+    double* __restrict__ true_pos_wells,          // [H, well_stride]
+    float* __restrict__ read_ema_wells,           // [H, well_stride]
+    uint16_t* __restrict__ topic_wells,           // [H, well_stride]
+    uint32_t num_kv_heads,
+    uint64_t kv_slot_stride,
+    uint64_t kv_head_stride,
+    uint32_t kv_dtype,
+    uint32_t src_slot_start,
+    uint32_t count,
+    float stored_pos_start,
+    uint64_t true_pos_start,
+    uint32_t well_stride,
+    uint32_t dst_well_offset,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout
+) {
+    uint32_t b = blockIdx.x;
+    uint32_t h_global = blockIdx.y;
+    if (b >= count) return;
+
+    uint32_t layer = h_global / num_kv_heads;
+    uint32_t kv_h = h_global % num_kv_heads;
+    const void* lk = layer_k_ptrs[layer];
+    const void* lv = layer_v_ptrs[layer];
+    uint64_t kv_base = (uint64_t)(src_slot_start + b) * kv_slot_stride + (uint64_t)kv_h * kv_head_stride;
+
+    uint64_t dst_slot = (uint64_t)h_global * well_stride + (uint64_t)(dst_well_offset + b);
+    float* k_dst = k_pre_wells + dst_slot * head_dim;
+    float* v_dst = v_wells + dst_slot * head_dim;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t half_rot = rotary_dim >> 1;
+    float neg_pos = -(stored_pos_arr ? stored_pos_arr[b] : (stored_pos_start + (float)b));
+
+    float local_sq = 0.0f;
+    for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
+        float angle = neg_pos * inv_freq[k];
+        float s, c;
+        sincosf(angle, &s, &c);
+        if (rope_layout == NM_ROPE_ROTATE_HALF || rope_layout == NM_ROPE_PROPORTIONAL_HALF) {
+            uint32_t stride = (rope_layout == NM_ROPE_PROPORTIONAL_HALF) ? (head_dim >> 1) : half_rot;
+            float lo = nm_kv_load(lk, kv_base + k, kv_dtype);
+            float hi = nm_kv_load(lk, kv_base + k + stride, kv_dtype);
+            float r0 = lo * c - hi * s;
+            float r1 = hi * c + lo * s;
+            k_dst[k] = r0;
+            k_dst[k + stride] = r1;
+            local_sq += r0 * r0 + r1 * r1;
+        } else {
+            uint32_t i0 = 2u * k;
+            float x0 = nm_kv_load(lk, kv_base + i0, kv_dtype);
+            float x1 = nm_kv_load(lk, kv_base + i0 + 1u, kv_dtype);
+            float r0 = x0 * c - x1 * s;
+            float r1 = x0 * s + x1 * c;
+            k_dst[i0] = r0;
+            k_dst[i0 + 1u] = r1;
+            local_sq += r0 * r0 + r1 * r1;
+        }
+    }
+    for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+        if (nm_is_nope_dim(d, head_dim, rotary_dim, rope_layout)) {
+            float x = nm_kv_load(lk, kv_base + d, kv_dtype);
+            k_dst[d] = x;
+            local_sq += x * x;
+        }
+        v_dst[d] = nm_kv_load(lv, kv_base + d, kv_dtype);
+    }
+
+    local_sq = nm_wave_reduce_sum(local_sq);
+    __shared__ float s_wave[32];
+    uint32_t lane = tid % NM_WAVE_SIZE;
+    uint32_t wid = tid / NM_WAVE_SIZE;
+    if (lane == 0u) {
+        s_wave[wid] = local_sq;
+    }
+    __syncthreads();
+
+    if (wid == 0u) {
+        uint32_t nwaves = (blockDim.x + NM_WAVE_SIZE - 1u) / NM_WAVE_SIZE;
+        float v = (lane < nwaves) ? s_wave[lane] : 0.0f;
+        v = nm_wave_reduce_sum(v);
+        if (lane == 0u) {
+            k_norm_wells[dst_slot] = sqrtf(v);
+            mass_wells[dst_slot] = 1.0f;
+            true_pos_wells[dst_slot] = (double)(true_pos_start + (uint64_t)b);
+            read_ema_wells[dst_slot] = 0.0f;
+            topic_wells[dst_slot] = 0u;
+        }
+    }
+}
+
+// Kernel Z2: Zero-copy materialize Narmer VRAM wells directly into engine's FP32/BF16/FP16
+// KV cache device pointers with fused forward-RoPE and bounded log-mass attention bias.
+// Grid: (n_slots, num_global_layers * num_kv_heads, 1), Block: (min(256, next_pow2(head_dim)), 1, 1)
+NM_GLOBAL void nm_materialize_wells_to_kv_cache_batched(
+    const float* __restrict__ k_pre_wells, // [H, well_stride, head_dim]
+    const float* __restrict__ v_wells,     // [H, well_stride, head_dim]
+    const float* __restrict__ mass_wells,  // [H, well_stride]
+    const float* __restrict__ delta_pos,   // optional [n_slots] (null -> dst_pos_start + slot)
+    const float* __restrict__ inv_freq,    // [rotary_dim / 2]
+    void* const* __restrict__ layer_k_ptrs, // [num_global_layers]
+    void* const* __restrict__ layer_v_ptrs, // [num_global_layers]
+    float* __restrict__ attn_bias_out,     // optional [H, bias_stride] (null -> skipped)
+    uint32_t num_kv_heads,
+    uint64_t kv_slot_stride,
+    uint64_t kv_head_stride,
+    uint32_t kv_dtype,
+    uint32_t well_stride,
+    uint32_t src_well_offset,
+    uint32_t dst_slot_start,
+    uint32_t n_slots,
+    uint32_t bias_stride,
+    float dst_pos_start,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout,
+    float mass_bias_alpha,
+    float mass_bias_max
+) {
+    uint32_t slot = blockIdx.x;
+    uint32_t h_global = blockIdx.y;
+    if (slot >= n_slots) return;
+
+    uint32_t layer = h_global / num_kv_heads;
+    uint32_t kv_h = h_global % num_kv_heads;
+    void* lk = layer_k_ptrs[layer];
+    void* lv = layer_v_ptrs[layer];
+    uint64_t kv_base = (uint64_t)(dst_slot_start + slot) * kv_slot_stride + (uint64_t)kv_h * kv_head_stride;
+
+    uint64_t src_slot = (uint64_t)h_global * well_stride + (uint64_t)(src_well_offset + slot);
+    const float* ks = k_pre_wells + src_slot * head_dim;
+    const float* vs = v_wells + src_slot * head_dim;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t half_rot = rotary_dim >> 1;
+    float dpos = delta_pos ? delta_pos[slot] : (dst_pos_start + (float)slot);
+
+    for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
+        float angle = dpos * inv_freq[k];
+        float s, c;
+        sincosf(angle, &s, &c);
+        if (rope_layout == NM_ROPE_ROTATE_HALF || rope_layout == NM_ROPE_PROPORTIONAL_HALF) {
+            uint32_t stride = (rope_layout == NM_ROPE_PROPORTIONAL_HALF) ? (head_dim >> 1) : half_rot;
+            float lo = ks[k];
+            float hi = ks[k + stride];
+            nm_kv_store(lk, kv_base + k, lo * c - hi * s, kv_dtype);
+            nm_kv_store(lk, kv_base + k + stride, hi * c + lo * s, kv_dtype);
+        } else {
+            uint32_t i0 = 2u * k;
+            float x0 = ks[i0];
+            float x1 = ks[i0 + 1u];
+            nm_kv_store(lk, kv_base + i0, x0 * c - x1 * s, kv_dtype);
+            nm_kv_store(lk, kv_base + i0 + 1u, x0 * s + x1 * c, kv_dtype);
+        }
+    }
+    for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+        if (nm_is_nope_dim(d, head_dim, rotary_dim, rope_layout)) {
+            nm_kv_store(lk, kv_base + d, ks[d], kv_dtype);
+        }
+        nm_kv_store(lv, kv_base + d, vs[d], kv_dtype);
+    }
+
+    if (tid == 0u && attn_bias_out != nullptr) {
+        float m = mass_wells[src_slot];
+        float bias = (m > 1.0f) ? fminf(mass_bias_alpha * logf(m), mass_bias_max) : 0.0f;
+        attn_bias_out[(uint64_t)h_global * bias_stride + dst_slot_start + slot] = bias;
+    }
+}
+
+// Kernel Z3: Zero-copy composed-RoPE shift between arbitrary KV buffers (e.g. moving exact
+// `[window]` / `[bridge]` tokens inside an engine's FP32/BF16/FP16 KV cache or via staging).
+// Grid: (count, num_global_layers * num_kv_heads, 1), Block: (min(256, next_pow2(head_dim)), 1, 1)
+NM_GLOBAL void nm_shift_kv_cache_batched(
+    const void* const* __restrict__ src_k_ptrs, // [num_global_layers]
+    const void* const* __restrict__ src_v_ptrs, // [num_global_layers]
+    void* const* __restrict__ dst_k_ptrs,       // [num_global_layers]
+    void* const* __restrict__ dst_v_ptrs,       // [num_global_layers]
+    const float* __restrict__ inv_freq,         // [rotary_dim / 2]
+    uint32_t num_kv_heads,
+    uint64_t src_slot_stride,
+    uint64_t src_head_stride,
+    uint32_t src_dtype,
+    uint32_t src_slot_start,
+    uint64_t dst_slot_stride,
+    uint64_t dst_head_stride,
+    uint32_t dst_dtype,
+    uint32_t dst_slot_start,
+    uint32_t count,
+    float delta_pos,
+    uint32_t head_dim,
+    uint32_t rotary_dim,
+    uint32_t rope_layout
+) {
+    uint32_t b = blockIdx.x;
+    uint32_t h_global = blockIdx.y;
+    if (b >= count) return;
+
+    uint32_t layer = h_global / num_kv_heads;
+    uint32_t kv_h = h_global % num_kv_heads;
+    const void* sk = src_k_ptrs[layer];
+    const void* sv = src_v_ptrs[layer];
+    void* dk = dst_k_ptrs[layer];
+    void* dv = dst_v_ptrs[layer];
+
+    uint64_t s_base = (uint64_t)(src_slot_start + b) * src_slot_stride + (uint64_t)kv_h * src_head_stride;
+    uint64_t d_base = (uint64_t)(dst_slot_start + b) * dst_slot_stride + (uint64_t)kv_h * dst_head_stride;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t half_rot = rotary_dim >> 1;
+
+    if (delta_pos == 0.0f || half_rot == 0u) {
+        for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+            nm_kv_store(dk, d_base + d, nm_kv_load(sk, s_base + d, src_dtype), dst_dtype);
+            nm_kv_store(dv, d_base + d, nm_kv_load(sv, s_base + d, src_dtype), dst_dtype);
+        }
+        return;
+    }
+
+    for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
+        float angle = delta_pos * inv_freq[k];
+        float s, c;
+        sincosf(angle, &s, &c);
+        if (rope_layout == NM_ROPE_ROTATE_HALF || rope_layout == NM_ROPE_PROPORTIONAL_HALF) {
+            uint32_t stride = (rope_layout == NM_ROPE_PROPORTIONAL_HALF) ? (head_dim >> 1) : half_rot;
+            float lo = nm_kv_load(sk, s_base + k, src_dtype);
+            float hi = nm_kv_load(sk, s_base + k + stride, src_dtype);
+            nm_kv_store(dk, d_base + k, lo * c - hi * s, dst_dtype);
+            nm_kv_store(dk, d_base + k + stride, hi * c + lo * s, dst_dtype);
+        } else {
+            uint32_t i0 = 2u * k;
+            float x0 = nm_kv_load(sk, s_base + i0, src_dtype);
+            float x1 = nm_kv_load(sk, s_base + i0 + 1u, src_dtype);
+            nm_kv_store(dk, d_base + i0, x0 * c - x1 * s, dst_dtype);
+            nm_kv_store(dk, d_base + i0 + 1u, x0 * s + x1 * c, dst_dtype);
+        }
+    }
+    for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+        if (nm_is_nope_dim(d, head_dim, rotary_dim, rope_layout)) {
+            nm_kv_store(dk, d_base + d, nm_kv_load(sk, s_base + d, src_dtype), dst_dtype);
+        }
+        nm_kv_store(dv, d_base + d, nm_kv_load(sv, s_base + d, src_dtype), dst_dtype);
+    }
+}
+
+// Kernel Z4: Repack per-head well arrays from `src_stride` to `dst_stride` entirely in VRAM.
+// Grid: (count, num_heads, 1), Block: (min(256, next_pow2(head_dim)), 1, 1)
+NM_GLOBAL void nm_repack_wells_batched(
+    const float* __restrict__ src_k,
+    const float* __restrict__ src_v,
+    const float* __restrict__ src_kn,
+    const float* __restrict__ src_m,
+    const double* __restrict__ src_tp,
+    const float* __restrict__ src_r,
+    const uint16_t* __restrict__ src_t,
+    float* __restrict__ dst_k,
+    float* __restrict__ dst_v,
+    float* __restrict__ dst_kn,
+    float* __restrict__ dst_m,
+    double* __restrict__ dst_tp,
+    float* __restrict__ dst_r,
+    uint16_t* __restrict__ dst_t,
+    uint32_t src_stride,
+    uint32_t dst_stride,
+    uint32_t count,
+    uint32_t head_dim
+) {
+    uint32_t w = blockIdx.x;
+    uint32_t h = blockIdx.y;
+    if (w >= count) return;
+
+    uint64_t s_slot = (uint64_t)h * src_stride + w;
+    uint64_t d_slot = (uint64_t)h * dst_stride + w;
+    const float* sk = src_k + s_slot * head_dim;
+    const float* sv = src_v + s_slot * head_dim;
+    float* dk = dst_k + d_slot * head_dim;
+    float* dv = dst_v + d_slot * head_dim;
+
+    uint32_t tid = threadIdx.x;
+    for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
+        dk[d] = sk[d];
+        dv[d] = sv[d];
+    }
+    if (tid == 0u) {
+        dst_kn[d_slot] = src_kn[s_slot];
+        dst_m[d_slot] = src_m[s_slot];
+        dst_tp[d_slot] = src_tp[s_slot];
+        dst_r[d_slot] = src_r[s_slot];
+        dst_t[d_slot] = src_t[s_slot];
     }
 }
 
