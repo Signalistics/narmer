@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0] - 2026-12-15
+
+### Added
+- `narmer-gpu`, `kernels`: Added 100% zero-copy GPU-to-GPU KV compaction and materialization (`HipZeroCopyField`, `CudaZeroCopyField`) directly over engine-owned `FP32`, `BF16`, and `FP16` KV cache buffers (`interleaved` `[slot, kv_head, head_dim]` and `head_major` `[kv_head, slot, head_dim]` layouts), with overlap-safe composed-RoPE window shifting, four new HIP/CUDA kernels in `kernels/narmer_common.h`, and `examples/zero_copy_bench.rs` (`560–583 µs` compact / `746–760 µs` full cycle on AMD R9700 `gfx1201`, `128.7K tok/s`; `777–813 µs` compact / `1.01–1.11 ms` full cycle on NVIDIA GB10 `sm_121`, `94.9K tok/s`; `0` bytes of K/V crossing PCIe).
+- `narmer-gpu`: Added backend-agnostic `ZeroCopyField` trait, `KvCacheView` / `AsKvCacheView`, `ZeroCopyStep`, and `AnyZeroCopyField` (`GpuDeviceKind::{Auto, Rocm, Cuda}`) adaptor so engine call sites need no HIP/CUDA `#[cfg]` branches.
+- `narmer-core`, `narmer-gpu`, `narmer-ffi`, `narmer-cli`: Added unified `ResidencyTier` (`Gpu`, `Sysmem`, `Nvme`), `NMG2` BF16 NVMe gist spill/reload (~50% smaller than F32 with strict header/bounds validation), `DenseScorer` trait + GPU `nm_dense_score_batch` (`HipDenseScorer` / `CudaDenseScorer`), and `HipFieldCompactor` with VRAM-resident async 2D DMA compaction.
+- `narmer-core`, `narmer-ffi`: Added `NMS1` cold session checkpoints (`save_checkpoint` / `load_checkpoint`), conversational `RecordRole` (`User`, `Assistant`, `Tool`, `Document`) attribution, cross-turn follow-up enrichment, chronological role/supersession formatting (`format_rehydrate_block`), per-record rehydrated KV LRU cache (`rehydrate_kv_cache_cap`), hard disk-budget eviction, and C99 ABI parity in `include/narmer.h`.
+- `narmer-core`: Added zero-dependency `orbital/document.rs` (structure-aware breadcrumb chunker + deterministic Table/JSON auto-profiler with group-by and round-level outcome counting), Stage-2 external reranker hook (`begin_user_turn_with_reranker`), `commit_summary`, and Tier-1 `mass_bias_max` cap (lifting the 24-item LongBench v2 `<=64K` slice to `14/23 = 60.9%`, matching Full-KV).
+
+### Changed
+- `narmer-core`: Extracted shared bounded binary `codec.rs` and zero-dependency persistent worker `pool.rs`; added AVX-512F RoPE + direct reusable-buffer strided materialization (`4.30 ms → 0.43 ms`, `9.9×` faster on x86-64) and a flat contiguous embedding slab with 4-row register-blocked SIMD + `select_nth_unstable_by` top-K (`1.34 ms → 0.29 ms` 1-query / `6.36 ms → 1.24 ms` 5-query RRF on 10K × 1024d).
+- `narmer-gpu`: Unified ROCm/HIP and CUDA host logic behind shared `GpuBackend`, added per-device GPU graph isolation, propagated `mass_bias_max` to GPU materialize kernels, and verified `23` kernels (`0` VGPR spills / `0` scratch) on R9700 `gfx1201` and bit-identical IEEE-754 RNE BF16/FP16 parity across R9700 and GB10 `sm_121`.
+
 ## [0.3.1] - 2026-12-14
 
 ### Added

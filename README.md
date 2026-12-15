@@ -55,7 +55,7 @@ Evaluated end-to-end with unmodified `Swift-Qwen4-35B-A3B` + DFlash2 (`Qwen/Qwen
 
 - **NoLiMa `16K` (all 68 official cases, standard + hard, 1-hop + 2-hop):** **`62/68` (`91.2%`)** live end-to-end (`100%` retrieval Recall@12, `127.9 ms` avg recall, `231.0 tok/s` decode, `25.18 GiB` VRAM).
 - **NoLiMa `64K` (all 68 official cases, standard + hard, 1-hop + 2-hop):** **`58/68` (`85.3%`)** live end-to-end (`95.6%` retrieval Recall@12, `131.6 ms` avg recall, `239.6 tok/s` decode, **`25.18 GiB` VRAM** — `0.00 GiB` growth from `16K` to `64K`).
-- **LongBench v2 (`<=64K`, 24-item 6-domain stratified slice, `max_new = 2048`):** Full-KV + DFlash2 (`73,728` ctx) scored **`14/23` (`60.9%`)** at `238.9 tok/s` (`26.65 GiB`, 1 item skipped at `88.6K` tokens); Hybrid `narmer` (`10,240` physical ctx, `3,584` recalled cap) scored **`12/24` (`50.0%`)** at **`268.6 tok/s`** (`26.22 GiB`), outperforming Full-KV on **Code Repository Understanding (`5/5` vs `4/5`)** and **Single-Document QA (`3/4` vs `2/4`)**.
+- **LongBench v2 (`<=64K`, 24-item 6-domain stratified slice, `max_new = 2048`):** Full-KV + DFlash2 (`73,728` ctx) scored **`14/23` (`60.9%`)** at `238.9 tok/s` (`26.65 GiB`, 1 item skipped at `88.6K` tokens); Hybrid `narmer` with the zero-dep structured auto-profiler (`10,240` physical ctx, `3,584` recalled cap) scored **`14/24` (`14/23 = 60.9%` on the same 23 items)** at **`266.7 tok/s`** (`26.22 GiB`), outperforming Full-KV on **Code Repository Understanding (`5/5` vs `4/5`)** and **Single-Document QA (`3/4` vs `2/4`)**.
 
 ### NVIDIA GB10 (`sm_121`, CUDA) & AMD R9700 (`gfx1201`, ROCm) — Tessera `Swift-Qwen4-35B-A3B`
 
