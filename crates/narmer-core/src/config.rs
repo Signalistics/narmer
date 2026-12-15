@@ -360,7 +360,11 @@ impl NarmerConfig {
         if self.window_cap == 0 {
             return Err(ConfigError::ZeroDimension("window_cap"));
         }
-        let min_required = self.window_cap + self.bridge_cap + self.recalled_cap + 1;
+        let min_required = self
+            .window_cap
+            .saturating_add(self.bridge_cap)
+            .saturating_add(self.recalled_cap)
+            .saturating_add(1);
         if self.frame_span < min_required {
             return Err(ConfigError::InvalidFrameBudget {
                 frame_span: self.frame_span,
@@ -385,6 +389,9 @@ impl NarmerConfig {
             ("lambda_focus", self.lambda_focus),
             ("mass_bias_alpha", self.mass_bias_alpha),
             ("mass_bias_max", self.mass_bias_max),
+            ("monopoly_ema_threshold", self.monopoly_ema_threshold),
+            ("surprisal_mean_threshold", self.surprisal_mean_threshold),
+            ("surprisal_peak_threshold", self.surprisal_peak_threshold),
             ("recall_rrf_k", self.recall_rrf_k),
             ("recall_lexical_weight", self.recall_lexical_weight),
             ("recall_semantic_weight", self.recall_semantic_weight),
@@ -392,6 +399,18 @@ impl NarmerConfig {
             if !val.is_finite() || val < 0.0 {
                 return Err(ConfigError::InvalidWeight(name));
             }
+        }
+        if !self.read_ema_decay.is_finite()
+            || self.read_ema_decay <= 0.0
+            || self.read_ema_decay >= 1.0
+        {
+            return Err(ConfigError::InvalidWeight("read_ema_decay"));
+        }
+        if !self.sharpness_mass_ratio.is_finite() || self.sharpness_mass_ratio <= 0.0 {
+            return Err(ConfigError::InvalidWeight("sharpness_mass_ratio"));
+        }
+        if !self.topic_ema_alpha.is_finite() || self.topic_ema_alpha <= 0.0 {
+            return Err(ConfigError::InvalidWeight("topic_ema_alpha"));
         }
         if self.recall_rrf_k <= 0.0 {
             return Err(ConfigError::InvalidWeight("recall_rrf_k"));

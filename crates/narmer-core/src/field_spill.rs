@@ -4,6 +4,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use crate::codec::{
+    MAX_DECODE_COUNT, read_bf16_vec, read_bounded_count, read_f32, read_f32_vec, read_f64,
+    read_u16, read_u32, read_u64, write_bf16_slice, write_f32, write_f32_slice, write_f64,
+    write_u16, write_u32, write_u64,
+};
 use crate::field::Well;
 
 const GIST_MAGIC_F32: &[u8; 4] = b"NMG1";
@@ -11,117 +16,12 @@ const GIST_MAGIC_BF16: &[u8; 4] = b"NMG2";
 const GIST_VERSION_F32: u32 = 1;
 const GIST_VERSION_BF16: u32 = 2;
 
-/// Converts an `f32` to IEEE-style BF16 (`u16`) with round-to-nearest-even.
-#[inline]
-pub(crate) fn f32_to_bf16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let exp = bits & 0x7f80_0000;
-    if exp == 0x7f80_0000 {
-        // Preserve NaN / Inf cleanly.
-        let mant = bits & 0x007f_ffff;
-        return ((bits >> 16) as u16) | u16::from(mant != 0 && (mant >> 16) == 0);
-    }
-    let lsb = (bits >> 16) & 1;
-    let rounding_bias = 0x7fff_u32 + lsb;
-    (bits.wrapping_add(rounding_bias) >> 16) as u16
-}
-
-/// Widens a BF16 (`u16`) back to `f32`.
-#[inline]
-pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
-    f32::from_bits(u32::from(bits) << 16)
-}
-
 /// Per-head persisted gist state.
 pub(crate) struct HeadGistSnapshot {
     pub wells: Vec<Well>,
     pub total_merges: u64,
     pub total_filtered_sinks: u64,
     pub total_monopoly_releases: u64,
-}
-
-fn write_u16(w: &mut impl Write, v: u16) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_f32(w: &mut impl Write, v: f32) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_f64(w: &mut impl Write, v: f64) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_f32_slice(w: &mut impl Write, vals: &[f32]) -> io::Result<()> {
-    for &x in vals {
-        w.write_all(&x.to_le_bytes())?;
-    }
-    Ok(())
-}
-
-fn write_bf16_slice(w: &mut impl Write, vals: &[f32]) -> io::Result<()> {
-    for &x in vals {
-        w.write_all(&f32_to_bf16(x).to_le_bytes())?;
-    }
-    Ok(())
-}
-
-fn read_u16(r: &mut impl Read) -> io::Result<u16> {
-    let mut b = [0u8; 2];
-    r.read_exact(&mut b)?;
-    Ok(u16::from_le_bytes(b))
-}
-
-fn read_u32(r: &mut impl Read) -> io::Result<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_u64(r: &mut impl Read) -> io::Result<u64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(u64::from_le_bytes(b))
-}
-
-fn read_f32(r: &mut impl Read) -> io::Result<f32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(f32::from_le_bytes(b))
-}
-
-fn read_f64(r: &mut impl Read) -> io::Result<f64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(f64::from_le_bytes(b))
-}
-
-fn read_f32_vec(r: &mut impl Read, len: usize) -> io::Result<Vec<f32>> {
-    let mut raw = vec![0u8; len * 4];
-    r.read_exact(&mut raw)?;
-    let mut out = Vec::with_capacity(len);
-    for chunk in raw.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes(*chunk));
-    }
-    Ok(out)
-}
-
-fn read_bf16_vec(r: &mut impl Read, len: usize) -> io::Result<Vec<f32>> {
-    let mut raw = vec![0u8; len * 2];
-    r.read_exact(&mut raw)?;
-    let mut out = Vec::with_capacity(len);
-    for chunk in raw.as_chunks::<2>().0 {
-        out.push(bf16_to_f32(u16::from_le_bytes(*chunk)));
-    }
-    Ok(out)
 }
 
 /// Writes all per-head gist wells to `path` (`0o600` on Unix) and returns bytes written.
@@ -231,7 +131,7 @@ pub(crate) fn load_gist_pools(
 
     let mut snapshots = Vec::with_capacity(num_heads);
     for _ in 0..num_heads {
-        let count = read_u32(&mut r)? as usize;
+        let count = read_bounded_count(&mut r, MAX_DECODE_COUNT, "gist well")?;
         let total_merges = read_u64(&mut r)?;
         let total_filtered_sinks = read_u64(&mut r)?;
         let total_monopoly_releases = read_u64(&mut r)?;

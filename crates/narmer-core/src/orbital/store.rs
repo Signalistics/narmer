@@ -6,6 +6,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::codec::{
+    read_bounded_count, read_f32_vec, read_str, write_f32_slice, write_str, write_u32,
+};
+
 /// Cold-pageable payload of one orbital record.
 #[derive(Clone, Debug)]
 pub struct RecordPayload {
@@ -27,13 +31,11 @@ impl RecordPayload {
     fn encode(&self) -> Vec<u8> {
         let cap = 16 + self.approx_bytes();
         let mut buf = Vec::with_capacity(cap);
-        write_str(&mut buf, &self.statement);
-        write_str(&mut buf, &self.turn_text);
-        write_str(&mut buf, &self.prev_span);
-        buf.extend_from_slice(&(self.key_sig.len() as u32).to_le_bytes());
-        for &v in &self.key_sig {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
+        let _ = write_str(&mut buf, &self.statement);
+        let _ = write_str(&mut buf, &self.turn_text);
+        let _ = write_str(&mut buf, &self.prev_span);
+        let _ = write_u32(&mut buf, self.key_sig.len() as u32);
+        let _ = write_f32_slice(&mut buf, &self.key_sig);
         buf
     }
 
@@ -41,20 +43,8 @@ impl RecordPayload {
         let statement = read_str(&mut bytes)?;
         let turn_text = read_str(&mut bytes)?;
         let prev_span = read_str(&mut bytes)?;
-        let sig_len = read_u32(&mut bytes)? as usize;
-        if bytes.len() < sig_len * 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated orbital key_sig",
-            ));
-        }
-        let mut key_sig = Vec::with_capacity(sig_len);
-        for _ in 0..sig_len {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(&bytes[..4]);
-            bytes = &bytes[4..];
-            key_sig.push(f32::from_le_bytes(b));
-        }
+        let sig_len = read_bounded_count(&mut bytes, 65_536, "orbital key_sig")?;
+        let key_sig = read_f32_vec(&mut bytes, sig_len)?;
         Ok(Self {
             statement,
             turn_text,
@@ -62,36 +52,6 @@ impl RecordPayload {
             key_sig,
         })
     }
-}
-
-fn write_str(buf: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    buf.extend_from_slice(b);
-}
-
-fn read_u32(bytes: &mut &[u8]) -> io::Result<u32> {
-    if bytes.len() < 4 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u32"));
-    }
-    let mut b = [0u8; 4];
-    b.copy_from_slice(&bytes[..4]);
-    *bytes = &bytes[4..];
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_str(bytes: &mut &[u8]) -> io::Result<String> {
-    let len = read_u32(bytes)? as usize;
-    if bytes.len() < len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated string",
-        ));
-    }
-    let s = String::from_utf8(bytes[..len].to_vec())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    *bytes = &bytes[len..];
-    Ok(s)
 }
 
 /// Author/source role of an orbital memory record.
@@ -168,13 +128,22 @@ pub struct OrbitalStore {
     spill_path: Option<PathBuf>,
     spill_file: Option<File>,
     disk_bytes_written: u64,
-    /// Optional L2-normalized dense semantic embeddings indexed by `record_id`,
-    /// always resident alongside the inverted index for hybrid semantic + BM25 recall.
-    embeddings: Vec<Option<Vec<f32>>>,
+    /// Flat contiguous slab of L2-normalized dense embeddings for uniform-dimension corpora,
+    /// eliminating per-record heap allocations and pointer chasing during CPU cosine scans.
+    emb_dim: usize,
+    emb_slab: Vec<f32>,
+    /// Maps `record_id -> slot index` in `emb_slab` (`u32::MAX` = absent or stored in `emb_overflow`).
+    emb_slot: Vec<u32>,
+    /// Rare fallback for records whose embedding dimension differs from `emb_dim`.
+    emb_overflow: HashMap<u64, Vec<f32>>,
     embedding_count: usize,
     embedding_bytes: usize,
     /// Running unnormalized sum of resident L2 embeddings for O(1) document-centroid hubness removal.
     embedding_sum: Vec<f64>,
+    /// Lazily cached unit centroid and per-slab-slot `(h_e, inv_e_denom)` for hubness centering.
+    centroid_unit_cache: Option<Vec<f32>>,
+    centroid_dots_cache: Vec<(f32, f32)>,
+    centroid_dirty: bool,
     /// Running sum of `content_word_count` across all records for O(1) BM25 `avgdl`.
     total_content_words: u64,
     /// Number of unspilled hot payloads dropped after exhausting `disk_budget_bytes`.
@@ -219,10 +188,16 @@ impl OrbitalStore {
             spill_path: path_buf,
             spill_file: file,
             disk_bytes_written: 0,
-            embeddings: Vec::new(),
+            emb_dim: 0,
+            emb_slab: Vec::new(),
+            emb_slot: Vec::new(),
+            emb_overflow: HashMap::new(),
             embedding_count: 0,
             embedding_bytes: 0,
             embedding_sum: Vec::new(),
+            centroid_unit_cache: None,
+            centroid_dots_cache: Vec::new(),
+            centroid_dirty: true,
             total_content_words: 0,
             evicted_records: 0,
         })
@@ -291,20 +266,49 @@ impl OrbitalStore {
     }
 
     /// Returns the L2-normalized dense semantic embedding for `id`, if present.
+    #[inline]
     pub fn embedding(&self, id: u64) -> Option<&[f32]> {
-        self.embeddings
-            .get(id as usize)
-            .and_then(|opt| opt.as_deref())
+        let slot = *self.emb_slot.get(id as usize)?;
+        if slot != u32::MAX {
+            let start = (slot as usize) * self.emb_dim;
+            return Some(&self.emb_slab[start..start + self.emb_dim]);
+        }
+        self.emb_overflow.get(&id).map(Vec::as_slice)
     }
 
     /// Attaches or replaces the dense semantic embedding for an existing record `id`.
     /// Empty or zero-norm vectors clear any existing embedding on `id`.
     pub fn set_embedding(&mut self, id: u64, embedding: &[f32]) {
         let idx = id as usize;
-        if idx >= self.embeddings.len() {
+        if idx >= self.emb_slot.len() {
             return;
         }
-        if let Some(prev) = self.embeddings[idx].take() {
+        // Remove any existing embedding from centroid / byte accounting.
+        let existing_slot = self.emb_slot[idx];
+        if existing_slot != u32::MAX {
+            let start = (existing_slot as usize) * self.emb_dim;
+            let d = self.emb_dim;
+            if self.embedding_sum.len() == d {
+                for (acc, &v) in self
+                    .embedding_sum
+                    .iter_mut()
+                    .zip(self.emb_slab[start..start + d].iter())
+                {
+                    *acc -= f64::from(v);
+                }
+            }
+            self.embedding_count = self.embedding_count.saturating_sub(1);
+            self.embedding_bytes = self
+                .embedding_bytes
+                .saturating_sub(d * std::mem::size_of::<f32>());
+            if normalize_l2_vec(embedding).is_none() {
+                // Clearing an existing slab entry: zero it and unlink slot.
+                self.emb_slab[start..start + d].fill(0.0);
+                self.emb_slot[idx] = u32::MAX;
+                self.centroid_dirty = true;
+                return;
+            }
+        } else if let Some(prev) = self.emb_overflow.remove(&id) {
             self.embedding_count = self.embedding_count.saturating_sub(1);
             self.embedding_bytes = self
                 .embedding_bytes
@@ -315,21 +319,101 @@ impl OrbitalStore {
                 }
             }
         }
-        if let Some(normed) = normalize_l2_vec(embedding) {
-            if self.embedding_count == 0 {
-                self.embedding_sum = normed.iter().map(|&v| f64::from(v)).collect();
-            } else if self.embedding_sum.len() == normed.len() {
-                for (acc, &v) in self.embedding_sum.iter_mut().zip(normed.iter()) {
-                    *acc += f64::from(v);
-                }
-            } else {
-                // Mixed embedding dimensions: disable centroid tracking safely.
-                self.embedding_sum.clear();
+
+        let Some(normed) = normalize_l2_vec(embedding) else {
+            self.centroid_dirty = true;
+            return;
+        };
+
+        if self.embedding_count == 0 {
+            self.embedding_sum = normed.iter().map(|&v| f64::from(v)).collect();
+        } else if self.embedding_sum.len() == normed.len() {
+            for (acc, &v) in self.embedding_sum.iter_mut().zip(normed.iter()) {
+                *acc += f64::from(v);
             }
-            self.embedding_bytes += normed.len() * std::mem::size_of::<f32>();
-            self.embedding_count += 1;
-            self.embeddings[idx] = Some(normed);
+        } else {
+            // Mixed embedding dimensions: disable centroid tracking safely.
+            self.embedding_sum.clear();
         }
+
+        if self.emb_dim == 0 {
+            self.emb_dim = normed.len();
+        }
+
+        if normed.len() == self.emb_dim {
+            if existing_slot != u32::MAX {
+                let start = (existing_slot as usize) * self.emb_dim;
+                self.emb_slab[start..start + self.emb_dim].copy_from_slice(&normed);
+            } else {
+                let slot = (self.emb_slab.len() / self.emb_dim) as u32;
+                self.emb_slab.extend_from_slice(&normed);
+                self.emb_slot[idx] = slot;
+            }
+        } else {
+            if existing_slot != u32::MAX {
+                let start = (existing_slot as usize) * self.emb_dim;
+                self.emb_slab[start..start + self.emb_dim].fill(0.0);
+                self.emb_slot[idx] = u32::MAX;
+            }
+            self.emb_overflow.insert(id, normed);
+        }
+        self.embedding_bytes += std::mem::size_of_val(embedding);
+        self.embedding_count += 1;
+        self.centroid_dirty = true;
+    }
+
+    /// Returns `(emb_dim, emb_slab, emb_slot, is_uniform_slab)` for vectorized dense recall.
+    #[inline]
+    pub(crate) fn emb_slab_info(&self) -> (usize, &[f32], &[u32], bool) {
+        (
+            self.emb_dim,
+            &self.emb_slab,
+            &self.emb_slot,
+            self.emb_overflow.is_empty(),
+        )
+    }
+
+    /// Lazily populates the cached `(centroid_unit, per-slot (h_e, inv_e_denom))` for uniform-dim slabs.
+    pub(crate) fn refresh_centroid_cache(&mut self, hub_beta: f32) {
+        if self.embedding_count < 16
+            || self.embedding_sum.is_empty()
+            || !self.emb_overflow.is_empty()
+            || self.emb_dim == 0
+        {
+            self.centroid_unit_cache = None;
+            self.centroid_dots_cache.clear();
+            self.centroid_dirty = false;
+            return;
+        }
+        let num_slots = self.emb_slab.len() / self.emb_dim;
+        if self.centroid_dirty || self.centroid_dots_cache.len() != num_slots {
+            if let Some(unit) = self.embedding_centroid_unit() {
+                let mut raw = vec![0.0_f32; num_slots];
+                score_slab_parallel(&unit, &self.emb_slab, self.emb_dim, &mut raw);
+                self.centroid_dots_cache = raw
+                    .into_iter()
+                    .map(|dot| {
+                        let h_e = dot.clamp(-1.0, 1.0);
+                        let inv_e_denom = 1.0 / (1.0 - hub_beta * h_e * h_e).max(1e-4).sqrt();
+                        (h_e, inv_e_denom)
+                    })
+                    .collect();
+                self.centroid_unit_cache = Some(unit);
+            } else {
+                self.centroid_unit_cache = None;
+                self.centroid_dots_cache.clear();
+            }
+            self.centroid_dirty = false;
+        }
+    }
+
+    /// Returns cached `(centroid_unit, per-slot (h_e, inv_e_denom))` after [`Self::refresh_centroid_cache`].
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn cached_centroid(&self) -> Option<(&[f32], &[(f32, f32)])> {
+        self.centroid_unit_cache
+            .as_deref()
+            .map(|u| (u, self.centroid_dots_cache.as_slice()))
     }
 
     /// Inserts a new record together with an optional dense semantic embedding (default role: `User`).
@@ -490,7 +574,7 @@ impl OrbitalStore {
             content_word_count,
             disk_loc: None,
         });
-        self.embeddings.push(None);
+        self.emb_slot.push(u32::MAX);
 
         id
     }
@@ -686,7 +770,7 @@ impl OrbitalStore {
             self.hot_payloads.insert(id, p);
         }
         self.metas.push(meta);
-        self.embeddings.push(None);
+        self.emb_slot.push(u32::MAX);
         if let Some(emb) = embedding {
             self.set_embedding(id, emb);
         }
@@ -697,6 +781,56 @@ impl OrbitalStore {
     pub(crate) fn set_evicted_records(&mut self, evicted: u64) {
         self.evicted_records = evicted;
     }
+}
+
+/// Computes `out[slot] = dot(q, slab[slot])` for all contiguous `dim`-wide rows in `slab`
+/// using 4-row register-blocked SIMD and the persistent worker pool when large enough.
+pub(crate) fn score_slab_parallel(q: &[f32], slab: &[f32], dim: usize, out: &mut [f32]) {
+    let num_slots = out.len();
+    if num_slots == 0 || dim == 0 {
+        return;
+    }
+    debug_assert_eq!(q.len(), dim);
+    debug_assert_eq!(slab.len(), num_slots * dim);
+
+    let run_range = |start: usize, end: usize, dst: &mut [f32]| {
+        let mut i = start;
+        while i + 4 <= end {
+            let res = crate::codebook::dot_slab_4rows(q, &slab[i * dim..(i + 4) * dim], dim);
+            let o = i - start;
+            dst[o] = res[0];
+            dst[o + 1] = res[1];
+            dst[o + 2] = res[2];
+            dst[o + 3] = res[3];
+            i += 4;
+        }
+        while i < end {
+            dst[i - start] = crate::codebook::dot_slice(q, &slab[i * dim..(i + 1) * dim]);
+            i += 1;
+        }
+    };
+
+    let work_floats = num_slots * dim;
+    let threads = crate::pool::physical_thread_count();
+    if threads <= 1 || work_floats < 131_072 || num_slots < 64 {
+        run_range(0, num_slots, out);
+        return;
+    }
+
+    let chunks = threads.min(num_slots / 32).max(1);
+    let chunk_rows = num_slots.div_ceil(chunks);
+    let out_ptr = out.as_mut_ptr() as usize;
+
+    crate::pool::parallel_for(chunks, |c| {
+        let start = c * chunk_rows;
+        if start >= num_slots {
+            return;
+        }
+        let end = (start + chunk_rows).min(num_slots);
+        // SAFETY: Each chunk `c` owns a strictly disjoint subslice `[start..end)` of `out`.
+        let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), end - start) };
+        run_range(start, end, dst);
+    });
 }
 
 /// L2-normalizes `v` into a unit vector; returns `None` if empty or near-zero norm.

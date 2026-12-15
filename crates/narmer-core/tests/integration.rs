@@ -104,6 +104,25 @@ fn constant_resident_memory_and_bounded_frame_over_long_stream() {
         dense.plan.window_start + (cfg.window_cap as f32),
         dense.plan.query_pos
     );
+
+    // Direct strided interleaved materialization must match per-head materialize_all_dense bit-for-bit.
+    let all_dense = session.materialize_all_dense();
+    let (n_slots, inter_k, inter_v) = session.materialize_layers_dense_interleaved();
+    assert_eq!(n_slots, dense.len);
+    let d = cfg.head_dim;
+    let kv_heads = cfg.num_kv_heads;
+    let row_w = kv_heads * d;
+    for l in 0..cfg.num_global_layers {
+        for slot in 0..n_slots {
+            for h in 0..kv_heads {
+                let f = &all_dense[l * kv_heads + h];
+                let dst = slot * row_w + h * d;
+                let src = slot * d;
+                assert_eq!(&inter_k[l][dst..dst + d], &f.k_frame[src..src + d]);
+                assert_eq!(&inter_v[l][dst..dst + d], &f.v_frame[src..src + d]);
+            }
+        }
+    }
 }
 
 #[test]

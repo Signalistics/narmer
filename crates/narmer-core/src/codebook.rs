@@ -66,13 +66,30 @@ impl TopicCodebook {
 
         let mut best_id = 0usize;
         let mut best_sim = f32::NEG_INFINITY;
-        for c in 0..self.count {
+        let mut c = 0usize;
+        while c + 4 <= self.count {
+            let base = c * self.dim;
+            let sims = dot_slab_4rows(
+                k_unit,
+                &self.centroids[base..base + 4 * self.dim],
+                self.dim,
+            );
+            for (k, &dot) in sims.iter().enumerate() {
+                if dot > best_sim {
+                    best_sim = dot;
+                    best_id = c + k;
+                }
+            }
+            c += 4;
+        }
+        while c < self.count {
             let base = c * self.dim;
             let dot = dot_slice(&self.centroids[base..base + self.dim], k_unit);
             if dot > best_sim {
                 best_sim = dot;
                 best_id = c;
             }
+            c += 1;
         }
 
         // Seed a new cluster while under budget if the incoming key is sufficiently novel.
@@ -363,4 +380,130 @@ pub(crate) fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
     }
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7])) + rem
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dot_slab_4rows_avx512(q: &[f32], slab: &[f32], dim: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let qp = q.as_ptr();
+    let r0 = slab.as_ptr();
+    let r1 = unsafe { r0.add(dim) };
+    let r2 = unsafe { r0.add(dim * 2) };
+    let r3 = unsafe { r0.add(dim * 3) };
+    let mut a0 = _mm512_setzero_ps();
+    let mut a1 = _mm512_setzero_ps();
+    let mut a2 = _mm512_setzero_ps();
+    let mut a3 = _mm512_setzero_ps();
+    let mut b0 = _mm512_setzero_ps();
+    let mut b1 = _mm512_setzero_ps();
+    let mut b2 = _mm512_setzero_ps();
+    let mut b3 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= dim {
+        let qv0 = unsafe { _mm512_loadu_ps(qp.add(i)) };
+        let qv1 = unsafe { _mm512_loadu_ps(qp.add(i + 16)) };
+        a0 = _mm512_fmadd_ps(qv0, unsafe { _mm512_loadu_ps(r0.add(i)) }, a0);
+        b0 = _mm512_fmadd_ps(qv1, unsafe { _mm512_loadu_ps(r0.add(i + 16)) }, b0);
+        a1 = _mm512_fmadd_ps(qv0, unsafe { _mm512_loadu_ps(r1.add(i)) }, a1);
+        b1 = _mm512_fmadd_ps(qv1, unsafe { _mm512_loadu_ps(r1.add(i + 16)) }, b1);
+        a2 = _mm512_fmadd_ps(qv0, unsafe { _mm512_loadu_ps(r2.add(i)) }, a2);
+        b2 = _mm512_fmadd_ps(qv1, unsafe { _mm512_loadu_ps(r2.add(i + 16)) }, b2);
+        a3 = _mm512_fmadd_ps(qv0, unsafe { _mm512_loadu_ps(r3.add(i)) }, a3);
+        b3 = _mm512_fmadd_ps(qv1, unsafe { _mm512_loadu_ps(r3.add(i + 16)) }, b3);
+        i += 32;
+    }
+    a0 = _mm512_add_ps(a0, b0);
+    a1 = _mm512_add_ps(a1, b1);
+    a2 = _mm512_add_ps(a2, b2);
+    a3 = _mm512_add_ps(a3, b3);
+    while i + 16 <= dim {
+        let qv = unsafe { _mm512_loadu_ps(qp.add(i)) };
+        a0 = _mm512_fmadd_ps(qv, unsafe { _mm512_loadu_ps(r0.add(i)) }, a0);
+        a1 = _mm512_fmadd_ps(qv, unsafe { _mm512_loadu_ps(r1.add(i)) }, a1);
+        a2 = _mm512_fmadd_ps(qv, unsafe { _mm512_loadu_ps(r2.add(i)) }, a2);
+        a3 = _mm512_fmadd_ps(qv, unsafe { _mm512_loadu_ps(r3.add(i)) }, a3);
+        i += 16;
+    }
+    let mut s0 = _mm512_reduce_add_ps(a0);
+    let mut s1 = _mm512_reduce_add_ps(a1);
+    let mut s2 = _mm512_reduce_add_ps(a2);
+    let mut s3 = _mm512_reduce_add_ps(a3);
+    while i < dim {
+        let qx = unsafe { *qp.add(i) };
+        s0 += qx * unsafe { *r0.add(i) };
+        s1 += qx * unsafe { *r1.add(i) };
+        s2 += qx * unsafe { *r2.add(i) };
+        s3 += qx * unsafe { *r3.add(i) };
+        i += 1;
+    }
+    [s0, s1, s2, s3]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_slab_4rows_avx2(q: &[f32], slab: &[f32], dim: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s4 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        _mm_cvtss_f32(s1)
+    }
+    let qp = q.as_ptr();
+    let r0 = slab.as_ptr();
+    let r1 = unsafe { r0.add(dim) };
+    let r2 = unsafe { r0.add(dim * 2) };
+    let r3 = unsafe { r0.add(dim * 3) };
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= dim {
+        let qv = unsafe { _mm256_loadu_ps(qp.add(i)) };
+        a0 = _mm256_fmadd_ps(qv, unsafe { _mm256_loadu_ps(r0.add(i)) }, a0);
+        a1 = _mm256_fmadd_ps(qv, unsafe { _mm256_loadu_ps(r1.add(i)) }, a1);
+        a2 = _mm256_fmadd_ps(qv, unsafe { _mm256_loadu_ps(r2.add(i)) }, a2);
+        a3 = _mm256_fmadd_ps(qv, unsafe { _mm256_loadu_ps(r3.add(i)) }, a3);
+        i += 8;
+    }
+    let mut s0 = unsafe { hsum256(a0) };
+    let mut s1 = unsafe { hsum256(a1) };
+    let mut s2 = unsafe { hsum256(a2) };
+    let mut s3 = unsafe { hsum256(a3) };
+    while i < dim {
+        let qx = unsafe { *qp.add(i) };
+        s0 += qx * unsafe { *r0.add(i) };
+        s1 += qx * unsafe { *r1.add(i) };
+        s2 += qx * unsafe { *r2.add(i) };
+        s3 += qx * unsafe { *r3.add(i) };
+        i += 1;
+    }
+    [s0, s1, s2, s3]
+}
+
+/// Computes dot products of `q` against 4 contiguous `dim`-wide rows in `slab` (`slab.len() >= 4 * dim`)
+/// in a single register-blocked pass over `q`.
+#[inline]
+pub(crate) fn dot_slab_4rows(q: &[f32], slab: &[f32], dim: usize) -> [f32; 4] {
+    debug_assert_eq!(q.len(), dim);
+    debug_assert!(slab.len() >= 4 * dim);
+    #[cfg(target_arch = "x86_64")]
+    {
+        match *X86_SIMD_LEVEL {
+            2 => return unsafe { dot_slab_4rows_avx512(q, slab, dim) },
+            1 => return unsafe { dot_slab_4rows_avx2(q, slab, dim) },
+            _ => {}
+        }
+    }
+    [
+        dot_slice(q, &slab[..dim]),
+        dot_slice(q, &slab[dim..2 * dim]),
+        dot_slice(q, &slab[2 * dim..3 * dim]),
+        dot_slice(q, &slab[3 * dim..4 * dim]),
+    ]
 }

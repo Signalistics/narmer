@@ -546,7 +546,8 @@ NM_DEVICE void nm_materialize_frame_one(
     uint32_t head_dim,
     uint32_t rotary_dim,
     uint32_t rope_layout,
-    float mass_bias_alpha
+    float mass_bias_alpha,
+    float mass_bias_max
 ) {
     uint32_t tid = threadIdx.x;
     uint32_t half_rot = rotary_dim >> 1;
@@ -579,7 +580,7 @@ NM_DEVICE void nm_materialize_frame_one(
     }
     if (tid == 0u) {
         float m = slot_mass[slot];
-        attn_bias_out[slot] = (m > 1.0f) ? (mass_bias_alpha * logf(m)) : 0.0f;
+        attn_bias_out[slot] = (m > 1.0f) ? fminf(mass_bias_alpha * logf(m), mass_bias_max) : 0.0f;
     }
 }
 
@@ -597,12 +598,13 @@ NM_GLOBAL void nm_materialize_frame_rope(
     uint32_t head_dim,
     uint32_t rotary_dim,
     uint32_t rope_layout,
-    float mass_bias_alpha
+    float mass_bias_alpha,
+    float mass_bias_max
 ) {
     nm_materialize_frame_one(
         k_src, v_src, delta_pos, slot_mass, inv_freq,
         k_frame_out, v_frame_out, attn_bias_out,
-        blockIdx.x, head_dim, rotary_dim, rope_layout, mass_bias_alpha
+        blockIdx.x, head_dim, rotary_dim, rope_layout, mass_bias_alpha, mass_bias_max
     );
 }
 
@@ -622,7 +624,8 @@ NM_GLOBAL void nm_materialize_frame_rope_batched(
     uint32_t head_dim,
     uint32_t rotary_dim,
     uint32_t rope_layout,
-    float mass_bias_alpha
+    float mass_bias_alpha,
+    float mass_bias_max
 ) {
     uint64_t h = blockIdx.y;
     uint64_t vec_off = h * n_slots * head_dim;
@@ -641,7 +644,8 @@ NM_GLOBAL void nm_materialize_frame_rope_batched(
         head_dim,
         rotary_dim,
         rope_layout,
-        mass_bias_alpha
+        mass_bias_alpha,
+        mass_bias_max
     );
 }
 

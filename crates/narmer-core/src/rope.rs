@@ -77,6 +77,13 @@ impl RopeTable {
             cos_out[..half].fill(1.0);
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        if pos.abs() <= 65_536.0 && *ROPE_AVX512 {
+            unsafe {
+                fill_sin_cos_avx512(pos, &self.inv_freq[..half], &mut sin_out[..half], &mut cos_out[..half]);
+            }
+            return;
+        }
         for k in 0..half {
             let (s, c) = (pos * self.inv_freq[k]).sin_cos();
             sin_out[k] = s;
@@ -92,14 +99,15 @@ impl RopeTable {
         let half = self.rotary_dim / 2;
         match self.layout {
             RopeLayout::RotateHalf => {
-                for k in 0..half {
-                    let s = sin_a[k];
-                    let c = cos_a[k];
-                    let lo = src[k];
-                    let hi = src[k + half];
-                    dst[k] = lo * c - hi * s;
-                    dst[k + half] = hi * c + lo * s;
-                }
+                let (dst_lo, dst_rest) = dst.split_at_mut(half);
+                rotate_split_pairs(
+                    &src[..half],
+                    &src[half..self.rotary_dim],
+                    dst_lo,
+                    &mut dst_rest[..half],
+                    &sin_a[..half],
+                    &cos_a[..half],
+                );
                 if self.rotary_dim < self.head_dim {
                     dst[self.rotary_dim..].copy_from_slice(&src[self.rotary_dim..]);
                 }
@@ -120,14 +128,15 @@ impl RopeTable {
             }
             RopeLayout::ProportionalHalf => {
                 let half_head = self.head_dim / 2;
-                for k in 0..half {
-                    let s = sin_a[k];
-                    let c = cos_a[k];
-                    let lo = src[k];
-                    let hi = src[k + half_head];
-                    dst[k] = lo * c - hi * s;
-                    dst[k + half_head] = hi * c + lo * s;
-                }
+                let (dst_lo_all, dst_hi_all) = dst.split_at_mut(half_head);
+                rotate_split_pairs(
+                    &src[..half],
+                    &src[half_head..half_head + half],
+                    &mut dst_lo_all[..half],
+                    &mut dst_hi_all[..half],
+                    &sin_a[..half],
+                    &cos_a[..half],
+                );
                 if half < half_head {
                     dst[half..half_head].copy_from_slice(&src[half..half_head]);
                 }
@@ -250,6 +259,169 @@ impl RopeTable {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+static ROPE_AVX512: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::is_x86_feature_detected!("avx512f"));
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn fill_sin_cos_avx512(
+    pos: f32,
+    inv_freq: &[f32],
+    sin_out: &mut [f32],
+    cos_out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let n = inv_freq.len();
+    let v_pos = _mm512_set1_ps(pos);
+    let v_two_over_pi = _mm512_set1_ps(std::f32::consts::FRAC_2_PI);
+    // 3-part Cody-Waite pi/2 reduction constants for < 2e-7 accuracy across |x| <= 65536.
+    let v_pio2_1 = _mm512_set1_ps(1.5703125_f32);
+    let v_pio2_2 = _mm512_set1_ps(4.837_513e-4_f32);
+    let v_pio2_3 = _mm512_set1_ps(7.549_79e-8_f32);
+
+    // Cephes minimax polynomials on [-pi/4, pi/4].
+    let v_s1 = _mm512_set1_ps(-1.666_665_5e-1_f32);
+    let v_s2 = _mm512_set1_ps(8.332_161e-3_f32);
+    let v_s3 = _mm512_set1_ps(-1.951_529_6e-4_f32);
+
+    let v_c0 = _mm512_set1_ps(1.0_f32);
+    let v_c1 = _mm512_set1_ps(-0.5_f32);
+    let v_c2 = _mm512_set1_ps(4.166_664_6e-2_f32);
+    let v_c3 = _mm512_set1_ps(-1.388_731_6e-3_f32);
+    let v_c4 = _mm512_set1_ps(2.443_315_7e-5_f32);
+
+    let v_sign_bit = _mm512_set1_epi32(i32::MIN);
+    let v_one_i = _mm512_set1_epi32(1);
+    let v_two_i = _mm512_set1_epi32(2);
+    let v_zero_i = _mm512_setzero_si512();
+
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let x = _mm512_mul_ps(v_pos, unsafe { _mm512_loadu_ps(inv_freq.as_ptr().add(i)) });
+        let qf = _mm512_roundscale_ps::<0x08>(_mm512_mul_ps(x, v_two_over_pi));
+        let qi = _mm512_cvtps_epi32(qf);
+
+        let r = _mm512_fnmadd_ps(qf, v_pio2_1, x);
+        let r = _mm512_fnmadd_ps(qf, v_pio2_2, r);
+        let r = _mm512_fnmadd_ps(qf, v_pio2_3, r);
+        let r2 = _mm512_mul_ps(r, r);
+
+        // sin_p(r) = r + r * r^2 * (s1 + r^2 * (s2 + r^2 * s3))
+        let sp = _mm512_fmadd_ps(r2, v_s3, v_s2);
+        let sp = _mm512_fmadd_ps(r2, sp, v_s1);
+        let sp = _mm512_fmadd_ps(_mm512_mul_ps(r, r2), sp, r);
+
+        // cos_p(r) = 1 + r^2 * (c1 + r^2 * (c2 + r^2 * (c3 + r^2 * c4)))
+        let cp = _mm512_fmadd_ps(r2, v_c4, v_c3);
+        let cp = _mm512_fmadd_ps(r2, cp, v_c2);
+        let cp = _mm512_fmadd_ps(r2, cp, v_c1);
+        let cp = _mm512_fmadd_ps(r2, cp, v_c0);
+
+        // Quadrant selection:
+        // q & 1 == 1 swaps sin_p / cos_p
+        let swap_mask = _mm512_cmpneq_epi32_mask(_mm512_and_si512(qi, v_one_i), v_zero_i);
+        let sin_mag = _mm512_mask_blend_ps(swap_mask, sp, cp);
+        let cos_mag = _mm512_mask_blend_ps(swap_mask, cp, sp);
+
+        // sin sign flipped when (q & 2) != 0
+        let sin_neg = _mm512_cmpneq_epi32_mask(_mm512_and_si512(qi, v_two_i), v_zero_i);
+        // cos sign flipped when ((q + 1) & 2) != 0
+        let cos_neg = _mm512_cmpneq_epi32_mask(
+            _mm512_and_si512(_mm512_add_epi32(qi, v_one_i), v_two_i),
+            v_zero_i,
+        );
+
+        let sin_res = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+            _mm512_castps_si512(sin_mag),
+            sin_neg,
+            _mm512_castps_si512(sin_mag),
+            v_sign_bit,
+        ));
+        let cos_res = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+            _mm512_castps_si512(cos_mag),
+            cos_neg,
+            _mm512_castps_si512(cos_mag),
+            v_sign_bit,
+        ));
+
+        unsafe {
+            _mm512_storeu_ps(sin_out.as_mut_ptr().add(i), sin_res);
+            _mm512_storeu_ps(cos_out.as_mut_ptr().add(i), cos_res);
+        }
+        i += 16;
+    }
+    while i < n {
+        let (s, c) = (pos * inv_freq[i]).sin_cos();
+        sin_out[i] = s;
+        cos_out[i] = c;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn rotate_split_pairs_avx512(
+    src_lo: &[f32],
+    src_hi: &[f32],
+    dst_lo: &mut [f32],
+    dst_hi: &mut [f32],
+    sin_a: &[f32],
+    cos_a: &[f32],
+) {
+    use std::arch::x86_64::*;
+    let n = src_lo.len();
+    let mut k = 0usize;
+    while k + 16 <= n {
+        let lo = unsafe { _mm512_loadu_ps(src_lo.as_ptr().add(k)) };
+        let hi = unsafe { _mm512_loadu_ps(src_hi.as_ptr().add(k)) };
+        let s = unsafe { _mm512_loadu_ps(sin_a.as_ptr().add(k)) };
+        let c = unsafe { _mm512_loadu_ps(cos_a.as_ptr().add(k)) };
+        let out_lo = _mm512_fnmadd_ps(hi, s, _mm512_mul_ps(lo, c));
+        let out_hi = _mm512_fmadd_ps(lo, s, _mm512_mul_ps(hi, c));
+        unsafe {
+            _mm512_storeu_ps(dst_lo.as_mut_ptr().add(k), out_lo);
+            _mm512_storeu_ps(dst_hi.as_mut_ptr().add(k), out_hi);
+        }
+        k += 16;
+    }
+    while k < n {
+        let s = sin_a[k];
+        let c = cos_a[k];
+        let lo = src_lo[k];
+        let hi = src_hi[k];
+        dst_lo[k] = lo * c - hi * s;
+        dst_hi[k] = hi * c + lo * s;
+        k += 1;
+    }
+}
+
+#[inline]
+fn rotate_split_pairs(
+    src_lo: &[f32],
+    src_hi: &[f32],
+    dst_lo: &mut [f32],
+    dst_hi: &mut [f32],
+    sin_a: &[f32],
+    cos_a: &[f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if *ROPE_AVX512 && src_lo.len() >= 16 {
+        unsafe {
+            rotate_split_pairs_avx512(src_lo, src_hi, dst_lo, dst_hi, sin_a, cos_a);
+        }
+        return;
+    }
+    for k in 0..src_lo.len() {
+        let s = sin_a[k];
+        let c = cos_a[k];
+        let lo = src_lo[k];
+        let hi = src_hi[k];
+        dst_lo[k] = lo * c - hi * s;
+        dst_hi[k] = hi * c + lo * s;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +503,25 @@ mod tests {
 
         rope.inverse_rotate(&post, &mut back, 9_431.0);
         assert_close(&orig, &back, 1e-4);
+    }
+
+    #[test]
+    fn fill_sin_cos_simd_matches_libm_within_2e6() {
+        let rope = RopeTable::new(256, 64, RopeLayout::RotateHalf, 10_000_000.0, 1.0, None);
+        let half = 32usize;
+        let mut s = vec![0.0_f32; half];
+        let mut c = vec![0.0_f32; half];
+        for pos in [-42_317.5_f32, -1000.25, -1.0, 0.0, 1.0, 384.75, 4096.125, 65_000.0] {
+            rope.fill_sin_cos(pos, &mut s, &mut c);
+            for k in 0..half {
+                let (ref_s, ref_c) = (pos * rope.inv_freq()[k]).sin_cos();
+                assert!(
+                    (s[k] - ref_s).abs() < 2e-6 && (c[k] - ref_c).abs() < 2e-6,
+                    "pos={pos} k={k}: got=({},{}) ref=({ref_s},{ref_c})",
+                    s[k],
+                    c[k]
+                );
+            }
+        }
     }
 }

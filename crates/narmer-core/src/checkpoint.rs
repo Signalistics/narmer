@@ -6,173 +6,20 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use crate::codec::{
+    MAX_DECODE_COUNT, read_bf16_vec, read_bounded_count, read_f32, read_f32_vec, read_f64,
+    read_i32, read_opt_str, read_opt_u64, read_str, read_u8, read_u16, read_u32, read_u64,
+    write_bf16_slice, write_f32, write_f32_slice, write_f64, write_i32, write_opt_str,
+    write_opt_u64, write_str, write_u8, write_u16, write_u32, write_u64,
+};
 use crate::config::NarmerConfig;
 use crate::field::{ExactKv, SemanticField, Well, WindowEntry};
-use crate::field_spill::{HeadGistSnapshot, bf16_to_f32, f32_to_bf16};
+use crate::field_spill::HeadGistSnapshot;
 use crate::orbital::{OrbitalStore, RecordMeta, RecordPayload, RecordRole};
 
 const CKPT_MAGIC: &[u8; 4] = b"NMS1";
 const CKPT_VERSION: u32 = 1;
 const FLAG_GIST_BF16: u32 = 1 << 0;
-
-fn write_u8(w: &mut impl Write, v: u8) -> io::Result<()> {
-    w.write_all(&[v])
-}
-
-fn write_u16(w: &mut impl Write, v: u16) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_i32(w: &mut impl Write, v: i32) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_f32(w: &mut impl Write, v: f32) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_f64(w: &mut impl Write, v: f64) -> io::Result<()> {
-    w.write_all(&v.to_le_bytes())
-}
-
-fn write_str(w: &mut impl Write, s: &str) -> io::Result<()> {
-    let b = s.as_bytes();
-    write_u32(w, b.len() as u32)?;
-    w.write_all(b)
-}
-
-fn write_opt_str(w: &mut impl Write, opt: Option<&str>) -> io::Result<()> {
-    match opt {
-        Some(s) => {
-            write_u8(w, 1)?;
-            write_str(w, s)
-        }
-        None => write_u8(w, 0),
-    }
-}
-
-fn write_opt_u64(w: &mut impl Write, opt: Option<u64>) -> io::Result<()> {
-    match opt {
-        Some(v) => {
-            write_u8(w, 1)?;
-            write_u64(w, v)
-        }
-        None => write_u8(w, 0),
-    }
-}
-
-fn write_f32_slice(w: &mut impl Write, vals: &[f32]) -> io::Result<()> {
-    for &x in vals {
-        w.write_all(&x.to_le_bytes())?;
-    }
-    Ok(())
-}
-
-fn write_bf16_slice(w: &mut impl Write, vals: &[f32]) -> io::Result<()> {
-    for &x in vals {
-        w.write_all(&f32_to_bf16(x).to_le_bytes())?;
-    }
-    Ok(())
-}
-
-fn read_u8(r: &mut impl Read) -> io::Result<u8> {
-    let mut b = [0u8; 1];
-    r.read_exact(&mut b)?;
-    Ok(b[0])
-}
-
-fn read_u16(r: &mut impl Read) -> io::Result<u16> {
-    let mut b = [0u8; 2];
-    r.read_exact(&mut b)?;
-    Ok(u16::from_le_bytes(b))
-}
-
-fn read_u32(r: &mut impl Read) -> io::Result<u32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_i32(r: &mut impl Read) -> io::Result<i32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(i32::from_le_bytes(b))
-}
-
-fn read_u64(r: &mut impl Read) -> io::Result<u64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(u64::from_le_bytes(b))
-}
-
-fn read_f32(r: &mut impl Read) -> io::Result<f32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(f32::from_le_bytes(b))
-}
-
-fn read_f64(r: &mut impl Read) -> io::Result<f64> {
-    let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
-    Ok(f64::from_le_bytes(b))
-}
-
-fn read_str(r: &mut impl Read) -> io::Result<String> {
-    let len = read_u32(r)? as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn read_opt_str(r: &mut impl Read) -> io::Result<Option<String>> {
-    match read_u8(r)? {
-        0 => Ok(None),
-        1 => Ok(Some(read_str(r)?)),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid optional string tag in checkpoint",
-        )),
-    }
-}
-
-fn read_opt_u64(r: &mut impl Read) -> io::Result<Option<u64>> {
-    match read_u8(r)? {
-        0 => Ok(None),
-        1 => Ok(Some(read_u64(r)?)),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid optional u64 tag in checkpoint",
-        )),
-    }
-}
-
-fn read_f32_vec(r: &mut impl Read, len: usize) -> io::Result<Vec<f32>> {
-    let mut raw = vec![0u8; len * 4];
-    r.read_exact(&mut raw)?;
-    let mut out = Vec::with_capacity(len);
-    for chunk in raw.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes(*chunk));
-    }
-    Ok(out)
-}
-
-fn read_bf16_vec(r: &mut impl Read, len: usize) -> io::Result<Vec<f32>> {
-    let mut raw = vec![0u8; len * 2];
-    r.read_exact(&mut raw)?;
-    let mut out = Vec::with_capacity(len);
-    for chunk in raw.as_chunks::<2>().0 {
-        out.push(bf16_to_f32(u16::from_le_bytes(*chunk)));
-    }
-    Ok(out)
-}
 
 fn write_window_entry(w: &mut impl Write, e: &WindowEntry) -> io::Result<()> {
     write_f32_slice(w, &e.k_post)?;
@@ -456,7 +303,7 @@ pub(crate) fn load_session_checkpoint(
     let turn_id = read_u64(&mut r)?;
     let rehydrate_cache_hits = read_u64(&mut r)?;
 
-    let sink_count = read_u32(&mut r)? as usize;
+    let sink_count = read_bounded_count(&mut r, MAX_DECODE_COUNT, "sink token")?;
     let mut sinks = Vec::with_capacity(sink_count);
     for _ in 0..sink_count {
         sinks.push(read_u32(&mut r)?);
@@ -464,10 +311,10 @@ pub(crate) fn load_session_checkpoint(
     field.register_sink_tokens(&sinks);
     field.set_true_len(true_len);
 
-    let ctx_turns = read_u32(&mut r)? as usize;
+    let ctx_turns = read_bounded_count(&mut r, 1024, "context turn")?;
     let mut recent_query_terms = VecDeque::with_capacity(ctx_turns);
     for _ in 0..ctx_turns {
-        let n_terms = read_u32(&mut r)? as usize;
+        let n_terms = read_bounded_count(&mut r, 4096, "context term")?;
         let mut terms = Vec::with_capacity(n_terms);
         for _ in 0..n_terms {
             terms.push(read_str(&mut r)?);
@@ -488,7 +335,7 @@ pub(crate) fn load_session_checkpoint(
 
     let rope = field.rope().clone();
     for h in 0..n_heads {
-        let anchor_len = read_u32(&mut r)? as usize;
+        let anchor_len = read_bounded_count(&mut r, MAX_DECODE_COUNT, "anchor")?;
         let mut anchor = Vec::with_capacity(anchor_len);
         for _ in 0..anchor_len {
             let k_pre = read_f32_vec(&mut r, head_dim)?;
@@ -501,7 +348,7 @@ pub(crate) fn load_session_checkpoint(
             });
         }
 
-        let well_count = read_u32(&mut r)? as usize;
+        let well_count = read_bounded_count(&mut r, MAX_DECODE_COUNT, "gist well")?;
         let total_merges = read_u64(&mut r)?;
         let total_filtered_sinks = read_u64(&mut r)?;
         let total_monopoly_releases = read_u64(&mut r)?;
@@ -538,20 +385,23 @@ pub(crate) fn load_session_checkpoint(
             total_monopoly_releases,
         };
 
-        let bridge_len = read_u32(&mut r)? as usize;
+        let bridge_len = read_bounded_count(&mut r, MAX_DECODE_COUNT, "bridge")?;
         let mut bridge = VecDeque::with_capacity(bridge_len);
         for _ in 0..bridge_len {
             bridge.push_back(read_window_entry(&mut r, head_dim)?);
         }
 
-        let window_len = read_u32(&mut r)? as usize;
+        let window_len = read_bounded_count(&mut r, MAX_DECODE_COUNT, "window")?;
         let mut window = VecDeque::with_capacity(window_len);
         for _ in 0..window_len {
             window.push_back(read_window_entry(&mut r, head_dim)?);
         }
 
-        let cb_count = read_u32(&mut r)? as usize;
-        let cb_centroids = read_f32_vec(&mut r, cb_count * head_dim)?;
+        let cb_count = read_bounded_count(&mut r, 65_536, "codebook")?;
+        let cb_elems = cb_count.checked_mul(head_dim).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "codebook size overflow")
+        })?;
+        let cb_centroids = read_f32_vec(&mut r, cb_elems)?;
         let mut cb_last_active = Vec::with_capacity(cb_count);
         for _ in 0..cb_count {
             cb_last_active.push(read_u64(&mut r)?);
@@ -572,7 +422,7 @@ pub(crate) fn load_session_checkpoint(
     }
 
     let evicted = read_u64(&mut r)?;
-    let n_records = read_u32(&mut r)? as usize;
+    let n_records = read_bounded_count(&mut r, MAX_DECODE_COUNT, "orbital record")?;
     for _ in 0..n_records {
         let id = read_u64(&mut r)?;
         let rec_true_pos = read_u64(&mut r)?;
@@ -585,7 +435,7 @@ pub(crate) fn load_session_checkpoint(
                 format!("invalid record role {role_raw} in checkpoint"),
             )
         })?;
-        let ent_count = read_u32(&mut r)? as usize;
+        let ent_count = read_bounded_count(&mut r, 65_536, "entity")?;
         let mut entities = Vec::with_capacity(ent_count);
         for _ in 0..ent_count {
             entities.push(read_str(&mut r)?);
@@ -603,7 +453,7 @@ pub(crate) fn load_session_checkpoint(
                 let statement = read_str(&mut r)?;
                 let turn_text = read_str(&mut r)?;
                 let prev_span = read_str(&mut r)?;
-                let sig_len = read_u32(&mut r)? as usize;
+                let sig_len = read_bounded_count(&mut r, 65_536, "key_sig")?;
                 let key_sig = read_f32_vec(&mut r, sig_len)?;
                 Some(RecordPayload {
                     statement,
@@ -620,7 +470,7 @@ pub(crate) fn load_session_checkpoint(
             }
         };
 
-        let emb_len = read_u32(&mut r)? as usize;
+        let emb_len = read_bounded_count(&mut r, 65_536, "embedding")?;
         let emb = if emb_len > 0 {
             Some(read_f32_vec(&mut r, emb_len)?)
         } else {

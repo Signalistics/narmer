@@ -40,43 +40,52 @@ struct NmCudaScratch {
     bool has_graph = false;
 };
 
-static NmCudaScratch g_nm_cuda_scratch;
+static constexpr int NM_CUDA_MAX_DEVICES = 16;
+static NmCudaScratch g_nm_cuda_scratch[NM_CUDA_MAX_DEVICES];
 #if !defined(__CUDACC_RTC__)
 static std::mutex g_nm_cuda_scratch_mu;
 #endif
 
-static void nm_cuda_invalidate_graph() {
-    if (g_nm_cuda_scratch.has_graph && g_nm_cuda_scratch.graph_exec) {
-        (void)cudaGraphExecDestroy(g_nm_cuda_scratch.graph_exec);
+static NmCudaScratch* nm_cuda_current_scratch() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= NM_CUDA_MAX_DEVICES) {
+        dev = 0;
     }
-    g_nm_cuda_scratch.graph_exec = nullptr;
-    g_nm_cuda_scratch.has_graph = false;
+    return &g_nm_cuda_scratch[dev];
 }
 
-static cudaError_t nm_cuda_ensure_scratch(size_t k_elems, size_t d_elems) {
-    if (k_elems > g_nm_cuda_scratch.k_unit_elems) {
-        if (g_nm_cuda_scratch.k_unit || g_nm_cuda_scratch.has_graph) {
-            (void)cudaDeviceSynchronize();
-        }
-        nm_cuda_invalidate_graph();
-        if (g_nm_cuda_scratch.k_unit) (void)cudaFree(g_nm_cuda_scratch.k_unit);
-        g_nm_cuda_scratch.k_unit = nullptr;
-        g_nm_cuda_scratch.k_unit_elems = 0;
-        cudaError_t err = cudaMalloc(&g_nm_cuda_scratch.k_unit, k_elems * sizeof(float));
-        if (err != cudaSuccess) return err;
-        g_nm_cuda_scratch.k_unit_elems = k_elems;
+static void nm_cuda_invalidate_graph(NmCudaScratch* sc) {
+    if (sc->has_graph && sc->graph_exec) {
+        (void)cudaGraphExecDestroy(sc->graph_exec);
     }
-    if (d_elems > g_nm_cuda_scratch.dist_elems) {
-        if (g_nm_cuda_scratch.dist_mat || g_nm_cuda_scratch.has_graph) {
+    sc->graph_exec = nullptr;
+    sc->has_graph = false;
+}
+
+static cudaError_t nm_cuda_ensure_scratch(NmCudaScratch* sc, size_t k_elems, size_t d_elems) {
+    if (k_elems > sc->k_unit_elems) {
+        if (sc->k_unit || sc->has_graph) {
             (void)cudaDeviceSynchronize();
         }
-        nm_cuda_invalidate_graph();
-        if (g_nm_cuda_scratch.dist_mat) (void)cudaFree(g_nm_cuda_scratch.dist_mat);
-        g_nm_cuda_scratch.dist_mat = nullptr;
-        g_nm_cuda_scratch.dist_elems = 0;
-        cudaError_t err = cudaMalloc(&g_nm_cuda_scratch.dist_mat, d_elems * sizeof(float));
+        nm_cuda_invalidate_graph(sc);
+        if (sc->k_unit) (void)cudaFree(sc->k_unit);
+        sc->k_unit = nullptr;
+        sc->k_unit_elems = 0;
+        cudaError_t err = cudaMalloc(&sc->k_unit, k_elems * sizeof(float));
         if (err != cudaSuccess) return err;
-        g_nm_cuda_scratch.dist_elems = d_elems;
+        sc->k_unit_elems = k_elems;
+    }
+    if (d_elems > sc->dist_elems) {
+        if (sc->dist_mat || sc->has_graph) {
+            (void)cudaDeviceSynchronize();
+        }
+        nm_cuda_invalidate_graph(sc);
+        if (sc->dist_mat) (void)cudaFree(sc->dist_mat);
+        sc->dist_mat = nullptr;
+        sc->dist_elems = 0;
+        cudaError_t err = cudaMalloc(&sc->dist_mat, d_elems * sizeof(float));
+        if (err != cudaSuccess) return err;
+        sc->dist_elems = d_elems;
     }
     return cudaSuccess;
 }
@@ -211,6 +220,7 @@ cudaError_t nm_cuda_launch_materialize_frame(
     uint32_t rotary_dim,
     uint32_t rope_layout,
     float mass_bias_alpha,
+    float mass_bias_max,
     cudaStream_t stream
 ) {
     if (n_slots == 0u) return cudaSuccess;
@@ -227,7 +237,8 @@ cudaError_t nm_cuda_launch_materialize_frame(
         head_dim,
         rotary_dim,
         rope_layout,
-        mass_bias_alpha
+        mass_bias_alpha,
+        mass_bias_max
     );
     return cudaGetLastError();
 }
@@ -252,62 +263,76 @@ cudaError_t nm_cuda_launch_merge_to_budget(
 #if !defined(__CUDACC_RTC__)
     std::lock_guard<std::mutex> scratch_lock(g_nm_cuda_scratch_mu);
 #endif
+    NmCudaScratch* sc = nm_cuda_current_scratch();
     size_t d_elems = (size_t)n_start * n_start;
 
     // Fast path: 2-kernel launch (fused-norm tiled Gram init + single persistent-workgroup
     // bilinear-Gram merge loop). Zero k_unit scratch and zero O(B) dispatch barriers.
     if (n_start <= NM_FUSED_MAX_WELLS) {
-        cudaError_t err = nm_cuda_ensure_scratch(0u, d_elems);
+        cudaError_t err = nm_cuda_ensure_scratch(sc, 0u, d_elems);
         if (err != cudaSuccess) return err;
         nm_cuda_enqueue_merge_fused_batched(
             k_pre, v_gist, k_norm, mass, true_pos, read_ema, topics,
-            g_nm_cuda_scratch.dist_mat, row_best, global_best, 1u, n_start, target_cap, head_dim,
+            sc->dist_mat, row_best, global_best, 1u, n_start, target_cap, head_dim,
             params, stream
         );
         return cudaGetLastError();
     }
 
     size_t k_elems = (size_t)n_start * head_dim;
-    cudaError_t err = nm_cuda_ensure_scratch(k_elems, d_elems);
+    cudaError_t err = nm_cuda_ensure_scratch(sc, k_elems, d_elems);
     if (err != cudaSuccess) return err;
 
-    float* k_unit = g_nm_cuda_scratch.k_unit;
-    float* dist_mat = g_nm_cuda_scratch.dist_mat;
+    float* k_unit = sc->k_unit;
+    float* dist_mat = sc->dist_mat;
 
-    NmCudaGraphKey key = {
-        k_pre, v_gist, k_norm, mass, true_pos, read_ema, topics, row_best, global_best,
-        k_unit, dist_mat, n_start, target_cap, head_dim, params
-    };
+    NmCudaGraphKey key;
+    memset(&key, 0, sizeof(key));
+    key.k_pre = k_pre;
+    key.v_gist = v_gist;
+    key.k_norm = k_norm;
+    key.mass = mass;
+    key.true_pos = true_pos;
+    key.read_ema = read_ema;
+    key.topics = topics;
+    key.row_best = row_best;
+    key.global_best = global_best;
+    key.k_unit = k_unit;
+    key.dist_mat = dist_mat;
+    key.n_start = n_start;
+    key.target_cap = target_cap;
+    key.head_dim = head_dim;
+    key.params = params;
 
-    if (g_nm_cuda_scratch.has_graph &&
-        memcmp(&g_nm_cuda_scratch.graph_key, &key, sizeof(NmCudaGraphKey)) == 0) {
-        return cudaGraphLaunch(g_nm_cuda_scratch.graph_exec, stream);
+    if (sc->has_graph &&
+        memcmp(&sc->graph_key, &key, sizeof(NmCudaGraphKey)) == 0) {
+        return cudaGraphLaunch(sc->graph_exec, stream);
     }
 
-    if (!g_nm_cuda_scratch.capture_stream) {
-        (void)cudaStreamCreateWithFlags(&g_nm_cuda_scratch.capture_stream, cudaStreamNonBlocking);
+    if (!sc->capture_stream) {
+        (void)cudaStreamCreateWithFlags(&sc->capture_stream, cudaStreamNonBlocking);
     }
-    if (g_nm_cuda_scratch.capture_stream) {
-        nm_cuda_invalidate_graph();
+    if (sc->capture_stream) {
+        nm_cuda_invalidate_graph(sc);
         cudaGraph_t graph = nullptr;
         cudaError_t cap_err = cudaStreamBeginCapture(
-            g_nm_cuda_scratch.capture_stream, cudaStreamCaptureModeThreadLocal);
+            sc->capture_stream, cudaStreamCaptureModeThreadLocal);
         if (cap_err == cudaSuccess) {
             nm_cuda_enqueue_merge_kernels(
                 k_pre, k_unit, v_gist, k_norm, mass, true_pos, read_ema, topics,
                 dist_mat, row_best, global_best, n_start, target_cap, head_dim,
-                params, g_nm_cuda_scratch.capture_stream
+                params, sc->capture_stream
             );
-            cap_err = cudaStreamEndCapture(g_nm_cuda_scratch.capture_stream, &graph);
+            cap_err = cudaStreamEndCapture(sc->capture_stream, &graph);
             if (cap_err == cudaSuccess && graph != nullptr) {
                 cudaGraphExec_t exec = nullptr;
                 cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0);
                 (void)cudaGraphDestroy(graph);
                 if (inst_err == cudaSuccess && exec != nullptr) {
-                    g_nm_cuda_scratch.graph_exec = exec;
-                    g_nm_cuda_scratch.graph_key = key;
-                    g_nm_cuda_scratch.has_graph = true;
-                    return cudaGraphLaunch(g_nm_cuda_scratch.graph_exec, stream);
+                    sc->graph_exec = exec;
+                    sc->graph_key = key;
+                    sc->has_graph = true;
+                    return cudaGraphLaunch(sc->graph_exec, stream);
                 }
             } else if (graph != nullptr) {
                 (void)cudaGraphDestroy(graph);
@@ -369,6 +394,7 @@ cudaError_t nm_cuda_launch_materialize_frame_batched(
     uint32_t rotary_dim,
     uint32_t rope_layout,
     float mass_bias_alpha,
+    float mass_bias_max,
     cudaStream_t stream
 ) {
     if (num_heads == 0u || n_slots == 0u) return cudaSuccess;
@@ -387,7 +413,8 @@ cudaError_t nm_cuda_launch_materialize_frame_batched(
         head_dim,
         rotary_dim,
         rope_layout,
-        mass_bias_alpha
+        mass_bias_alpha,
+        mass_bias_max
     );
     return cudaGetLastError();
 }
@@ -414,13 +441,14 @@ cudaError_t nm_cuda_launch_merge_to_budget_batched(
 #if !defined(__CUDACC_RTC__)
         std::lock_guard<std::mutex> scratch_lock(g_nm_cuda_scratch_mu);
 #endif
+        NmCudaScratch* sc = nm_cuda_current_scratch();
         size_t d_elems = (size_t)num_heads * n_start * n_start;
-        cudaError_t err = nm_cuda_ensure_scratch(0u, d_elems);
+        cudaError_t err = nm_cuda_ensure_scratch(sc, 0u, d_elems);
         if (err != cudaSuccess) return err;
 
         nm_cuda_enqueue_merge_fused_batched(
             k_pre, v_gist, k_norm, mass, true_pos, read_ema, topics,
-            g_nm_cuda_scratch.dist_mat, row_best, global_best,
+            sc->dist_mat, row_best, global_best,
             num_heads, n_start, target_cap, head_dim, params, stream
         );
         return cudaGetLastError();

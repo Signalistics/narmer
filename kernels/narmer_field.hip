@@ -43,43 +43,52 @@ struct NmHipScratch {
     bool has_graph = false;
 };
 
-static NmHipScratch g_nm_hip_scratch;
+static constexpr int NM_HIP_MAX_DEVICES = 16;
+static NmHipScratch g_nm_hip_scratch[NM_HIP_MAX_DEVICES];
 #if !defined(__HIPCC_RTC__)
 static std::mutex g_nm_hip_scratch_mu;
 #endif
 
-static void nm_hip_invalidate_graph() {
-    if (g_nm_hip_scratch.has_graph && g_nm_hip_scratch.graph_exec) {
-        (void)hipGraphExecDestroy(g_nm_hip_scratch.graph_exec);
+static NmHipScratch* nm_hip_current_scratch() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= NM_HIP_MAX_DEVICES) {
+        dev = 0;
     }
-    g_nm_hip_scratch.graph_exec = nullptr;
-    g_nm_hip_scratch.has_graph = false;
+    return &g_nm_hip_scratch[dev];
 }
 
-static hipError_t nm_hip_ensure_scratch(size_t k_elems, size_t d_elems) {
-    if (k_elems > g_nm_hip_scratch.k_unit_elems) {
-        if (g_nm_hip_scratch.k_unit || g_nm_hip_scratch.has_graph) {
-            (void)hipDeviceSynchronize();
-        }
-        nm_hip_invalidate_graph();
-        if (g_nm_hip_scratch.k_unit) (void)hipFree(g_nm_hip_scratch.k_unit);
-        g_nm_hip_scratch.k_unit = nullptr;
-        g_nm_hip_scratch.k_unit_elems = 0;
-        hipError_t err = hipMalloc(&g_nm_hip_scratch.k_unit, k_elems * sizeof(float));
-        if (err != hipSuccess) return err;
-        g_nm_hip_scratch.k_unit_elems = k_elems;
+static void nm_hip_invalidate_graph(NmHipScratch* sc) {
+    if (sc->has_graph && sc->graph_exec) {
+        (void)hipGraphExecDestroy(sc->graph_exec);
     }
-    if (d_elems > g_nm_hip_scratch.dist_elems) {
-        if (g_nm_hip_scratch.dist_mat || g_nm_hip_scratch.has_graph) {
+    sc->graph_exec = nullptr;
+    sc->has_graph = false;
+}
+
+static hipError_t nm_hip_ensure_scratch(NmHipScratch* sc, size_t k_elems, size_t d_elems) {
+    if (k_elems > sc->k_unit_elems) {
+        if (sc->k_unit || sc->has_graph) {
             (void)hipDeviceSynchronize();
         }
-        nm_hip_invalidate_graph();
-        if (g_nm_hip_scratch.dist_mat) (void)hipFree(g_nm_hip_scratch.dist_mat);
-        g_nm_hip_scratch.dist_mat = nullptr;
-        g_nm_hip_scratch.dist_elems = 0;
-        hipError_t err = hipMalloc(&g_nm_hip_scratch.dist_mat, d_elems * sizeof(float));
+        nm_hip_invalidate_graph(sc);
+        if (sc->k_unit) (void)hipFree(sc->k_unit);
+        sc->k_unit = nullptr;
+        sc->k_unit_elems = 0;
+        hipError_t err = hipMalloc(&sc->k_unit, k_elems * sizeof(float));
         if (err != hipSuccess) return err;
-        g_nm_hip_scratch.dist_elems = d_elems;
+        sc->k_unit_elems = k_elems;
+    }
+    if (d_elems > sc->dist_elems) {
+        if (sc->dist_mat || sc->has_graph) {
+            (void)hipDeviceSynchronize();
+        }
+        nm_hip_invalidate_graph(sc);
+        if (sc->dist_mat) (void)hipFree(sc->dist_mat);
+        sc->dist_mat = nullptr;
+        sc->dist_elems = 0;
+        hipError_t err = hipMalloc(&sc->dist_mat, d_elems * sizeof(float));
+        if (err != hipSuccess) return err;
+        sc->dist_elems = d_elems;
     }
     return hipSuccess;
 }
@@ -319,6 +328,7 @@ hipError_t nm_hip_launch_materialize_frame(
     uint32_t rotary_dim,
     uint32_t rope_layout,
     float mass_bias_alpha,
+    float mass_bias_max,
     hipStream_t stream
 ) {
     if (n_slots == 0u) return hipSuccess;
@@ -340,7 +350,8 @@ hipError_t nm_hip_launch_materialize_frame(
         head_dim,
         rotary_dim,
         rope_layout,
-        mass_bias_alpha
+        mass_bias_alpha,
+        mass_bias_max
     );
     return hipGetLastError();
 }
@@ -365,64 +376,78 @@ hipError_t nm_hip_launch_merge_to_budget(
 #if !defined(__HIPCC_RTC__)
     std::lock_guard<std::mutex> scratch_lock(g_nm_hip_scratch_mu);
 #endif
+    NmHipScratch* sc = nm_hip_current_scratch();
     size_t d_elems = (size_t)n_start * n_start;
 
     // Fast path: 2-kernel launch (fused-norm tiled Gram init + single persistent-workgroup
     // bilinear-Gram merge loop). Zero k_unit scratch and zero O(B) dispatch barriers.
     if (n_start <= NM_FUSED_MAX_WELLS) {
-        hipError_t err = nm_hip_ensure_scratch(0u, d_elems);
+        hipError_t err = nm_hip_ensure_scratch(sc, 0u, d_elems);
         if (err != hipSuccess) return err;
         nm_hip_enqueue_merge_fused_batched(
             k_pre, v_gist, k_norm, mass, true_pos, read_ema, topics,
-            g_nm_hip_scratch.dist_mat, row_best, global_best, 1u, n_start, target_cap, head_dim,
+            sc->dist_mat, row_best, global_best, 1u, n_start, target_cap, head_dim,
             params, stream
         );
         return hipGetLastError();
     }
 
     size_t k_elems = (size_t)n_start * head_dim;
-    hipError_t err = nm_hip_ensure_scratch(k_elems, d_elems);
+    hipError_t err = nm_hip_ensure_scratch(sc, k_elems, d_elems);
     if (err != hipSuccess) return err;
 
-    float* k_unit = g_nm_hip_scratch.k_unit;
-    float* dist_mat = g_nm_hip_scratch.dist_mat;
+    float* k_unit = sc->k_unit;
+    float* dist_mat = sc->dist_mat;
 
-    NmHipGraphKey key = {
-        k_pre, v_gist, k_norm, mass, true_pos, read_ema, topics, row_best, global_best,
-        k_unit, dist_mat, n_start, target_cap, head_dim, params
-    };
+    NmHipGraphKey key;
+    memset(&key, 0, sizeof(key));
+    key.k_pre = k_pre;
+    key.v_gist = v_gist;
+    key.k_norm = k_norm;
+    key.mass = mass;
+    key.true_pos = true_pos;
+    key.read_ema = read_ema;
+    key.topics = topics;
+    key.row_best = row_best;
+    key.global_best = global_best;
+    key.k_unit = k_unit;
+    key.dist_mat = dist_mat;
+    key.n_start = n_start;
+    key.target_cap = target_cap;
+    key.head_dim = head_dim;
+    key.params = params;
 
-    if (g_nm_hip_scratch.has_graph &&
-        memcmp(&g_nm_hip_scratch.graph_key, &key, sizeof(NmHipGraphKey)) == 0) {
-        return hipGraphLaunch(g_nm_hip_scratch.graph_exec, stream);
+    if (sc->has_graph &&
+        memcmp(&sc->graph_key, &key, sizeof(NmHipGraphKey)) == 0) {
+        return hipGraphLaunch(sc->graph_exec, stream);
     }
 
     // Capture a reusable HIP graph on a non-blocking capture stream so repeat calls
     // replay all merge steps in a single hardware submission without dispatch stalls.
-    if (!g_nm_hip_scratch.capture_stream) {
-        (void)hipStreamCreateWithFlags(&g_nm_hip_scratch.capture_stream, hipStreamNonBlocking);
+    if (!sc->capture_stream) {
+        (void)hipStreamCreateWithFlags(&sc->capture_stream, hipStreamNonBlocking);
     }
-    if (g_nm_hip_scratch.capture_stream) {
-        nm_hip_invalidate_graph();
+    if (sc->capture_stream) {
+        nm_hip_invalidate_graph(sc);
         hipGraph_t graph = nullptr;
         hipError_t cap_err = hipStreamBeginCapture(
-            g_nm_hip_scratch.capture_stream, hipStreamCaptureModeThreadLocal);
+            sc->capture_stream, hipStreamCaptureModeThreadLocal);
         if (cap_err == hipSuccess) {
             nm_hip_enqueue_merge_kernels(
                 k_pre, k_unit, v_gist, k_norm, mass, true_pos, read_ema, topics,
                 dist_mat, row_best, global_best, n_start, target_cap, head_dim,
-                params, g_nm_hip_scratch.capture_stream
+                params, sc->capture_stream
             );
-            cap_err = hipStreamEndCapture(g_nm_hip_scratch.capture_stream, &graph);
+            cap_err = hipStreamEndCapture(sc->capture_stream, &graph);
             if (cap_err == hipSuccess && graph != nullptr) {
                 hipGraphExec_t exec = nullptr;
                 hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
                 (void)hipGraphDestroy(graph);
                 if (inst_err == hipSuccess && exec != nullptr) {
-                    g_nm_hip_scratch.graph_exec = exec;
-                    g_nm_hip_scratch.graph_key = key;
-                    g_nm_hip_scratch.has_graph = true;
-                    return hipGraphLaunch(g_nm_hip_scratch.graph_exec, stream);
+                    sc->graph_exec = exec;
+                    sc->graph_key = key;
+                    sc->has_graph = true;
+                    return hipGraphLaunch(sc->graph_exec, stream);
                 }
             } else if (graph != nullptr) {
                 (void)hipGraphDestroy(graph);
@@ -489,6 +514,7 @@ hipError_t nm_hip_launch_materialize_frame_batched(
     uint32_t rotary_dim,
     uint32_t rope_layout,
     float mass_bias_alpha,
+    float mass_bias_max,
     hipStream_t stream
 ) {
     if (num_heads == 0u || n_slots == 0u) return hipSuccess;
@@ -512,7 +538,8 @@ hipError_t nm_hip_launch_materialize_frame_batched(
         head_dim,
         rotary_dim,
         rope_layout,
-        mass_bias_alpha
+        mass_bias_alpha,
+        mass_bias_max
     );
     return hipGetLastError();
 }
@@ -539,13 +566,14 @@ hipError_t nm_hip_launch_merge_to_budget_batched(
 #if !defined(__HIPCC_RTC__)
         std::lock_guard<std::mutex> scratch_lock(g_nm_hip_scratch_mu);
 #endif
+        NmHipScratch* sc = nm_hip_current_scratch();
         size_t d_elems = (size_t)num_heads * n_start * n_start;
-        hipError_t err = nm_hip_ensure_scratch(0u, d_elems);
+        hipError_t err = nm_hip_ensure_scratch(sc, 0u, d_elems);
         if (err != hipSuccess) return err;
 
         nm_hip_enqueue_merge_fused_batched(
             k_pre, v_gist, k_norm, mass, true_pos, read_ema, topics,
-            g_nm_hip_scratch.dist_mat, row_best, global_best,
+            sc->dist_mat, row_best, global_best,
             num_heads, n_start, target_cap, head_dim, params, stream
         );
         return hipGetLastError();

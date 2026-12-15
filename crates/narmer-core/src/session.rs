@@ -297,6 +297,17 @@ impl NarmerSession {
         self.field.materialize_layers_dense_interleaved()
     }
 
+    /// Materializes dense interleaved per-layer KV frames into caller-owned reusable buffers,
+    /// avoiding repeated large allocations and page faults across turns. Returns `n_slots`.
+    pub fn materialize_layers_dense_interleaved_into(
+        &self,
+        layer_k: &mut [Vec<f32>],
+        layer_v: &mut [Vec<f32>],
+    ) -> usize {
+        self.field
+            .materialize_layers_dense_interleaved_into(layer_k, layer_v)
+    }
+
     /// Records per-gist-slot attention weights for `(layer, kv_head)`.
     pub fn record_attention_mass(&mut self, layer: usize, kv_head: usize, gist_weights: &[f32]) {
         self.field

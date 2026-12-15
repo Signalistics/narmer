@@ -1039,7 +1039,9 @@ fn profile_structured_json(text: &str) -> Option<String> {
         }
         let mut ranked: Vec<(&String, usize)> = counts.iter().map(|(k, &v)| (k, v)).collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        let top = ranked.first().unwrap();
+        let Some(top) = ranked.first() else {
+            continue;
+        };
         let desc: Vec<String> = ranked
             .iter()
             .take(12)
@@ -1064,8 +1066,9 @@ fn profile_structured_json(text: &str) -> Option<String> {
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
-        let max_row = ranked.first().unwrap();
-        let min_row = ranked.last().unwrap();
+        let (Some(max_row), Some(min_row)) = (ranked.first(), ranked.last()) else {
+            continue;
+        };
         out.push_str(&format!(
             "Per-entity `{metric}` totals (highest={} ({:.2}), lowest={} ({:.2})):\n",
             max_row.0, max_row.1, min_row.0, min_row.1
@@ -1093,8 +1096,9 @@ fn profile_structured_json(text: &str) -> Option<String> {
             .map(|(idx, &(sum, cnt))| (idx, sum, cnt))
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let max_r = ranked.first().unwrap();
-        let min_r = ranked.last().unwrap();
+        let (Some(max_r), Some(min_r)) = (ranked.first(), ranked.last()) else {
+            continue;
+        };
         out.push_str(&format!(
             "Round-level `{metric}` across {occ} rounds (highest=index_{} ({:.2}), lowest=index_{} ({:.2})):\n",
             max_r.0, max_r.1, min_r.0, min_r.1

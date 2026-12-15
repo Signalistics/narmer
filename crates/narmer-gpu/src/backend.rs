@@ -1,0 +1,1140 @@
+//! Shared generic GPU buffer, field compactor, and dense orbital scorer backed by a thin
+//! [`GpuBackend`] trait implemented by ROCm/HIP (`hip.rs`) and CUDA (`cuda.rs`).
+
+use std::ffi::c_void;
+use std::io;
+use std::marker::PhantomData;
+use std::ptr;
+
+use narmer_core::{DenseScorer, NarmerConfig, SemanticField};
+
+pub(crate) const MAX_FUSED_WELLS: usize = 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NmPairResult {
+    pub cost: f32,
+    pub i: u32,
+    pub j: u32,
+}
+
+/// Low-level device runtime contract implemented by ROCm/HIP and CUDA backends.
+pub trait GpuBackend: 'static {
+    const NAME: &'static str;
+
+    /// # Safety
+    /// Calls the native GPU runtime allocator.
+    unsafe fn malloc(ptr_out: *mut *mut c_void, bytes: usize) -> i32;
+    /// # Safety
+    /// `ptr` must be a valid device allocation returned by `malloc`.
+    unsafe fn free(ptr: *mut c_void) -> i32;
+    /// # Safety
+    /// Calls the native page-locked host allocator (`hipHostMalloc` / `cudaMallocHost`).
+    unsafe fn host_malloc(ptr_out: *mut *mut c_void, bytes: usize) -> i32;
+    /// # Safety
+    /// `ptr` must be a valid pinned host allocation returned by `host_malloc`.
+    unsafe fn host_free(ptr: *mut c_void) -> i32;
+    /// # Safety
+    /// `dst` (device) and `src` (host) must be valid for `bytes`.
+    unsafe fn memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    /// # Safety
+    /// Asynchronous default-stream H2D copy; `src` must remain valid until device sync.
+    unsafe fn memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    /// # Safety
+    /// Strided 2D host-to-device copy (`height` rows of `width` bytes).
+    unsafe fn memcpy_h2d_2d(
+        dst: *mut c_void,
+        dpitch: usize,
+        src: *const c_void,
+        spitch: usize,
+        width: usize,
+        height: usize,
+    ) -> i32;
+    /// # Safety
+    /// Asynchronous default-stream 2D H2D copy; `src` must remain valid until device sync.
+    unsafe fn memcpy_h2d_2d_async(
+        dst: *mut c_void,
+        dpitch: usize,
+        src: *const c_void,
+        spitch: usize,
+        width: usize,
+        height: usize,
+    ) -> i32;
+    /// # Safety
+    /// `dst` (host) and `src` (device) must be valid for `bytes`.
+    unsafe fn memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    /// # Safety
+    /// Asynchronous default-stream D2H copy; `dst` must remain valid until device sync.
+    unsafe fn memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+
+    fn device_synchronize() -> Result<(), i32>;
+
+    /// # Safety
+    /// Enqueues batched merge on the default stream without syncing; buffers must remain live until sync.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_merge_to_budget_batched_async(
+        k_pre: &mut GpuBuf<Self, f32>,
+        v: &mut GpuBuf<Self, f32>,
+        k_norm: &mut GpuBuf<Self, f32>,
+        mass: &mut GpuBuf<Self, f32>,
+        true_pos: &mut GpuBuf<Self, f64>,
+        read_ema: &mut GpuBuf<Self, f32>,
+        topics: &mut GpuBuf<Self, u16>,
+        row_best: &mut GpuBuf<Self, NmPairResult>,
+        global_best: &mut GpuBuf<Self, NmPairResult>,
+        num_heads: usize,
+        n_wells: usize,
+        target_cap: usize,
+        cfg: &NarmerConfig,
+        focus_topic: Option<u16>,
+    ) -> Result<(), i32>
+    where
+        Self: Sized;
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_merge_to_budget_batched(
+        k_pre: &mut GpuBuf<Self, f32>,
+        v: &mut GpuBuf<Self, f32>,
+        k_norm: &mut GpuBuf<Self, f32>,
+        mass: &mut GpuBuf<Self, f32>,
+        true_pos: &mut GpuBuf<Self, f64>,
+        read_ema: &mut GpuBuf<Self, f32>,
+        topics: &mut GpuBuf<Self, u16>,
+        row_best: &mut GpuBuf<Self, NmPairResult>,
+        global_best: &mut GpuBuf<Self, NmPairResult>,
+        num_heads: usize,
+        n_wells: usize,
+        target_cap: usize,
+        cfg: &NarmerConfig,
+        focus_topic: Option<u16>,
+    ) -> Result<(), i32>
+    where
+        Self: Sized;
+
+    fn launch_dense_score_batch(
+        queries: &GpuBuf<Self, f32>,
+        docs: &GpuBuf<Self, f32>,
+        scores_out: &mut GpuBuf<Self, f32>,
+        num_queries: usize,
+        num_docs: usize,
+        dim: usize,
+    ) -> Result<(), i32>
+    where
+        Self: Sized;
+}
+
+/// Owned GPU device buffer parameterized over [`GpuBackend`].
+pub struct GpuBuf<B: GpuBackend, T> {
+    ptr: *mut T,
+    len: usize,
+    _backend: PhantomData<B>,
+}
+
+impl<B: GpuBackend, T> GpuBuf<B, T> {
+    pub fn alloc(len: usize) -> Result<Self, i32> {
+        let mut raw: *mut c_void = ptr::null_mut();
+        let bytes = len.max(1) * std::mem::size_of::<T>();
+        let rc = unsafe { B::malloc(&mut raw, bytes) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self {
+            ptr: raw.cast::<T>(),
+            len,
+            _backend: PhantomData,
+        })
+    }
+
+    pub fn from_slice(src: &[T]) -> Result<Self, i32> {
+        let mut buf = Self::alloc(src.len())?;
+        buf.upload(src)?;
+        Ok(buf)
+    }
+
+    pub fn upload(&mut self, src: &[T]) -> Result<(), i32> {
+        self.upload_at(0, src)
+    }
+
+    pub fn upload_at(&mut self, offset: usize, src: &[T]) -> Result<(), i32> {
+        assert!(offset + src.len() <= self.len);
+        if src.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::size_of_val(src);
+        let rc = unsafe {
+            B::memcpy_h2d(
+                self.ptr.add(offset).cast::<c_void>(),
+                src.as_ptr().cast::<c_void>(),
+                bytes,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    /// Strided 2D upload of `rows` rows of `row_elems` elements starting at `dst_col_offset`
+    /// inside each `dst_row_stride`-element row, from tightly packed `src` (`rows * row_elems`).
+    pub fn upload_strided_2d(
+        &mut self,
+        dst_col_offset: usize,
+        dst_row_stride: usize,
+        src: &[T],
+        row_elems: usize,
+        rows: usize,
+    ) -> Result<(), i32> {
+        if rows == 0 || row_elems == 0 {
+            return Ok(());
+        }
+        assert!(dst_col_offset + row_elems <= dst_row_stride);
+        assert!(rows * dst_row_stride <= self.len);
+        assert!(rows * row_elems <= src.len());
+        let elem = std::mem::size_of::<T>();
+        let rc = unsafe {
+            B::memcpy_h2d_2d(
+                self.ptr.add(dst_col_offset).cast::<c_void>(),
+                dst_row_stride * elem,
+                src.as_ptr().cast::<c_void>(),
+                row_elems * elem,
+                row_elems * elem,
+                rows,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    pub(crate) unsafe fn upload_async(&mut self, src: &[T]) -> Result<(), i32> {
+        assert!(src.len() <= self.len);
+        if src.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::size_of_val(src);
+        let rc = unsafe {
+            B::memcpy_h2d_async(
+                self.ptr.cast::<c_void>(),
+                src.as_ptr().cast::<c_void>(),
+                bytes,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    pub(crate) unsafe fn upload_strided_2d_async(
+        &mut self,
+        dst_col_offset: usize,
+        dst_row_stride: usize,
+        src: &[T],
+        row_elems: usize,
+        rows: usize,
+    ) -> Result<(), i32> {
+        if rows == 0 || row_elems == 0 {
+            return Ok(());
+        }
+        assert!(dst_col_offset + row_elems <= dst_row_stride);
+        assert!(rows * dst_row_stride <= self.len);
+        assert!(rows * row_elems <= src.len());
+        let elem = std::mem::size_of::<T>();
+        let rc = unsafe {
+            B::memcpy_h2d_2d_async(
+                self.ptr.add(dst_col_offset).cast::<c_void>(),
+                dst_row_stride * elem,
+                src.as_ptr().cast::<c_void>(),
+                row_elems * elem,
+                row_elems * elem,
+                rows,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    pub(crate) unsafe fn download_async(&self, dst: &mut [T]) -> Result<(), i32> {
+        assert!(dst.len() <= self.len);
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::size_of_val(dst);
+        let rc = unsafe {
+            B::memcpy_d2h_async(
+                dst.as_mut_ptr().cast::<c_void>(),
+                self.ptr.cast::<c_void>(),
+                bytes,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    pub fn download(&self, dst: &mut [T]) -> Result<(), i32> {
+        assert!(dst.len() <= self.len);
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::size_of_val(dst);
+        let rc = unsafe {
+            B::memcpy_d2h(
+                dst.as_mut_ptr().cast::<c_void>(),
+                self.ptr.cast::<c_void>(),
+                bytes,
+            )
+        };
+        if rc != 0 { Err(rc) } else { Ok(()) }
+    }
+
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr
+    }
+}
+
+impl<B: GpuBackend, T> Drop for GpuBuf<B, T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = B::free(self.ptr.cast::<c_void>());
+            }
+        }
+    }
+}
+
+/// Page-locked pinned host buffer for high-bandwidth DMA transfers (`hipHostMalloc`/`cudaMallocHost`),
+/// falling back gracefully to standard heap memory if pinned allocation fails.
+struct PinnedBuf<B: GpuBackend, T: Copy + Default> {
+    ptr: *mut T,
+    len: usize,
+    pinned: bool,
+    fallback: Vec<T>,
+    _backend: PhantomData<B>,
+}
+
+impl<B: GpuBackend, T: Copy + Default> PinnedBuf<B, T> {
+    fn alloc(len: usize) -> Self {
+        let mut raw: *mut c_void = ptr::null_mut();
+        let bytes = len.max(1) * std::mem::size_of::<T>();
+        let rc = unsafe { B::host_malloc(&mut raw, bytes) };
+        if rc == 0 && !raw.is_null() {
+            let typed = raw.cast::<T>();
+            // Zero-initialize so reads before writes are always well-defined.
+            unsafe {
+                ptr::write_bytes(typed, 0, len.max(1));
+            }
+            Self {
+                ptr: typed,
+                len,
+                pinned: true,
+                fallback: Vec::new(),
+                _backend: PhantomData,
+            }
+        } else {
+            let mut fallback = vec![T::default(); len];
+            let ptr = fallback.as_mut_ptr();
+            Self {
+                ptr,
+                len,
+                pinned: false,
+                fallback,
+                _backend: PhantomData,
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        if self.pinned {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        } else {
+            &self.fallback
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.pinned {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        } else {
+            &mut self.fallback
+        }
+    }
+}
+
+impl<B: GpuBackend, T: Copy + Default> Drop for PinnedBuf<B, T> {
+    fn drop(&mut self) {
+        if self.pinned && !self.ptr.is_null() {
+            unsafe {
+                let _ = B::host_free(self.ptr.cast::<c_void>());
+            }
+        }
+    }
+}
+
+impl<B: GpuBackend, T: Copy + Default> std::ops::Deref for PinnedBuf<B, T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<B: GpuBackend, T: Copy + Default> std::ops::DerefMut for PinnedBuf<B, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+/// Reusable GPU workspace for batched multi-head `SemanticField` compaction.
+///
+/// Preallocates device and host staging buffers once, executes single-round compactions
+/// (`n_wells <= 1024`) with zero intermediate host allocations, and splits `n_wells > 1024`
+/// into rounds over reusable flat staging buffers.
+pub struct GpuFieldCompactor<B: GpuBackend> {
+    num_heads: usize,
+    head_dim: usize,
+    cap_wells: usize,
+    d_k: GpuBuf<B, f32>,
+    d_v: GpuBuf<B, f32>,
+    d_kn: GpuBuf<B, f32>,
+    d_m: GpuBuf<B, f32>,
+    d_tp: GpuBuf<B, f64>,
+    d_r: GpuBuf<B, f32>,
+    d_t: GpuBuf<B, u16>,
+    d_rb: GpuBuf<B, NmPairResult>,
+    d_gb: GpuBuf<B, NmPairResult>,
+    h_k: PinnedBuf<B, f32>,
+    h_v: PinnedBuf<B, f32>,
+    h_kn: PinnedBuf<B, f32>,
+    h_m: PinnedBuf<B, f32>,
+    h_tp: PinnedBuf<B, f64>,
+    h_r: PinnedBuf<B, f32>,
+    h_t: PinnedBuf<B, u16>,
+    // Flat reusable carry-over buffers used only when `n0 > MAX_FUSED_WELLS` (multi-round).
+    cur_k: Vec<f32>,
+    cur_v: Vec<f32>,
+    cur_kn: Vec<f32>,
+    cur_m: Vec<f32>,
+    cur_tp: Vec<f64>,
+    cur_r: Vec<f32>,
+    cur_t: Vec<u16>,
+    // GPU-resident compaction state (keeps `resident_cap` compacted wells live in VRAM at stride `resident_stride`).
+    resident_valid: bool,
+    resident_cap: usize,
+    resident_stride: usize,
+    resident_pending_merges: u64,
+}
+
+// SAFETY: `GpuFieldCompactor` owns its device allocations exclusively and only accesses
+// them under `&mut self`.
+unsafe impl<B: GpuBackend> Send for GpuFieldCompactor<B> {}
+
+impl<B: GpuBackend> GpuFieldCompactor<B> {
+    pub fn new(num_heads: usize, max_wells: usize, head_dim: usize) -> Result<Self, i32> {
+        let cap_wells = max_wells.clamp(1, MAX_FUSED_WELLS);
+        let total = num_heads * cap_wells;
+        let vec_len = total * head_dim;
+        Ok(Self {
+            num_heads,
+            head_dim,
+            cap_wells,
+            d_k: GpuBuf::alloc(vec_len)?,
+            d_v: GpuBuf::alloc(vec_len)?,
+            d_kn: GpuBuf::alloc(total)?,
+            d_m: GpuBuf::alloc(total)?,
+            d_tp: GpuBuf::alloc(total)?,
+            d_r: GpuBuf::alloc(total)?,
+            d_t: GpuBuf::alloc(total)?,
+            d_rb: GpuBuf::alloc(total)?,
+            d_gb: GpuBuf::alloc(num_heads.max(1))?,
+            h_k: PinnedBuf::alloc(vec_len),
+            h_v: PinnedBuf::alloc(vec_len),
+            h_kn: PinnedBuf::alloc(total),
+            h_m: PinnedBuf::alloc(total),
+            h_tp: PinnedBuf::alloc(total),
+            h_r: PinnedBuf::alloc(total),
+            h_t: PinnedBuf::alloc(total),
+            cur_k: Vec::new(),
+            cur_v: Vec::new(),
+            cur_kn: Vec::new(),
+            cur_m: Vec::new(),
+            cur_tp: Vec::new(),
+            cur_r: Vec::new(),
+            cur_t: Vec::new(),
+            resident_valid: false,
+            resident_cap: 0,
+            resident_stride: 0,
+            resident_pending_merges: 0,
+        })
+    }
+
+    /// Invalidates any GPU-resident well cache (call if `field` was mutated externally on CPU).
+    pub fn invalidate_resident(&mut self) {
+        self.resident_valid = false;
+        self.resident_pending_merges = 0;
+    }
+
+    /// Returns `true` when compacted gist wells are currently held live in VRAM without host sync.
+    pub fn is_resident(&self) -> bool {
+        self.resident_valid
+    }
+
+    /// Downloads GPU-resident compacted gist wells back into `field` on host RAM.
+    pub fn sync_resident_to_host(&mut self, field: &mut SemanticField) -> Result<(), i32> {
+        if !self.resident_valid {
+            return Ok(());
+        }
+        let num_heads = self.num_heads;
+        let stride = self.resident_stride;
+        let cap = self.resident_cap;
+        let d = self.head_dim;
+        let total = num_heads * stride;
+        let vec_total = total * d;
+
+        unsafe {
+            self.d_k.download_async(&mut self.h_k[..vec_total])?;
+            self.d_v.download_async(&mut self.h_v[..vec_total])?;
+            self.d_kn.download_async(&mut self.h_kn[..total])?;
+            self.d_m.download_async(&mut self.h_m[..total])?;
+            self.d_tp.download_async(&mut self.h_tp[..total])?;
+            self.d_r.download_async(&mut self.h_r[..total])?;
+            self.d_t.download_async(&mut self.h_t[..total])?;
+        }
+        B::device_synchronize()?;
+
+        let per_head_merges = self.resident_pending_merges;
+        let heads_ptr = field.heads_mut().as_mut_ptr() as usize;
+        let hk = self.h_k.as_slice();
+        let hv = self.h_v.as_slice();
+        let hkn = self.h_kn.as_slice();
+        let hm = self.h_m.as_slice();
+        let htp = self.h_tp.as_slice();
+        let hr = self.h_r.as_slice();
+        let ht = self.h_t.as_slice();
+
+        narmer_core::pool::parallel_for(num_heads, |h| {
+            let src_base = h * stride;
+            let src_vec = src_base * d;
+            // SAFETY: Each `h` accesses a distinct `HeadField` element in `field.heads_mut()`.
+            let head = unsafe { &mut *(heads_ptr as *mut narmer_core::HeadField).add(h) };
+            head.apply_external_merge(
+                cap,
+                &hk[src_vec..src_vec + cap * d],
+                &hv[src_vec..src_vec + cap * d],
+                &hkn[src_base..src_base + cap],
+                &hm[src_base..src_base + cap],
+                &htp[src_base..src_base + cap],
+                &hr[src_base..src_base + cap],
+                &ht[src_base..src_base + cap],
+                per_head_merges,
+            );
+        });
+        self.resident_pending_merges = 0;
+        Ok(())
+    }
+
+    /// GPU-resident bridge compaction: keeps the compacted `gist_cap` wells live in VRAM across
+    /// consecutive flushes and uploads ONLY newly drained bridge wells (zero full-pool H2D and
+    /// zero D2H download until [`Self::sync_resident_to_host`] is called).
+    pub fn compact_field_resident(&mut self, field: &mut SemanticField) -> Result<u64, i32> {
+        let cfg = field.config().clone();
+        let target_cap = cfg.gist_cap;
+        let num_heads = field.heads().len();
+        if num_heads == 0 {
+            return Ok(0);
+        }
+        let before_n = field.heads()[0].gist_len();
+        field.drain_bridges_unmerged();
+        let after_n = field.heads()[0].gist_len();
+        if after_n <= target_cap && field.heads().iter().all(|h| h.gist_len() <= target_cap) {
+            return Ok(0);
+        }
+
+        let uniform = field.heads().iter().all(|h| h.gist_len() == after_n);
+        let d = cfg.head_dim;
+        let added = after_n.saturating_sub(before_n);
+
+        // Steady-state GPU-resident fast path: `target_cap` compacted wells already sit in VRAM
+        // at stride `n_round = target_cap + added`, so upload ONLY the `added` new bridge wells!
+        if self.resident_valid
+            && uniform
+            && added > 0
+            && before_n == target_cap
+            && self.resident_cap == target_cap
+            && self.resident_stride == after_n
+            && after_n <= MAX_FUSED_WELLS
+            && num_heads == self.num_heads
+            && d == self.head_dim
+        {
+            let n_round = after_n;
+            let focus = field.heads()[0].active_focus_topic();
+            let heads = field.heads();
+
+            // Pack only the `added` new wells per head tightly into pinned host buffers in parallel,
+            // then upload all heads in 7 single 2D-DMA transfers instead of 7 * num_heads copies!
+            let hk_ptr = self.h_k.as_mut_slice().as_mut_ptr() as usize;
+            let hv_ptr = self.h_v.as_mut_slice().as_mut_ptr() as usize;
+            let hkn_ptr = self.h_kn.as_mut_slice().as_mut_ptr() as usize;
+            let hm_ptr = self.h_m.as_mut_slice().as_mut_ptr() as usize;
+            let htp_ptr = self.h_tp.as_mut_slice().as_mut_ptr() as usize;
+            let hr_ptr = self.h_r.as_mut_slice().as_mut_ptr() as usize;
+            let ht_ptr = self.h_t.as_mut_slice().as_mut_ptr() as usize;
+
+            narmer_core::pool::parallel_for(num_heads, |h| {
+                let wells = heads[h].wells();
+                let base_slot = h * added;
+                for j in 0..added {
+                    let w = &wells[target_cap + j];
+                    let slot = base_slot + j;
+                    let voff = slot * d;
+                    unsafe {
+                        ptr::copy_nonoverlapping(w.k_pre.as_ptr(), (hk_ptr as *mut f32).add(voff), d);
+                        ptr::copy_nonoverlapping(w.v.as_ptr(), (hv_ptr as *mut f32).add(voff), d);
+                        *(hkn_ptr as *mut f32).add(slot) = w.k_norm;
+                        *(hm_ptr as *mut f32).add(slot) = w.mass;
+                        *(htp_ptr as *mut f64).add(slot) = w.pos;
+                        *(hr_ptr as *mut f32).add(slot) = w.read_ema;
+                        *(ht_ptr as *mut u16).add(slot) = w.topic_id;
+                    }
+                }
+            });
+
+            let packed_sc = num_heads * added;
+            let packed_vec = packed_sc * d;
+            // Pipeline all 7 pinned 2D DMA uploads + merge kernel on stream 0 with a single
+            // device sync overlapped with host well-count truncation.
+            unsafe {
+                self.d_k.upload_strided_2d_async(
+                    target_cap * d,
+                    n_round * d,
+                    &self.h_k[..packed_vec],
+                    added * d,
+                    num_heads,
+                )?;
+                self.d_v.upload_strided_2d_async(
+                    target_cap * d,
+                    n_round * d,
+                    &self.h_v[..packed_vec],
+                    added * d,
+                    num_heads,
+                )?;
+                self.d_kn.upload_strided_2d_async(
+                    target_cap,
+                    n_round,
+                    &self.h_kn[..packed_sc],
+                    added,
+                    num_heads,
+                )?;
+                self.d_m.upload_strided_2d_async(
+                    target_cap,
+                    n_round,
+                    &self.h_m[..packed_sc],
+                    added,
+                    num_heads,
+                )?;
+                self.d_tp.upload_strided_2d_async(
+                    target_cap,
+                    n_round,
+                    &self.h_tp[..packed_sc],
+                    added,
+                    num_heads,
+                )?;
+                self.d_r.upload_strided_2d_async(
+                    target_cap,
+                    n_round,
+                    &self.h_r[..packed_sc],
+                    added,
+                    num_heads,
+                )?;
+                self.d_t.upload_strided_2d_async(
+                    target_cap,
+                    n_round,
+                    &self.h_t[..packed_sc],
+                    added,
+                    num_heads,
+                )?;
+
+                B::launch_merge_to_budget_batched_async(
+                    &mut self.d_k,
+                    &mut self.d_v,
+                    &mut self.d_kn,
+                    &mut self.d_m,
+                    &mut self.d_tp,
+                    &mut self.d_r,
+                    &mut self.d_t,
+                    &mut self.d_rb,
+                    &mut self.d_gb,
+                    num_heads,
+                    n_round,
+                    target_cap,
+                    &cfg,
+                    focus,
+                )?;
+            }
+
+            // Trim the drained host wells back to `target_cap` placeholder count while GPU executes,
+            // then synchronize once so pinned staging buffers are safe to reuse on the next call.
+            for head in field.heads_mut() {
+                head.truncate_wells_for_gpu_resident(target_cap);
+            }
+            B::device_synchronize()?;
+            self.resident_pending_merges += added as u64;
+            return Ok((added as u64) * (num_heads as u64));
+        }
+
+        // First call or stride change: sync any prior resident state, then run full compaction
+        // and leave the result resident in VRAM if it fits in a single round.
+        if self.resident_valid {
+            // Re-sync existing resident wells before full compaction.
+            self.sync_resident_to_host(field)?;
+            self.resident_valid = false;
+        }
+        let merges = self.compact_field_already_drained(field)?;
+        if uniform && after_n <= MAX_FUSED_WELLS && after_n > target_cap {
+            self.resident_valid = true;
+            self.resident_cap = target_cap;
+            self.resident_stride = after_n;
+            self.resident_pending_merges = 0;
+        }
+        Ok(merges)
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        num_heads: usize,
+        wells_needed: usize,
+        head_dim: usize,
+    ) -> Result<(), i32> {
+        let want = wells_needed.clamp(1, MAX_FUSED_WELLS);
+        if num_heads == self.num_heads && head_dim == self.head_dim && want <= self.cap_wells {
+            return Ok(());
+        }
+        let fresh = Self::new(num_heads, want, head_dim)?;
+        *self = fresh;
+        Ok(())
+    }
+
+    fn run_gpu_round(
+        &mut self,
+        num_heads: usize,
+        n_round: usize,
+        target_cap: usize,
+        cfg: &NarmerConfig,
+        focus: Option<u16>,
+    ) -> Result<(), i32> {
+        let round_total = num_heads * n_round;
+        let round_vec = round_total * cfg.head_dim;
+
+        unsafe {
+            self.d_k.upload_async(&self.h_k[..round_vec])?;
+            self.d_v.upload_async(&self.h_v[..round_vec])?;
+            self.d_kn.upload_async(&self.h_kn[..round_total])?;
+            self.d_m.upload_async(&self.h_m[..round_total])?;
+            self.d_tp.upload_async(&self.h_tp[..round_total])?;
+            self.d_r.upload_async(&self.h_r[..round_total])?;
+            self.d_t.upload_async(&self.h_t[..round_total])?;
+
+            B::launch_merge_to_budget_batched_async(
+                &mut self.d_k,
+                &mut self.d_v,
+                &mut self.d_kn,
+                &mut self.d_m,
+                &mut self.d_tp,
+                &mut self.d_r,
+                &mut self.d_t,
+                &mut self.d_rb,
+                &mut self.d_gb,
+                num_heads,
+                n_round,
+                target_cap,
+                cfg,
+                focus,
+            )?;
+
+            self.d_k.download_async(&mut self.h_k[..round_vec])?;
+            self.d_v.download_async(&mut self.h_v[..round_vec])?;
+            self.d_kn.download_async(&mut self.h_kn[..round_total])?;
+            self.d_m.download_async(&mut self.h_m[..round_total])?;
+            self.d_tp.download_async(&mut self.h_tp[..round_total])?;
+            self.d_r.download_async(&mut self.h_r[..round_total])?;
+            self.d_t.download_async(&mut self.h_t[..round_total])?;
+        }
+        B::device_synchronize()?;
+        Ok(())
+    }
+
+    /// Drains pending bridges in `field` and compacts all heads to `cfg.gist_cap` on GPU.
+    /// Returns the total number of pairwise merges executed across all heads.
+    pub fn compact_field(&mut self, field: &mut SemanticField) -> Result<u64, i32> {
+        self.resident_valid = false;
+        self.resident_pending_merges = 0;
+        field.drain_bridges_unmerged();
+        self.compact_field_already_drained(field)
+    }
+
+    fn compact_field_already_drained(&mut self, field: &mut SemanticField) -> Result<u64, i32> {
+        let cfg = field.config().clone();
+        let target_cap = cfg.gist_cap;
+        let num_heads = field.heads().len();
+        if num_heads == 0 {
+            return Ok(0);
+        }
+        let n0 = field.heads()[0].gist_len();
+        if n0 <= target_cap && field.heads().iter().all(|h| h.gist_len() <= target_cap) {
+            return Ok(0);
+        }
+
+        let uniform = field.heads().iter().all(|h| h.gist_len() == n0);
+        let d = cfg.head_dim;
+        if !uniform || n0 <= target_cap {
+            field.flush_bridges();
+            return Ok(0);
+        }
+
+        let focus = field.heads()[0].active_focus_topic();
+        let per_head_merges = (n0 - target_cap) as u64;
+        let total_merges = per_head_merges * (num_heads as u64);
+
+        // Single-round zero-allocation fast path with parallel pack/unpack over pinned memory.
+        if n0 <= MAX_FUSED_WELLS {
+            self.ensure_capacity(num_heads, n0, d)?;
+            let heads = field.heads();
+            let hk_ptr = self.h_k.as_mut_slice().as_mut_ptr() as usize;
+            let hv_ptr = self.h_v.as_mut_slice().as_mut_ptr() as usize;
+            let hkn_ptr = self.h_kn.as_mut_slice().as_mut_ptr() as usize;
+            let hm_ptr = self.h_m.as_mut_slice().as_mut_ptr() as usize;
+            let htp_ptr = self.h_tp.as_mut_slice().as_mut_ptr() as usize;
+            let hr_ptr = self.h_r.as_mut_slice().as_mut_ptr() as usize;
+            let ht_ptr = self.h_t.as_mut_slice().as_mut_ptr() as usize;
+
+            narmer_core::pool::parallel_for(num_heads, |h| {
+                let dst_base = h * n0;
+                let wells = heads[h].wells();
+                for (j, w) in wells.iter().enumerate() {
+                    let slot = dst_base + j;
+                    let voff = slot * d;
+                    unsafe {
+                        ptr::copy_nonoverlapping(w.k_pre.as_ptr(), (hk_ptr as *mut f32).add(voff), d);
+                        ptr::copy_nonoverlapping(w.v.as_ptr(), (hv_ptr as *mut f32).add(voff), d);
+                        *(hkn_ptr as *mut f32).add(slot) = w.k_norm;
+                        *(hm_ptr as *mut f32).add(slot) = w.mass;
+                        *(htp_ptr as *mut f64).add(slot) = w.pos;
+                        *(hr_ptr as *mut f32).add(slot) = w.read_ema;
+                        *(ht_ptr as *mut u16).add(slot) = w.topic_id;
+                    }
+                }
+            });
+
+            self.run_gpu_round(num_heads, n0, target_cap, &cfg, focus)?;
+
+            let heads_ptr = field.heads_mut().as_mut_ptr() as usize;
+            let hk = self.h_k.as_slice();
+            let hv = self.h_v.as_slice();
+            let hkn = self.h_kn.as_slice();
+            let hm = self.h_m.as_slice();
+            let htp = self.h_tp.as_slice();
+            let hr = self.h_r.as_slice();
+            let ht = self.h_t.as_slice();
+
+            narmer_core::pool::parallel_for(num_heads, |h| {
+                let src_base = h * n0;
+                let src_vec = src_base * d;
+                let head = unsafe { &mut *(heads_ptr as *mut narmer_core::HeadField).add(h) };
+                head.apply_external_merge(
+                    target_cap,
+                    &hk[src_vec..src_vec + target_cap * d],
+                    &hv[src_vec..src_vec + target_cap * d],
+                    &hkn[src_base..src_base + target_cap],
+                    &hm[src_base..src_base + target_cap],
+                    &htp[src_base..src_base + target_cap],
+                    &hr[src_base..src_base + target_cap],
+                    &ht[src_base..src_base + target_cap],
+                    per_head_merges,
+                );
+            });
+            return Ok(total_merges);
+        }
+
+        // Multi-round path (`n0 > MAX_FUSED_WELLS`) using flat reusable carry-over buffers.
+        let max_chunk = MAX_FUSED_WELLS.saturating_sub(target_cap).max(1);
+        let cur_slots = num_heads * target_cap;
+        let cur_vec = cur_slots * d;
+        self.cur_k.resize(cur_vec, 0.0);
+        self.cur_v.resize(cur_vec, 0.0);
+        self.cur_kn.resize(cur_slots, 0.0);
+        self.cur_m.resize(cur_slots, 0.0);
+        self.cur_tp.resize(cur_slots, 0.0);
+        self.cur_r.resize(cur_slots, 0.0);
+        self.cur_t.resize(cur_slots, 0);
+
+        for h in 0..num_heads {
+            let c_base = h * target_cap;
+            let wells = field.heads()[h].wells();
+            for (j, w) in wells.iter().take(target_cap).enumerate() {
+                let slot = c_base + j;
+                let voff = slot * d;
+                self.cur_k[voff..voff + d].copy_from_slice(&w.k_pre);
+                self.cur_v[voff..voff + d].copy_from_slice(&w.v);
+                self.cur_kn[slot] = w.k_norm;
+                self.cur_m[slot] = w.mass;
+                self.cur_tp[slot] = w.pos;
+                self.cur_r[slot] = w.read_ema;
+                self.cur_t[slot] = w.topic_id;
+            }
+        }
+
+        let mut cursor = target_cap;
+        while cursor < n0 {
+            let take = (n0 - cursor).min(max_chunk);
+            let n_round = target_cap + take;
+            self.ensure_capacity(num_heads, n_round, d)?;
+
+            for h in 0..num_heads {
+                let dst_base = h * n_round;
+                let dst_vec_base = dst_base * d;
+                let c_base = h * target_cap;
+                let c_vec_base = c_base * d;
+
+                self.h_k[dst_vec_base..dst_vec_base + target_cap * d]
+                    .copy_from_slice(&self.cur_k[c_vec_base..c_vec_base + target_cap * d]);
+                self.h_v[dst_vec_base..dst_vec_base + target_cap * d]
+                    .copy_from_slice(&self.cur_v[c_vec_base..c_vec_base + target_cap * d]);
+                self.h_kn[dst_base..dst_base + target_cap]
+                    .copy_from_slice(&self.cur_kn[c_base..c_base + target_cap]);
+                self.h_m[dst_base..dst_base + target_cap]
+                    .copy_from_slice(&self.cur_m[c_base..c_base + target_cap]);
+                self.h_tp[dst_base..dst_base + target_cap]
+                    .copy_from_slice(&self.cur_tp[c_base..c_base + target_cap]);
+                self.h_r[dst_base..dst_base + target_cap]
+                    .copy_from_slice(&self.cur_r[c_base..c_base + target_cap]);
+                self.h_t[dst_base..dst_base + target_cap]
+                    .copy_from_slice(&self.cur_t[c_base..c_base + target_cap]);
+
+                let wells = field.heads()[h].wells();
+                for j in 0..take {
+                    let w = &wells[cursor + j];
+                    let slot = dst_base + target_cap + j;
+                    let voff = slot * d;
+                    self.h_k[voff..voff + d].copy_from_slice(&w.k_pre);
+                    self.h_v[voff..voff + d].copy_from_slice(&w.v);
+                    self.h_kn[slot] = w.k_norm;
+                    self.h_m[slot] = w.mass;
+                    self.h_tp[slot] = w.pos;
+                    self.h_r[slot] = w.read_ema;
+                    self.h_t[slot] = w.topic_id;
+                }
+            }
+
+            self.run_gpu_round(num_heads, n_round, target_cap, &cfg, focus)?;
+
+            for h in 0..num_heads {
+                let src_base = h * n_round;
+                let src_vec_base = src_base * d;
+                let c_base = h * target_cap;
+                let c_vec_base = c_base * d;
+
+                self.cur_k[c_vec_base..c_vec_base + target_cap * d]
+                    .copy_from_slice(&self.h_k[src_vec_base..src_vec_base + target_cap * d]);
+                self.cur_v[c_vec_base..c_vec_base + target_cap * d]
+                    .copy_from_slice(&self.h_v[src_vec_base..src_vec_base + target_cap * d]);
+                self.cur_kn[c_base..c_base + target_cap]
+                    .copy_from_slice(&self.h_kn[src_base..src_base + target_cap]);
+                self.cur_m[c_base..c_base + target_cap]
+                    .copy_from_slice(&self.h_m[src_base..src_base + target_cap]);
+                self.cur_tp[c_base..c_base + target_cap]
+                    .copy_from_slice(&self.h_tp[src_base..src_base + target_cap]);
+                self.cur_r[c_base..c_base + target_cap]
+                    .copy_from_slice(&self.h_r[src_base..src_base + target_cap]);
+                self.cur_t[c_base..c_base + target_cap]
+                    .copy_from_slice(&self.h_t[src_base..src_base + target_cap]);
+            }
+
+            cursor += take;
+        }
+
+        for (h, head) in field.heads_mut().iter_mut().enumerate() {
+            let c_base = h * target_cap;
+            let c_vec_base = c_base * d;
+            head.apply_external_merge(
+                target_cap,
+                &self.cur_k[c_vec_base..c_vec_base + target_cap * d],
+                &self.cur_v[c_vec_base..c_vec_base + target_cap * d],
+                &self.cur_kn[c_base..c_base + target_cap],
+                &self.cur_m[c_base..c_base + target_cap],
+                &self.cur_tp[c_base..c_base + target_cap],
+                &self.cur_r[c_base..c_base + target_cap],
+                &self.cur_t[c_base..c_base + target_cap],
+                per_head_merges,
+            );
+        }
+        Ok(total_merges)
+    }
+}
+
+/// GPU VRAM-resident orbital dense similarity scorer (`Q @ D^T`) parameterized over [`GpuBackend`].
+///
+/// Keeps unit-normalized document embeddings resident in VRAM with incremental per-doc H2D
+/// uploads and reuses host query staging buffers across turns.
+pub struct GpuDenseScorer<B: GpuBackend> {
+    dim: usize,
+    doc_cap: usize,
+    doc_count: usize,
+    host_docs: Vec<f32>,
+    host_queries: Vec<f32>,
+    d_docs: Option<GpuBuf<B, f32>>,
+    d_queries: Option<GpuBuf<B, f32>>,
+    q_cap: usize,
+    d_scores: Option<GpuBuf<B, f32>>,
+    score_cap: usize,
+}
+
+// SAFETY: Device allocations are owned exclusively by `GpuDenseScorer` under `&mut self`.
+unsafe impl<B: GpuBackend> Send for GpuDenseScorer<B> {}
+
+impl<B: GpuBackend> GpuDenseScorer<B> {
+    /// Creates a new GPU-resident dense scorer for `dim`-dimensional unit embeddings.
+    pub fn new(dim: usize) -> io::Result<Self> {
+        if dim == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedding dim must be > 0",
+            ));
+        }
+        Ok(Self {
+            dim,
+            doc_cap: 0,
+            doc_count: 0,
+            host_docs: Vec::new(),
+            host_queries: Vec::new(),
+            d_docs: None,
+            d_queries: None,
+            q_cap: 0,
+            d_scores: None,
+            score_cap: 0,
+        })
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn doc_count(&self) -> usize {
+        self.doc_count
+    }
+
+    fn gpu_err(op: &str, rc: i32) -> io::Error {
+        io::Error::other(format!("{} {op} failed with error code {rc}", B::NAME))
+    }
+
+    fn ensure_doc_capacity(&mut self, needed: usize) -> io::Result<()> {
+        if needed <= self.doc_cap && self.d_docs.is_some() {
+            return Ok(());
+        }
+        let new_cap = needed.next_power_of_two().max(64);
+        let mut buf = GpuBuf::<B, f32>::alloc(new_cap * self.dim)
+            .map_err(|e| Self::gpu_err("malloc", e))?;
+        if !self.host_docs.is_empty() {
+            buf.upload(&self.host_docs)
+                .map_err(|e| Self::gpu_err("memcpy H2D", e))?;
+        }
+        self.d_docs = Some(buf);
+        self.doc_cap = new_cap;
+        Ok(())
+    }
+}
+
+impl<B: GpuBackend> DenseScorer for GpuDenseScorer<B> {
+    fn set_doc(&mut self, doc_id: usize, emb: &[f32]) -> io::Result<()> {
+        if emb.len() != self.dim {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "embedding dim mismatch: got {}, expected {}",
+                    emb.len(),
+                    self.dim
+                ),
+            ));
+        }
+        let needed = doc_id + 1;
+        if needed > self.doc_count {
+            self.doc_count = needed;
+            self.host_docs.resize(self.doc_count * self.dim, 0.0);
+        }
+        self.host_docs[doc_id * self.dim..(doc_id + 1) * self.dim].copy_from_slice(emb);
+
+        let needs_realloc = needed > self.doc_cap || self.d_docs.is_none();
+        self.ensure_doc_capacity(needed)?;
+        if !needs_realloc
+            && let Some(ref mut d_docs) = self.d_docs
+        {
+            d_docs
+                .upload_at(doc_id * self.dim, emb)
+                .map_err(|e| Self::gpu_err("memcpy H2D", e))?;
+        }
+        Ok(())
+    }
+
+    fn score_batch(&mut self, queries: &[&[f32]], doc_count: usize) -> io::Result<Vec<f32>> {
+        let n_docs = doc_count.min(self.doc_count);
+        if queries.is_empty() || doc_count == 0 {
+            return Ok(Vec::new());
+        }
+        if n_docs == 0 {
+            return Ok(vec![0.0; queries.len() * doc_count]);
+        }
+        self.host_queries.clear();
+        self.host_queries.reserve(queries.len() * self.dim);
+        for q in queries {
+            if q.len() != self.dim {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("query dim mismatch: got {}, expected {}", q.len(), self.dim),
+                ));
+            }
+            self.host_queries.extend_from_slice(q);
+        }
+
+        if queries.len() > self.q_cap || self.d_queries.is_none() {
+            let cap = queries.len().next_power_of_two().max(8);
+            self.d_queries = Some(
+                GpuBuf::<B, f32>::alloc(cap * self.dim)
+                    .map_err(|e| Self::gpu_err("malloc", e))?,
+            );
+            self.q_cap = cap;
+        }
+        let score_elems = queries.len() * n_docs;
+        if score_elems > self.score_cap || self.d_scores.is_none() {
+            let cap = score_elems.next_power_of_two().max(256);
+            self.d_scores = Some(
+                GpuBuf::<B, f32>::alloc(cap).map_err(|e| Self::gpu_err("malloc", e))?,
+            );
+            self.score_cap = cap;
+        }
+
+        let Some(ref mut d_q) = self.d_queries else {
+            return Err(io::Error::other("query GPU buffer missing"));
+        };
+        let Some(ref d_docs) = self.d_docs else {
+            return Err(io::Error::other("document GPU buffer missing"));
+        };
+        let Some(ref mut d_scores) = self.d_scores else {
+            return Err(io::Error::other("score GPU buffer missing"));
+        };
+
+        d_q.upload(&self.host_queries)
+            .map_err(|e| Self::gpu_err("memcpy H2D", e))?;
+        B::launch_dense_score_batch(d_q, d_docs, d_scores, queries.len(), n_docs, self.dim)
+            .map_err(|e| Self::gpu_err("nm_dense_score_batch", e))?;
+
+        let mut raw = vec![0.0_f32; score_elems];
+        d_scores
+            .download(&mut raw)
+            .map_err(|e| Self::gpu_err("memcpy D2H", e))?;
+
+        if n_docs == doc_count {
+            return Ok(raw);
+        }
+        let mut padded = vec![0.0_f32; queries.len() * doc_count];
+        for qi in 0..queries.len() {
+            padded[qi * doc_count..qi * doc_count + n_docs]
+                .copy_from_slice(&raw[qi * n_docs..(qi + 1) * n_docs]);
+        }
+        Ok(padded)
+    }
+}

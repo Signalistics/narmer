@@ -487,7 +487,13 @@ pub unsafe extern "C" fn nm_session_push_anchor(
     }
     let s = unsafe { &mut *session };
     let cfg = s.inner.config();
-    let len = cfg.num_global_layers * cfg.num_kv_heads * cfg.head_dim;
+    let Some(len) = cfg
+        .num_global_layers
+        .checked_mul(cfg.num_kv_heads)
+        .and_then(|v| v.checked_mul(cfg.head_dim))
+    else {
+        return NmStatus::ErrRange;
+    };
     let k = unsafe { slice::from_raw_parts(k_post, len) };
     let val = unsafe { slice::from_raw_parts(v, len) };
     s.inner.push_anchor_token(k, val, stored_pos);
@@ -511,7 +517,13 @@ pub unsafe extern "C" fn nm_session_push_token(
     }
     let s = unsafe { &mut *session };
     let cfg = s.inner.config();
-    let len = cfg.num_global_layers * cfg.num_kv_heads * cfg.head_dim;
+    let Some(len) = cfg
+        .num_global_layers
+        .checked_mul(cfg.num_kv_heads)
+        .and_then(|v| v.checked_mul(cfg.head_dim))
+    else {
+        return NmStatus::ErrRange;
+    };
     let k = unsafe { slice::from_raw_parts(k_post, len) };
     let val = unsafe { slice::from_raw_parts(v, len) };
     s.inner.push_token(k, val, stored_pos, token_id);
@@ -547,7 +559,12 @@ pub unsafe extern "C" fn nm_session_push_token_batch_planar(
     let s = unsafe { &mut *session };
     let cfg = s.inner.config();
     let num_layers = cfg.num_global_layers;
-    let elems_per_layer = count * cfg.num_kv_heads * cfg.head_dim;
+    let Some(elems_per_layer) = count
+        .checked_mul(cfg.num_kv_heads)
+        .and_then(|v| v.checked_mul(cfg.head_dim))
+    else {
+        return NmStatus::ErrRange;
+    };
 
     let k_ptrs = unsafe { slice::from_raw_parts(layer_ks, num_layers) };
     let v_ptrs = unsafe { slice::from_raw_parts(layer_vs, num_layers) };

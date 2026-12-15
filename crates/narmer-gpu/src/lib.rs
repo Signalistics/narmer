@@ -6,6 +6,9 @@
 
 use narmer_core::NarmerConfig;
 
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+pub mod backend;
+
 #[cfg(feature = "rocm")]
 pub mod hip;
 

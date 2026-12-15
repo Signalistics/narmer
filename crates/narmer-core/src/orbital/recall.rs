@@ -7,7 +7,7 @@ use std::io;
 use crate::codebook::dot_slice;
 use crate::config::NarmerConfig;
 use crate::orbital::gate::{extract_content_words, is_followup_only};
-use crate::orbital::store::{OrbitalStore, RecordRole, normalize_l2_vec};
+use crate::orbital::store::{OrbitalStore, RecordRole, normalize_l2_vec, score_slab_parallel};
 
 /// Device- or host-resident dense similarity scorer (`Q @ D^T`) for orbital recall.
 ///
@@ -215,6 +215,592 @@ pub fn select_candidates_with_context(
     )
 }
 
+struct LexicalStageResult {
+    scores: HashMap<u64, f32>,
+    matched_terms: HashMap<u64, usize>,
+    matched_idf: HashMap<u64, f32>,
+    query_total_idf: f32,
+}
+
+/// Stage 1A: Okapi BM25 lexical scoring + query-IDF coverage + damped cross-turn context terms.
+#[allow(clippy::too_many_arguments)]
+fn score_stage1a_lexical(
+    store: &OrbitalStore,
+    query_words: &[String],
+    context_terms: &[String],
+    window_floor: u64,
+    asks_aggregation: bool,
+) -> LexicalStageResult {
+    let n_docs = store.len().max(1) as f32;
+    let avg_dl = store.avg_content_words();
+    let bm25_k1 = 1.2_f32;
+    let bm25_b = 0.65_f32;
+
+    let mut lex_scores: HashMap<u64, f32> = HashMap::new();
+    let mut matched_terms: HashMap<u64, usize> = HashMap::new();
+    let mut matched_idf: HashMap<u64, f32> = HashMap::new();
+    let max_term_idf = ((n_docs + 0.5) / 0.5 + 1.0).ln().max(0.1);
+    let mut query_term_idfs: Vec<f32> = Vec::with_capacity(query_words.len());
+    let mut seen_q_words: HashSet<&str> = HashSet::with_capacity(query_words.len());
+
+    for word in query_words {
+        if !seen_q_words.insert(word.as_str()) {
+            continue;
+        }
+        let Some(postings) = store.inverted_postings(word) else {
+            query_term_idfs.push(max_term_idf * 0.75);
+            continue;
+        };
+        let df = postings.len() as f32;
+        let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
+        query_term_idfs.push(idf);
+        for &(rec_id, tf) in postings {
+            let Some(meta) = store.meta(rec_id) else {
+                continue;
+            };
+            if meta.true_pos >= window_floor && !meta.is_summary {
+                continue;
+            }
+            let tf_f = f32::from(tf);
+            let dl = meta.content_word_count.max(1) as f32;
+            let tf_sat = (tf_f * (bm25_k1 + 1.0))
+                / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
+            *lex_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
+            *matched_terms.entry(rec_id).or_insert(0) += 1;
+            *matched_idf.entry(rec_id).or_insert(0.0) += idf;
+        }
+    }
+
+    query_term_idfs.sort_by(|a, b| b.total_cmp(a));
+    let query_total_idf = query_term_idfs.iter().take(6).sum::<f32>().max(1.0);
+
+    if !context_terms.is_empty() {
+        let mut seen_ctx: HashSet<&str> = HashSet::with_capacity(context_terms.len());
+        for word in context_terms {
+            if seen_q_words.contains(word.as_str()) || !seen_ctx.insert(word.as_str()) {
+                continue;
+            }
+            let Some(postings) = store.inverted_postings(word) else {
+                continue;
+            };
+            let df = postings.len() as f32;
+            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
+            for &(rec_id, tf) in postings {
+                let Some(meta) = store.meta(rec_id) else {
+                    continue;
+                };
+                if meta.true_pos >= window_floor && !meta.is_summary {
+                    continue;
+                }
+                let tf_f = f32::from(tf);
+                let dl = meta.content_word_count.max(1) as f32;
+                let tf_sat = (tf_f * (bm25_k1 + 1.0))
+                    / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
+                *lex_scores.entry(rec_id).or_insert(0.0) += 0.35 * idf * tf_sat;
+                *matched_idf.entry(rec_id).or_insert(0.0) += 0.35 * idf;
+            }
+        }
+    }
+
+    if asks_aggregation {
+        for meta in store.metas() {
+            if meta.is_summary {
+                *lex_scores.entry(meta.id).or_insert(0.0) += 18.0;
+            }
+        }
+    }
+
+    LexicalStageResult {
+        scores: lex_scores,
+        matched_terms,
+        matched_idf,
+        query_total_idf,
+    }
+}
+
+type RankedDenseLists = Vec<(f32, Vec<(u64, f32)>)>;
+
+/// Stage 1B: Dual-channel raw + document-centroid hubness-removed dense semantic search.
+fn score_stage1b_dense(
+    store: &mut OrbitalStore,
+    q_embs_norm: &[(Vec<f32>, f32)],
+    window_floor: u64,
+    pool_cap: usize,
+    cfg: &NarmerConfig,
+    scorer: Option<&mut dyn DenseScorer>,
+) -> (RankedDenseLists, RankedDenseLists) {
+    if q_embs_norm.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let hub_beta = 0.95_f32;
+    let doc_count = store.len();
+
+    // Fast path: CPU-native parallel 4-row SIMD over the contiguous embedding slab with
+    // lazily cached corpus-centroid projections (zero redundant centroid scans across turns/queries).
+    let (slab_dim, _, _, is_uniform) = store.emb_slab_info();
+    let all_match_slab = scorer.is_none()
+        && is_uniform
+        && slab_dim > 0
+        && q_embs_norm.iter().all(|(v, _)| v.len() == slab_dim);
+
+    if all_match_slab {
+        store.refresh_centroid_cache(hub_beta);
+        let (dim, emb_slab, emb_slot, _) = store.emb_slab_info();
+        let num_slots = emb_slab.len() / dim;
+        let centroid_cached = store.cached_centroid();
+        let metas = store.metas();
+        let mut raw_scores = vec![0.0_f32; num_slots];
+
+        let mut sem_lists = Vec::with_capacity(q_embs_norm.len());
+        let mut centered_lists = Vec::with_capacity(q_embs_norm.len());
+        let min_cos = cfg.recall_min_semantic_cosine;
+
+        for (q_vec, q_weight) in q_embs_norm {
+            score_slab_parallel(q_vec, emb_slab, dim, &mut raw_scores);
+
+            let mut ranked_raw: Vec<(u64, f32)> = Vec::new();
+            let mut ranked_ctr: Vec<(u64, f32)> = Vec::new();
+
+            if let Some((c_unit, c_dots)) = centroid_cached {
+                let h_q = dot_slice(q_vec, c_unit).clamp(-1.0, 1.0);
+                let inv_q_denom = 1.0 / (1.0 - hub_beta * h_q * h_q).max(1e-4).sqrt();
+                let beta_hq = hub_beta * h_q;
+                for meta in metas {
+                    if meta.true_pos >= window_floor && !meta.is_summary {
+                        continue;
+                    }
+                    let slot = emb_slot[meta.id as usize];
+                    if slot == u32::MAX {
+                        continue;
+                    }
+                    let s_idx = slot as usize;
+                    let raw_cos = raw_scores[s_idx].clamp(-1.0, 1.0);
+                    if raw_cos >= min_cos {
+                        ranked_raw.push((meta.id, raw_cos));
+                    }
+                    let (h_e, inv_e_denom) = c_dots[s_idx];
+                    let centered =
+                        ((raw_cos - beta_hq * h_e) * (inv_q_denom * inv_e_denom)).clamp(-1.0, 1.0);
+                    if raw_cos >= min_cos || centered >= 0.14 {
+                        ranked_ctr.push((meta.id, centered));
+                    }
+                }
+            } else {
+                for meta in metas {
+                    if meta.true_pos >= window_floor && !meta.is_summary {
+                        continue;
+                    }
+                    let slot = emb_slot[meta.id as usize];
+                    if slot == u32::MAX {
+                        continue;
+                    }
+                    let raw_cos = raw_scores[slot as usize].clamp(-1.0, 1.0);
+                    if raw_cos >= min_cos {
+                        ranked_raw.push((meta.id, raw_cos));
+                    }
+                }
+            }
+
+            let cmp_desc = |a: &(u64, f32), b: &(u64, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+            if ranked_raw.len() > pool_cap {
+                ranked_raw.select_nth_unstable_by(pool_cap, cmp_desc);
+                ranked_raw.truncate(pool_cap);
+            }
+            ranked_raw.sort_unstable_by(cmp_desc);
+            if !ranked_raw.is_empty() {
+                sem_lists.push((*q_weight, ranked_raw));
+            }
+            if !ranked_ctr.is_empty() {
+                if ranked_ctr.len() > pool_cap {
+                    ranked_ctr.select_nth_unstable_by(pool_cap, cmp_desc);
+                    ranked_ctr.truncate(pool_cap);
+                }
+                ranked_ctr.sort_unstable_by(cmp_desc);
+                centered_lists.push((*q_weight, ranked_ctr));
+            }
+        }
+        return (sem_lists, centered_lists);
+    }
+
+    let centroid = store.embedding_centroid_unit();
+
+    let mut batched_scores: Option<(Vec<f32>, Option<usize>)> = None;
+    if let Some(sc) = scorer {
+        let q_dim = q_embs_norm[0].0.len();
+        if q_embs_norm.iter().all(|(v, _)| v.len() == q_dim) {
+            let mut batch_q: Vec<&[f32]> = q_embs_norm.iter().map(|(v, _)| v.as_slice()).collect();
+            let centroid_row = if let Some(ref c) = centroid
+                && c.len() == q_dim
+            {
+                let row = batch_q.len();
+                batch_q.push(c.as_slice());
+                Some(row)
+            } else {
+                None
+            };
+            if let Ok(mat) = sc.score_batch(&batch_q, doc_count)
+                && mat.len() == batch_q.len() * doc_count
+            {
+                batched_scores = Some((mat, centroid_row));
+            }
+        }
+    }
+
+    let mut sem_lists = Vec::with_capacity(q_embs_norm.len());
+    let mut centered_lists = Vec::with_capacity(q_embs_norm.len());
+    for (qi, (q_vec, q_weight)) in q_embs_norm.iter().enumerate() {
+        let use_centroid = centroid.as_ref().filter(|c| c.len() == q_vec.len());
+        let h_q = use_centroid.map_or(0.0, |c| dot_slice(q_vec, c).clamp(-1.0, 1.0));
+        let q_denom = (1.0 - hub_beta * h_q * h_q).max(1e-4).sqrt();
+
+        let mut ranked_raw: Vec<(u64, f32)> = Vec::new();
+        let mut ranked_ctr: Vec<(u64, f32)> = Vec::new();
+        for meta in store.metas() {
+            if meta.true_pos >= window_floor && !meta.is_summary {
+                continue;
+            }
+            let Some(rec_emb) = store.embedding(meta.id) else {
+                continue;
+            };
+            if rec_emb.len() != q_vec.len() {
+                continue;
+            }
+            let d_idx = meta.id as usize;
+            let raw_cos = if let Some((ref mat, _)) = batched_scores {
+                mat[qi * doc_count + d_idx].clamp(-1.0, 1.0)
+            } else {
+                dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0)
+            };
+            if raw_cos >= cfg.recall_min_semantic_cosine {
+                ranked_raw.push((meta.id, raw_cos));
+            }
+            if let Some(c) = use_centroid {
+                let h_e = if let Some((ref mat, Some(c_row))) = batched_scores {
+                    mat[c_row * doc_count + d_idx].clamp(-1.0, 1.0)
+                } else {
+                    dot_slice(rec_emb, c).clamp(-1.0, 1.0)
+                };
+                let e_denom = (1.0 - hub_beta * h_e * h_e).max(1e-4).sqrt();
+                let centered =
+                    ((raw_cos - hub_beta * h_q * h_e) / (q_denom * e_denom)).clamp(-1.0, 1.0);
+                if raw_cos >= cfg.recall_min_semantic_cosine || centered >= 0.14 {
+                    ranked_ctr.push((meta.id, centered));
+                }
+            }
+        }
+        ranked_raw.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked_raw.truncate(pool_cap);
+        if !ranked_raw.is_empty() {
+            sem_lists.push((*q_weight, ranked_raw));
+        }
+        if !ranked_ctr.is_empty() {
+            ranked_ctr.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked_ctr.truncate(pool_cap);
+            centered_lists.push((*q_weight, ranked_ctr));
+        }
+    }
+    (sem_lists, centered_lists)
+}
+
+struct FusionStageResult {
+    scores: HashMap<u64, f32>,
+    lex_conf_map: HashMap<u64, f32>,
+    matched_terms: HashMap<u64, usize>,
+    hybrid_active: bool,
+}
+
+/// Stage 1C: Confidence-gated Reciprocal Rank Fusion combining lexical BM25 and dense lists.
+fn fuse_stage1c_rrf(
+    lex: LexicalStageResult,
+    sem_lists: &RankedDenseLists,
+    centered_lists: &RankedDenseLists,
+    pool_cap: usize,
+    cfg: &NarmerConfig,
+) -> FusionStageResult {
+    let hybrid_active = !sem_lists.is_empty();
+    let mut lex_conf_map: HashMap<u64, f32> = HashMap::new();
+    if !hybrid_active {
+        return FusionStageResult {
+            scores: lex.scores,
+            lex_conf_map,
+            matched_terms: lex.matched_terms,
+            hybrid_active: false,
+        };
+    }
+
+    let mut lex_ranked: Vec<(u64, f32)> = lex.scores.into_iter().collect();
+    lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    lex_ranked.truncate(pool_cap);
+
+    let mut fused: HashMap<u64, f32> = HashMap::with_capacity(lex_ranked.len() + pool_cap);
+    for (rank, &(id, lex_raw)) in lex_ranked.iter().enumerate() {
+        let idf_cov =
+            (lex.matched_idf.get(&id).copied().unwrap_or(0.0) / lex.query_total_idf).clamp(0.0, 1.0);
+        let lex_conf = (lex_raw / (lex_raw + 3.5)).clamp(0.0, 1.0) * (0.15 + 0.85 * idf_cov);
+        lex_conf_map.insert(id, lex_conf);
+        let rrf =
+            lex_conf * cfg.recall_lexical_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
+        let exact_bonus = 0.08 * lex_conf * lex_raw.min(24.0);
+        *fused.entry(id).or_insert(0.0) += rrf + exact_bonus;
+    }
+
+    let total_qw: f32 = sem_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
+    for (q_weight, sem_ranked) in sem_lists {
+        let norm_w = (*q_weight / total_qw) * (sem_lists.len() as f32).sqrt().min(1.6);
+        for (rank, &(id, cos)) in sem_ranked.iter().enumerate() {
+            let rrf = cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
+            let cos_margin = (cos - cfg.recall_min_semantic_cosine).max(0.0);
+            *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * cos_margin);
+        }
+    }
+
+    if !centered_lists.is_empty() {
+        let raw_peak = sem_lists
+            .first()
+            .and_then(|(_, list)| list.first().map(|&(_, c)| c))
+            .unwrap_or(0.5);
+        let hub_weight = (1.15 - 3.2 * (raw_peak - 0.42).max(0.0)).clamp(0.35, 1.15);
+        let total_cw: f32 = centered_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
+        for (q_weight, ctr_ranked) in centered_lists {
+            let norm_w =
+                hub_weight * (*q_weight / total_cw) * (centered_lists.len() as f32).sqrt().min(1.6);
+            for (rank, &(id, ctr_cos)) in ctr_ranked.iter().enumerate() {
+                let rrf =
+                    cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
+                let ctr_margin = (ctr_cos - 0.14).max(0.0);
+                *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * ctr_margin);
+            }
+        }
+    }
+
+    FusionStageResult {
+        scores: fused,
+        lex_conf_map,
+        matched_terms: lex.matched_terms,
+        hybrid_active: true,
+    }
+}
+
+/// Stage 2 + 2B: Multi-hop supersede/entity expansion and adjacent-excerpt continuity.
+fn expand_stage2_graph(
+    store: &OrbitalStore,
+    scores: &mut HashMap<u64, f32>,
+    window_floor: u64,
+    hybrid_active: bool,
+    asks_history: bool,
+    cfg: &NarmerConfig,
+) {
+    let mut frontier: Vec<(u64, f32)> = scores.iter().map(|(&id, &s)| (id, s)).collect();
+    frontier.sort_by(|a, b| b.1.total_cmp(&a.1));
+    frontier.truncate(cfg.recall_max_records.max(8) * 2);
+
+    let mut visited: HashSet<u64> = frontier.iter().map(|&(id, _)| id).collect();
+    let mut active_nbrs = Vec::with_capacity(16);
+    let mut retired_nbrs = Vec::with_capacity(16);
+    let ent_scale = if hybrid_active { 0.35 } else { 0.55 };
+
+    for hop in 1..=cfg.recall_max_hops {
+        let decay = 0.68_f32.powi(hop as i32);
+        let mut next_frontier = Vec::new();
+        for &(seed_id, seed_score) in &frontier {
+            let Some(meta) = store.meta(seed_id) else {
+                continue;
+            };
+
+            for linked_opt in [meta.supersedes, meta.superseded_by] {
+                if let Some(linked_id) = linked_opt
+                    && let Some(lm) = store.meta(linked_id)
+                    && (lm.true_pos < window_floor || lm.is_summary)
+                {
+                    let boost = seed_score * 0.85 * decay;
+                    let entry = scores.entry(linked_id).or_insert(0.0);
+                    *entry = entry.max(boost);
+                    if visited.insert(linked_id) {
+                        next_frontier.push((linked_id, boost));
+                    }
+                }
+            }
+
+            for ent in &meta.entities {
+                if let Some(neighbors) = store.entity_records(ent) {
+                    let fanout_scale = 1.0 / (1.0 + (neighbors.len() as f32).ln());
+                    active_nbrs.clear();
+                    retired_nbrs.clear();
+                    for &nbr_id in neighbors.iter().rev() {
+                        if nbr_id == seed_id {
+                            continue;
+                        }
+                        let Some(nm) = store.meta(nbr_id) else {
+                            continue;
+                        };
+                        if nm.true_pos >= window_floor && !nm.is_summary {
+                            continue;
+                        }
+                        if nm.superseded_by.is_some() {
+                            if retired_nbrs.len() < 16 {
+                                retired_nbrs.push(nbr_id);
+                            }
+                        } else {
+                            active_nbrs.push(nbr_id);
+                            if active_nbrs.len() >= 16 && !asks_history {
+                                break;
+                            }
+                        }
+                    }
+                    let boost = seed_score * ent_scale * decay * fanout_scale;
+                    let (primary, secondary) = if asks_history {
+                        (&retired_nbrs, &active_nbrs)
+                    } else {
+                        (&active_nbrs, &retired_nbrs)
+                    };
+                    for &nbr_id in primary.iter().chain(secondary.iter()).take(16) {
+                        let entry = scores.entry(nbr_id).or_insert(0.0);
+                        *entry = entry.max(boost);
+                        if visited.insert(nbr_id) {
+                            next_frontier.push((nbr_id, boost));
+                        }
+                    }
+                }
+            }
+        }
+        next_frontier.sort_by(|a, b| b.1.total_cmp(&a.1));
+        next_frontier.truncate(cfg.recall_max_records.max(8) * 2);
+        frontier = next_frontier;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+
+    // Stage 2B: Gentle adjacent-excerpt continuity boost for top-2 primary hits.
+    let mut top_seeds: Vec<(u64, f32)> = scores.iter().map(|(&id, &s)| (id, s)).collect();
+    top_seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(seed_id, seed_score) in top_seeds.iter().take(2) {
+        let Some(seed_meta) = store.meta(seed_id) else {
+            continue;
+        };
+        let seed_day = seed_meta.timestamp_day;
+        let seed_turn = seed_meta.turn_id;
+        for nbr_id in [seed_id.saturating_sub(1), seed_id.saturating_add(1)] {
+            if nbr_id == seed_id {
+                continue;
+            }
+            if let Some(nm) = store.meta(nbr_id)
+                && (nm.true_pos < window_floor || nm.is_summary)
+                && (nm.timestamp_day - seed_day).abs() == 1
+                && nm.turn_id == seed_turn
+            {
+                let boost = seed_score * 0.25;
+                let entry = scores.entry(nbr_id).or_insert(0.0);
+                *entry = entry.max(boost);
+            }
+        }
+    }
+}
+
+/// Stage 4: Rerank faulted candidates with coverage, bigrams, supersede state, recency, and key sig.
+#[allow(clippy::too_many_arguments)]
+fn rerank_stage4(
+    store: &OrbitalStore,
+    candidates: Vec<(u64, f32)>,
+    query_words: &[String],
+    matched_terms: &HashMap<u64, usize>,
+    lex_conf_map: &HashMap<u64, f32>,
+    query_key_sig: Option<&[f32]>,
+    current_turn: u64,
+    hybrid_active: bool,
+    asks_history: bool,
+    asks_aggregation: bool,
+) -> Vec<RehydrateJob> {
+    let query_bigrams: HashSet<(&str, &str)> = query_words
+        .windows(2)
+        .filter(|w| w[0] != w[1])
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+
+    let mut ranked: Vec<RehydrateJob> = Vec::with_capacity(candidates.len());
+    for (id, base_score) in candidates {
+        let Some(rec) = store.get_loaded(id) else {
+            continue;
+        };
+        let mut final_score = base_score;
+
+        let coverage = matched_terms.get(&id).copied().unwrap_or(0) as f32;
+        let lex_conf = lex_conf_map.get(&id).copied().unwrap_or(0.0);
+        if hybrid_active {
+            final_score += 0.12 * lex_conf * coverage;
+        } else {
+            final_score += 0.35 * coverage;
+        }
+
+        if !query_bigrams.is_empty() && coverage >= 2.0 {
+            let doc_words = extract_content_words(&rec.payload.statement);
+            let mut matched_bigrams = HashSet::new();
+            for pair in doc_words.windows(2) {
+                let key = (pair[0].as_str(), pair[1].as_str());
+                if query_bigrams.contains(&key) {
+                    matched_bigrams.insert(key);
+                }
+            }
+            let bg = (matched_bigrams.len() as f32).min(6.0);
+            if bg > 0.0 {
+                final_score += if hybrid_active {
+                    0.35 * lex_conf * bg
+                } else {
+                    0.60 * bg
+                };
+            }
+        }
+
+        let is_retired = rec.meta.superseded_by.is_some();
+        if is_retired {
+            final_score *= if asks_history { 1.15 } else { 0.72 };
+        } else if rec.meta.supersedes.is_some() && !asks_history {
+            final_score *= 1.25;
+        }
+
+        let turn_frac = if current_turn > 0 {
+            (rec.meta.turn_id as f32 / current_turn as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        final_score += if hybrid_active { 0.08 } else { 0.15 } * turn_frac;
+
+        if let Some(q_sig) = query_key_sig
+            && !rec.payload.key_sig.is_empty()
+            && rec.payload.key_sig.len() == q_sig.len()
+        {
+            let sim = dot_slice(q_sig, &rec.payload.key_sig).clamp(-1.0, 1.0);
+            final_score += 1.5 * sim.max(0.0);
+        }
+
+        if asks_aggregation && rec.meta.is_summary {
+            final_score += if hybrid_active { 6.0 } else { 8.0 };
+        }
+
+        if rec.meta.role == RecordRole::User {
+            final_score += 0.02;
+        }
+
+        ranked.push(RehydrateJob {
+            record_id: id,
+            prev_span: rec.payload.prev_span.clone(),
+            statement: rec.payload.statement.clone(),
+            true_pos: rec.meta.true_pos,
+            timestamp_day: rec.meta.timestamp_day,
+            role: rec.meta.role,
+            score: final_score,
+            is_retired,
+        });
+    }
+
+    ranked.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.true_pos.cmp(&a.true_pos))
+    });
+    ranked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_candidates_inner(
     store: &mut OrbitalStore,
@@ -271,486 +857,58 @@ fn select_candidates_inner(
         || lower_q.contains("table ")
         || lower_q.contains("summary");
 
-    let n_docs = store.len().max(1) as f32;
-    let avg_dl = store.avg_content_words();
-    let bm25_k1 = 1.2_f32;
-    let bm25_b = 0.65_f32;
     let window_floor = true_len.saturating_sub(live_recent_span);
-
-    // Stage 1A: True Okapi BM25 lexical matching (with document-length normalization)
-    // plus query-IDF coverage tracking so partial single-common-word matches don't overpower
-    // Rank-#1 zero-keyword dense semantic matches.
-    let mut lex_scores: HashMap<u64, f32> = HashMap::new();
-    let mut matched_terms: HashMap<u64, usize> = HashMap::new();
-    let mut matched_idf: HashMap<u64, f32> = HashMap::new();
-    let max_term_idf = ((n_docs + 0.5) / 0.5 + 1.0).ln().max(0.1);
-    let mut query_term_idfs: Vec<f32> = Vec::new();
-    let mut seen_q_words: HashSet<&str> = HashSet::new();
-
-    for word in &query_words {
-        if !seen_q_words.insert(word.as_str()) {
-            continue;
-        }
-        let Some(postings) = store.inverted_postings(word) else {
-            // Unmatched query terms still count toward top-K query IDF (at a capped weight)
-            // so a partial match on one generic word ("character", "drink") gets low coverage.
-            query_term_idfs.push(max_term_idf * 0.75);
-            continue;
-        };
-        let df = postings.len() as f32;
-        let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
-        query_term_idfs.push(idf);
-        for &(rec_id, tf) in postings {
-            let Some(meta) = store.meta(rec_id) else {
-                continue;
-            };
-            if meta.true_pos >= window_floor && !meta.is_summary {
-                continue;
-            }
-            let tf_f = f32::from(tf);
-            let dl = meta.content_word_count.max(1) as f32;
-            let tf_sat = (tf_f * (bm25_k1 + 1.0))
-                / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
-            *lex_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
-            *matched_terms.entry(rec_id).or_insert(0) += 1;
-            *matched_idf.entry(rec_id).or_insert(0.0) += idf;
-        }
-    }
-    // Cap the IDF coverage denominator to the top-6 highest-IDF query terms so long
-    // multi-choice or paragraph queries don't dilute genuine 5-6 term technical hits while
-    // short zero-overlap queries still damp single-common-word distractors.
-    query_term_idfs.sort_by(|a, b| b.total_cmp(a));
-    let query_total_idf = query_term_idfs.iter().take(6).sum::<f32>().max(1.0);
-
-    // Optional damped cross-turn context enrichment for referential / low-cue follow-ups.
-    // Current-turn terms always take full weight; prior-turn terms not already in `seen_q_words`
-    // contribute at 0.35x BM25 weight without inflating `query_total_idf`.
-    if !context_terms.is_empty() {
-        let mut seen_ctx: HashSet<&str> = HashSet::new();
-        for word in context_terms {
-            if seen_q_words.contains(word.as_str()) || !seen_ctx.insert(word.as_str()) {
-                continue;
-            }
-            let Some(postings) = store.inverted_postings(word) else {
-                continue;
-            };
-            let df = postings.len() as f32;
-            let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
-            for &(rec_id, tf) in postings {
-                let Some(meta) = store.meta(rec_id) else {
-                    continue;
-                };
-                if meta.true_pos >= window_floor && !meta.is_summary {
-                    continue;
-                }
-                let tf_f = f32::from(tf);
-                let dl = meta.content_word_count.max(1) as f32;
-                let tf_sat = (tf_f * (bm25_k1 + 1.0))
-                    / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
-                *lex_scores.entry(rec_id).or_insert(0.0) += 0.35 * idf * tf_sat;
-                *matched_idf.entry(rec_id).or_insert(0.0) += 0.35 * idf;
-            }
-        }
-    }
-
-    // Include frequency and structured-data summary records directly on whole-document
-    // aggregation / comparison / table queries (§3.5).
-    if asks_aggregation {
-        for meta in store.metas() {
-            if meta.is_summary {
-                *lex_scores.entry(meta.id).or_insert(0.0) += 18.0;
-            }
-        }
-    }
-
-    // Stage 1B: Optional dense semantic cosine search over resident embeddings (single or multi-query).
-    // On multi-passage documents (>=16 embeddings), compute BOTH raw cosine (preserves on-topic
-    // core sections in manuals/codebases) AND a secondary All-But-The-Top document-centroid
-    // centered cosine channel (removes corpus-style hubness so unique out-of-distribution needles
-    // and buried facts surface cleanly) and fuse both via RRF.
     let pool_cap = (cfg.recall_max_records * 12).max(192);
-    let centroid = store.embedding_centroid_unit();
-    let hub_beta = 0.95_f32;
-    let doc_count = store.len();
 
-    // If a device-resident DenseScorer is attached, score all query vectors plus the optional
-    // corpus hubness centroid in a single batched `Q @ D^T` pass.
-    let mut batched_scores: Option<(Vec<f32>, Option<usize>)> = None;
-    if !q_embs_norm.is_empty()
-        && let Some(sc) = scorer
-    {
-        let q_dim = q_embs_norm[0].0.len();
-        if q_embs_norm.iter().all(|(v, _)| v.len() == q_dim) {
-            let mut batch_q: Vec<&[f32]> = q_embs_norm.iter().map(|(v, _)| v.as_slice()).collect();
-            let centroid_row = if let Some(ref c) = centroid
-                && c.len() == q_dim
-            {
-                let row = batch_q.len();
-                batch_q.push(c.as_slice());
-                Some(row)
-            } else {
-                None
-            };
-            if let Ok(mat) = sc.score_batch(&batch_q, doc_count)
-                && mat.len() == batch_q.len() * doc_count
-            {
-                batched_scores = Some((mat, centroid_row));
-            }
-        }
-    }
-
-    let mut sem_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
-    let mut centered_lists: Vec<(f32, Vec<(u64, f32)>)> = Vec::with_capacity(q_embs_norm.len());
-    for (qi, (q_vec, q_weight)) in q_embs_norm.iter().enumerate() {
-        let use_centroid = centroid.as_ref().filter(|c| c.len() == q_vec.len());
-        let h_q = use_centroid.map_or(0.0, |c| dot_slice(q_vec, c).clamp(-1.0, 1.0));
-        let q_denom = (1.0 - hub_beta * h_q * h_q).max(1e-4).sqrt();
-
-        let mut ranked_raw: Vec<(u64, f32)> = Vec::new();
-        let mut ranked_ctr: Vec<(u64, f32)> = Vec::new();
-        for meta in store.metas() {
-            if meta.true_pos >= window_floor && !meta.is_summary {
-                continue;
-            }
-            let Some(rec_emb) = store.embedding(meta.id) else {
-                continue;
-            };
-            if rec_emb.len() != q_vec.len() {
-                continue;
-            }
-            let d_idx = meta.id as usize;
-            let raw_cos = if let Some((ref mat, _)) = batched_scores {
-                mat[qi * doc_count + d_idx].clamp(-1.0, 1.0)
-            } else {
-                dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0)
-            };
-            if raw_cos >= cfg.recall_min_semantic_cosine {
-                ranked_raw.push((meta.id, raw_cos));
-            }
-            if let Some(c) = use_centroid {
-                let h_e = if let Some((ref mat, Some(c_row))) = batched_scores {
-                    mat[c_row * doc_count + d_idx].clamp(-1.0, 1.0)
-                } else {
-                    dot_slice(rec_emb, c).clamp(-1.0, 1.0)
-                };
-                let e_denom = (1.0 - hub_beta * h_e * h_e).max(1e-4).sqrt();
-                let centered =
-                    ((raw_cos - hub_beta * h_q * h_e) / (q_denom * e_denom)).clamp(-1.0, 1.0);
-                if raw_cos >= cfg.recall_min_semantic_cosine || centered >= 0.14 {
-                    ranked_ctr.push((meta.id, centered));
-                }
-            }
-        }
-        ranked_raw.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        ranked_raw.truncate(pool_cap);
-        if !ranked_raw.is_empty() {
-            sem_lists.push((*q_weight, ranked_raw));
-        }
-        if !ranked_ctr.is_empty() {
-            ranked_ctr.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            ranked_ctr.truncate(pool_cap);
-            centered_lists.push((*q_weight, ranked_ctr));
-        }
-    }
-
-    // Stage 1C: Combine via confidence-gated Reciprocal Rank Fusion when dense semantic hits exist;
-    // preserve exact legacy lexical scores otherwise.
-    let hybrid_active = !sem_lists.is_empty();
-    let mut lex_conf_map: HashMap<u64, f32> = HashMap::new();
-    let mut scores: HashMap<u64, f32> = if !hybrid_active {
-        lex_scores
-    } else {
-        let mut lex_ranked: Vec<(u64, f32)> = lex_scores.into_iter().collect();
-        lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        lex_ranked.truncate(pool_cap);
-
-        let mut fused: HashMap<u64, f32> = HashMap::new();
-        for (rank, &(id, lex_raw)) in lex_ranked.iter().enumerate() {
-            let idf_cov =
-                (matched_idf.get(&id).copied().unwrap_or(0.0) / query_total_idf).clamp(0.0, 1.0);
-            // Smooth BM25 + query-IDF coverage gate: single generic word matches ("character",
-            // "drink") get low coverage and are damped cleanly, while rare identifiers and
-            // high-coverage technical queries retain full lexical authority.
-            let lex_conf = (lex_raw / (lex_raw + 3.5)).clamp(0.0, 1.0) * (0.15 + 0.85 * idf_cov);
-            lex_conf_map.insert(id, lex_conf);
-            let rrf = lex_conf * cfg.recall_lexical_weight * 100.0
-                / (cfg.recall_rrf_k + rank as f32 + 1.0);
-            let exact_bonus = 0.08 * lex_conf * lex_raw.min(24.0);
-            *fused.entry(id).or_insert(0.0) += rrf + exact_bonus;
-        }
-        // Normalize total semantic query weight so multi-query RRF stays balanced with lexical RRF.
-        let total_qw: f32 = sem_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
-        for (q_weight, sem_ranked) in &sem_lists {
-            let norm_w = (*q_weight / total_qw) * (sem_lists.len() as f32).sqrt().min(1.6);
-            for (rank, &(id, cos)) in sem_ranked.iter().enumerate() {
-                let rrf =
-                    cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
-                let cos_margin = (cos - cfg.recall_min_semantic_cosine).max(0.0);
-                *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * cos_margin);
-            }
-        }
-        // Secondary hubness-removed centered-cosine RRF channel:
-        // Self-adapts to the primary raw-cosine peak so on-topic manuals/codebases (high raw
-        // cosine peak >= 0.65) keep gentle centering (0.40x) and never displace core passages,
-        // while buried needles in flat background haystacks (low raw peak <= 0.44) get strong
-        // hubness removal (up to 0.95x).
-        if !centered_lists.is_empty() {
-            let raw_peak = sem_lists
-                .first()
-                .and_then(|(_, list)| list.first().map(|&(_, c)| c))
-                .unwrap_or(0.5);
-            let hub_weight = (1.15 - 3.2 * (raw_peak - 0.42).max(0.0)).clamp(0.35, 1.15);
-            let total_cw: f32 = centered_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
-            for (q_weight, ctr_ranked) in &centered_lists {
-                let norm_w = hub_weight
-                    * (*q_weight / total_cw)
-                    * (centered_lists.len() as f32).sqrt().min(1.6);
-                for (rank, &(id, ctr_cos)) in ctr_ranked.iter().enumerate() {
-                    let rrf =
-                        cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
-                    let ctr_margin = (ctr_cos - 0.14).max(0.0);
-                    *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * ctr_margin);
-                }
-            }
-        }
-        fused
-    };
+    let lex = score_stage1a_lexical(
+        store,
+        &query_words,
+        context_terms,
+        window_floor,
+        asks_aggregation,
+    );
+    let (sem_lists, centered_lists) =
+        score_stage1b_dense(store, &q_embs_norm, window_floor, pool_cap, cfg, scorer);
+    let FusionStageResult {
+        mut scores,
+        lex_conf_map,
+        matched_terms,
+        hybrid_active,
+    } = fuse_stage1c_rrf(lex, &sem_lists, &centered_lists, pool_cap, cfg);
 
     if scores.is_empty() {
         return Ok((Vec::new(), hybrid_active));
     }
 
-    // Stage 2: Multi-hop link expansion (entity links + variable chains + supersede chains).
-    let mut frontier: Vec<(u64, f32)> = scores.iter().map(|(&id, &s)| (id, s)).collect();
-    frontier.sort_by(|a, b| b.1.total_cmp(&a.1));
-    frontier.truncate(cfg.recall_max_records.max(8) * 2);
+    expand_stage2_graph(
+        store,
+        &mut scores,
+        window_floor,
+        hybrid_active,
+        asks_history,
+        cfg,
+    );
 
-    let mut visited: HashSet<u64> = frontier.iter().map(|&(id, _)| id).collect();
-    for hop in 1..=cfg.recall_max_hops {
-        let decay = 0.68_f32.powi(hop as i32);
-        let mut next_frontier = Vec::new();
-        for &(seed_id, seed_score) in &frontier {
-            let Some(meta) = store.meta(seed_id).cloned() else {
-                continue;
-            };
-
-            // Follow update / supersede links in both directions.
-            for linked_opt in [meta.supersedes, meta.superseded_by] {
-                if let Some(linked_id) = linked_opt
-                    && let Some(lm) = store.meta(linked_id)
-                    && (lm.true_pos < window_floor || lm.is_summary)
-                {
-                    let boost = seed_score * 0.85 * decay;
-                    let entry = scores.entry(linked_id).or_insert(0.0);
-                    *entry = entry.max(boost);
-                    if visited.insert(linked_id) {
-                        next_frontier.push((linked_id, boost));
-                    }
-                }
-            }
-
-            // Follow shared entities (solves multi-hop variable tracking and HotpotQA bridges).
-            // Under hybrid dense recall, damp recurring entity fanout slightly so frequent
-            // character/module mentions do not crowd out unique zero-overlap evidence.
-            let ent_scale = if hybrid_active { 0.35 } else { 0.55 };
-            for ent in &meta.entities {
-                if let Some(neighbors) = store.entity_records(ent) {
-                    // Cap fanout on very common entities; scan newest-first and prioritize
-                    // active (non-retired) mentions unless the user explicitly asks history.
-                    let fanout_scale = 1.0 / (1.0 + (neighbors.len() as f32).ln());
-                    let mut active_nbrs = Vec::with_capacity(16);
-                    let mut retired_nbrs = Vec::with_capacity(16);
-                    for &nbr_id in neighbors.iter().rev() {
-                        if nbr_id == seed_id {
-                            continue;
-                        }
-                        let Some(nm) = store.meta(nbr_id) else {
-                            continue;
-                        };
-                        if nm.true_pos >= window_floor && !nm.is_summary {
-                            continue;
-                        }
-                        if nm.superseded_by.is_some() {
-                            if retired_nbrs.len() < 16 {
-                                retired_nbrs.push(nbr_id);
-                            }
-                        } else {
-                            active_nbrs.push(nbr_id);
-                            if active_nbrs.len() >= 16 && !asks_history {
-                                break;
-                            }
-                        }
-                    }
-                    let chosen: Vec<u64> = if asks_history {
-                        retired_nbrs
-                            .into_iter()
-                            .chain(active_nbrs)
-                            .take(16)
-                            .collect()
-                    } else {
-                        active_nbrs
-                            .into_iter()
-                            .chain(retired_nbrs)
-                            .take(16)
-                            .collect()
-                    };
-                    for nbr_id in chosen {
-                        let boost = seed_score * ent_scale * decay * fanout_scale;
-                        let entry = scores.entry(nbr_id).or_insert(0.0);
-                        *entry = entry.max(boost);
-                        if visited.insert(nbr_id) {
-                            next_frontier.push((nbr_id, boost));
-                        }
-                    }
-                }
-            }
-        }
-        next_frontier.sort_by(|a, b| b.1.total_cmp(&a.1));
-        next_frontier.truncate(cfg.recall_max_records.max(8) * 2);
-        frontier = next_frontier;
-        if frontier.is_empty() {
-            break;
-        }
-    }
-
-    // Stage 2B: Gentle adjacent-excerpt continuity boost for top-2 primary hits in contiguous
-    // document streams (e.g., table headers, multi-line code functions, or dialogue replies)
-    // without crowding out distinct evidence from other parts of the document.
-    let mut top_seeds: Vec<(u64, f32)> = scores.iter().map(|(&id, &s)| (id, s)).collect();
-    top_seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    for &(seed_id, seed_score) in top_seeds.iter().take(2) {
-        let Some(seed_meta) = store.meta(seed_id).cloned() else {
-            continue;
-        };
-        for nbr_id in [seed_id.saturating_sub(1), seed_id.saturating_add(1)] {
-            if nbr_id == seed_id {
-                continue;
-            }
-            if let Some(nm) = store.meta(nbr_id)
-                && (nm.true_pos < window_floor || nm.is_summary)
-                && (nm.timestamp_day - seed_meta.timestamp_day).abs() == 1
-                && nm.turn_id == seed_meta.turn_id
-            {
-                let boost = seed_score * 0.25;
-                let entry = scores.entry(nbr_id).or_insert(0.0);
-                *entry = entry.max(boost);
-            }
-        }
-    }
-
-    // Stage 3: Fault candidate payloads in from disk BEFORE final reranking (§3.3).
+    // Stage 3: Fault candidate payloads in from disk before final reranking (§3.3).
     let mut candidates: Vec<(u64, f32)> = scores.into_iter().collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     candidates.truncate(candidate_limit);
-
     for &(id, _) in &candidates {
         store.ensure_loaded(id, current_turn)?;
     }
 
-    // Stage 4: Rerank with model-native key signature dot product, exact bigram/phrase bonus,
-    // update priority, and recency.
-    let query_bigrams: HashSet<(&str, &str)> = query_words
-        .windows(2)
-        .filter(|w| w[0] != w[1])
-        .map(|w| (w[0].as_str(), w[1].as_str()))
-        .collect();
-
-    let mut ranked: Vec<RehydrateJob> = Vec::with_capacity(candidates.len());
-    for (id, base_score) in candidates {
-        let Some(rec) = store.get_loaded(id) else {
-            continue;
-        };
-        let mut final_score = base_score;
-
-        // Multi-term coverage bonus (confidence-gated under hybrid RRF so weak common-word
-        // matches cannot swamp a rank-1 zero-keyword semantic match).
-        let coverage = matched_terms.get(&id).copied().unwrap_or(0) as f32;
-        let lex_conf = lex_conf_map.get(&id).copied().unwrap_or(0.0);
-        if hybrid_active {
-            final_score += 0.12 * lex_conf * coverage;
-        } else {
-            final_score += 0.35 * coverage;
-        }
-
-        // Exact content-word bigram/phrase match bonus (rewards contiguous multi-word concepts
-        // and technical phrases while staying confidence-gated in hybrid mode).
-        if !query_bigrams.is_empty() && coverage >= 2.0 {
-            let doc_words = extract_content_words(&rec.payload.statement);
-            let mut matched_bigrams = HashSet::new();
-            for pair in doc_words.windows(2) {
-                let key = (pair[0].as_str(), pair[1].as_str());
-                if query_bigrams.contains(&key) {
-                    matched_bigrams.insert(key);
-                }
-            }
-            let bg = (matched_bigrams.len() as f32).min(6.0);
-            if bg > 0.0 {
-                final_score += if hybrid_active {
-                    0.35 * lex_conf * bg
-                } else {
-                    0.60 * bg
-                };
-            }
-        }
-
-        // Current vs retired update bonus.
-        let is_retired = rec.meta.superseded_by.is_some();
-        if is_retired {
-            if asks_history {
-                final_score *= 1.15;
-            } else {
-                // Keep retired copy reachable when relevant, but prefer the current update.
-                final_score *= 0.72;
-            }
-        } else if rec.meta.supersedes.is_some() && !asks_history {
-            final_score *= 1.25;
-        }
-
-        // Mild recency tie-breaker across turns.
-        let turn_frac = if current_turn > 0 {
-            (rec.meta.turn_id as f32 / current_turn as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        final_score += if hybrid_active { 0.08 } else { 0.15 } * turn_frac;
-
-        // Model-native pre-RoPE key signature similarity (no external embedder).
-        if let Some(q_sig) = query_key_sig
-            && !rec.payload.key_sig.is_empty()
-            && rec.payload.key_sig.len() == q_sig.len()
-        {
-            let sim = dot_slice(q_sig, &rec.payload.key_sig).clamp(-1.0, 1.0);
-            final_score += 1.5 * sim.max(0.0);
-        }
-
-        // Ensure structured/frequency summary records stay prominent on global aggregation queries.
-        if asks_aggregation && rec.meta.is_summary {
-            final_score += if hybrid_active { 6.0 } else { 8.0 };
-        }
-
-        // Mild user-role tie-breaker so user instructions edge out equal-scoring secondary notes.
-        if rec.meta.role == RecordRole::User {
-            final_score += 0.02;
-        }
-
-        ranked.push(RehydrateJob {
-            record_id: id,
-            prev_span: rec.payload.prev_span.clone(),
-            statement: rec.payload.statement.clone(),
-            true_pos: rec.meta.true_pos,
-            timestamp_day: rec.meta.timestamp_day,
-            role: rec.meta.role,
-            score: final_score,
-            is_retired,
-        });
-    }
-
-    ranked.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| b.true_pos.cmp(&a.true_pos))
-    });
-
+    let ranked = rerank_stage4(
+        store,
+        candidates,
+        &query_words,
+        &matched_terms,
+        &lex_conf_map,
+        query_key_sig,
+        current_turn,
+        hybrid_active,
+        asks_history,
+        asks_aggregation,
+    );
     Ok((ranked, hybrid_active))
 }
 

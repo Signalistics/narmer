@@ -2,11 +2,13 @@
 
 mod checkpoint;
 pub mod codebook;
+mod codec;
 pub mod config;
 pub mod field;
 mod field_spill;
 pub mod frame;
 pub mod orbital;
+pub mod pool;
 pub mod rope;
 pub mod session;
 
