@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::checkpoint::{load_session_checkpoint, save_session_checkpoint};
-use crate::config::{ConfigError, NarmerConfig, OperatingMode, ResidencyTier};
+use crate::config::{ConfigError, NarmerConfig, ResidencyTier};
 use crate::field::{MaterializedFrame, SemanticField};
 use crate::orbital::{
     DenseScorer, FrequencySketch, OrbitalStore, RecordPayload, RecordRole, RehydrateJob,
@@ -390,7 +390,7 @@ impl NarmerSession {
         self.last_recalled_tokens = 0;
 
         let cfg = self.field.config().clone();
-        if cfg.mode != OperatingMode::FieldAndOrbital {
+        if !cfg.mode.uses_orbital() {
             return Ok(TurnPrep {
                 recalled_jobs: Vec::new(),
                 rehydrated_tokens: 0,
@@ -653,7 +653,7 @@ impl NarmerSession {
         F: FnMut(&[&str]) -> io::Result<Vec<Vec<f32>>>,
     {
         let cfg = self.field.config().clone();
-        if cfg.mode != OperatingMode::FieldAndOrbital {
+        if !cfg.mode.uses_orbital() {
             return Ok(0);
         }
 
@@ -786,7 +786,7 @@ impl NarmerSession {
         embedding: Option<&[f32]>,
     ) -> io::Result<Option<u64>> {
         let cfg = self.field.config().clone();
-        if cfg.mode != OperatingMode::FieldAndOrbital {
+        if !cfg.mode.uses_orbital() {
             return Ok(None);
         }
         let trimmed = text.trim();

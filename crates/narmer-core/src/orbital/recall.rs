@@ -1042,15 +1042,31 @@ pub fn pack_reranked_jobs(
     } else {
         let top_score = ranked[0].score.max(1e-6);
         let lambda = cfg.recall_mmr_lambda.clamp(0.05, 1.0);
+        let centroid = store.embedding_centroid_unit();
+        let mmr_beta = 0.90_f32;
         let mut used = vec![false; ranked.len()];
-        let mut selected_embs: Vec<&[f32]> = Vec::with_capacity(cfg.recall_max_records);
+        let mut selected_embs: Vec<(u64, &[f32], f32, f32)> =
+            Vec::with_capacity(cfg.recall_max_records);
+
+        let emb_stats = |emb: &[f32]| -> (f32, f32) {
+            if let Some(ref c) = centroid
+                && c.len() == emb.len()
+            {
+                let h = dot_slice(emb, c).clamp(-1.0, 1.0);
+                let denom = (1.0 - mmr_beta * h * h).max(1e-4).sqrt();
+                (h, denom)
+            } else {
+                (0.0, 1.0)
+            }
+        };
 
         // Always lock in Rank #1 first.
         let first_toks = job_est_tokens(&ranked[0].statement);
         used[0] = true;
         est_tokens += first_toks;
         if let Some(emb) = store.embedding(ranked[0].record_id) {
-            selected_embs.push(emb);
+            let (h, d) = emb_stats(emb);
+            selected_embs.push((ranked[0].record_id, emb, h, d));
         }
         selected.push(ranked[0].clone());
 
@@ -1067,10 +1083,24 @@ pub fn pack_reranked_jobs(
                 }
                 let rel = (job.score / top_score).clamp(0.0, 1.0);
                 let max_sim = if let Some(cand_emb) = store.embedding(job.record_id) {
+                    let (hc, dc) = emb_stats(cand_emb);
+                    let use_ctr = centroid.as_ref().is_some_and(|c| c.len() == cand_emb.len());
                     selected_embs
                         .iter()
-                        .filter(|se| se.len() == cand_emb.len())
-                        .map(|se| dot_slice(cand_emb, se).clamp(0.0, 1.0))
+                        .filter(|(_, se, _, _)| se.len() == cand_emb.len())
+                        .map(|&(sid, se, hs, ds)| {
+                            let raw = dot_slice(cand_emb, se).clamp(0.0, 1.0);
+                            let mut sim = if use_ctr {
+                                ((raw - mmr_beta * hc * hs) / (dc * ds)).clamp(0.0, 1.0)
+                            } else {
+                                raw
+                            };
+                            // Mildly relax penalty for genuine adjacent continuation chunks (not near-dups).
+                            if raw < 0.94 && job.record_id.abs_diff(sid) == 1 {
+                                sim *= 0.55;
+                            }
+                            sim
+                        })
                         .fold(0.0_f32, f32::max)
                 } else {
                     0.0
@@ -1084,10 +1114,21 @@ pub fn pack_reranked_jobs(
             let Some(pick) = best_idx else {
                 break;
             };
+            // On large recall budgets, stop adding low-marginal-utility tail distractors once
+            // at least 6 passages and 1,536 tokens are packed; short budgets (e.g. NoLiMa) are untouched.
+            if cfg.recall_mmr_min_gain > 0.0
+                && cfg.recalled_cap >= 2048
+                && selected.len() >= 6
+                && est_tokens >= 1536
+                && best_mmr < cfg.recall_mmr_min_gain
+            {
+                break;
+            }
             used[pick] = true;
             est_tokens += job_est_tokens(&ranked[pick].statement);
             if let Some(emb) = store.embedding(ranked[pick].record_id) {
-                selected_embs.push(emb);
+                let (h, d) = emb_stats(emb);
+                selected_embs.push((ranked[pick].record_id, emb, h, d));
             }
             selected.push(ranked[pick].clone());
         }
@@ -1664,5 +1705,73 @@ mod tests {
             lines[1],
             "[Day 4 | Assistant] Switched deployment target to eu-west-1."
         );
+    }
+
+    #[test]
+    fn budget_gated_mmr_min_gain_prunes_large_tail_without_touching_short_budgets() {
+        let mut store = OrbitalStore::new(4 * 1024 * 1024, 16 * 1024 * 1024, None).unwrap();
+        let mut jobs = Vec::new();
+        let long_body = "evidence ".repeat(90); // ~270 est tokens per chunk
+        for i in 0..10u64 {
+            let mut emb = vec![0.0_f32; 10];
+            emb[i as usize] = 1.0;
+            let stmt = format!("chunk {i} {long_body}");
+            let id = store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &[format!("tok{i}")],
+                Vec::new(),
+                None,
+                i * 400,
+                1,
+                i as i32,
+                false,
+                Some(&emb),
+            );
+            jobs.push(RehydrateJob {
+                record_id: id,
+                prev_span: String::new(),
+                statement: stmt,
+                true_pos: i * 400,
+                timestamp_day: i as i32,
+                role: RecordRole::User,
+                // First 6 are strong (10.0..8.5); tail 4 have low marginal relevance (2.0 => rel=0.2, mmr=0.156 < 0.40).
+                score: if i < 6 { 10.0 - 0.3 * i as f32 } else { 2.0 },
+                is_retired: false,
+            });
+        }
+
+        // Large recalled budget (`>= 2048`): stops after 6 strong passages (~1,700 tokens) instead of packing tail noise.
+        let large_cfg = NarmerConfig {
+            recalled_cap: 3584,
+            recall_max_records: 10,
+            recall_mmr_lambda: 0.78,
+            recall_mmr_min_gain: 0.40,
+            ..NarmerConfig::default()
+        };
+        let large_picked = pack_reranked_jobs(&store, jobs.clone(), true, &large_cfg);
+        assert_eq!(large_picked.len(), 6);
+
+        // Short budget (`recalled_cap = 1280`, short 1-sentence chunks): never triggers early-stop.
+        let short_jobs: Vec<RehydrateJob> = jobs
+            .into_iter()
+            .map(|mut j| {
+                j.statement = format!("short fact {}", j.record_id);
+                j
+            })
+            .collect();
+        let short_cfg = NarmerConfig {
+            recalled_cap: 1280,
+            recall_max_records: 10,
+            recall_mmr_lambda: 0.78,
+            recall_mmr_min_gain: 0.40,
+            ..NarmerConfig::default()
+        };
+        let short_picked = pack_reranked_jobs(&store, short_jobs, true, &short_cfg);
+        assert_eq!(short_picked.len(), 10);
     }
 }

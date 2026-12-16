@@ -65,7 +65,7 @@ These practices produced the `64K → 4M` results (flat VRAM, `277–290 tok/s` 
 
 - **Indexing:** Call `NarmerSession::commit_user_turn_memory_with_embedder` (single batched callback per turn) or `NarmerSession::commit_passage` (for pre-chunked newline-preserving document passages) to attach optional dense vectors alongside each orbital record. Vectors are L2-normalized and stored resident in `OrbitalStore`.
 - **Single- and multi-query recall:** Call `NarmerSession::begin_user_turn_with_embedding` for standard turns, or `NarmerSession::begin_user_turn_with_embeddings` / `narmer_core::orbital::select_for_recall_multi_query` to fuse weighted dense sub-queries (for example, question + multiple-choice options) alongside lexical BM25 and gentle top-2 adjacent-passage continuity. When no embeddings are present, recall falls back transparently to pure lexical BM25 + entity graph scoring.
-- **Configuration:** Tune fusion behavior on `NarmerConfig` via `recall_rrf_k`, `recall_lexical_weight`, `recall_semantic_weight`, `recall_min_semantic_cosine`, and `orbital_store_all`.
+- **Configuration:** Tune fusion and selection behavior on `NarmerConfig` via `mode` (`FieldAndOrbital`, `StreamingAndOrbital`, `FieldOnly`, `StreamingBaseline`), `recall_rrf_k`, `recall_lexical_weight`, `recall_semantic_weight`, `recall_min_semantic_cosine`, `recall_mmr_lambda`, `recall_mmr_min_gain` (budget-gated marginal-utility stopping on large recall budgets), and `orbital_store_all`. When integrating sparse-attention models (such as Qwen4 QSA), raise `indexer_budget` to cover the fixed `narmer` frame length so compaction never triggers sparse selection over stale pre-compaction indexer keys.
 
 ## Zero-Copy GPU-to-GPU Integration (`AnyZeroCopyField`)
 

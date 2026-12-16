@@ -49,13 +49,15 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 | **1M** | Full KV (FP8 + DFlash2) | ~20.0 GB | **OOM** | — | — | — | — |
 | **1M** | **narmer (`2,048` ctx + DFlash2)** | **20.2 MB (991.8× smaller)** | **24.29 GiB** | **210.1 s (4,871 tok/s)** | **57.9 ms** | **277.1 tok/s** | **12 / 12** |
 
-### Zero-Keyword & Real-World Document Benchmarks (R9700, Hybrid `Qwen3-Embedding-0.6B-Q` + BM25)
+### Zero-Keyword & Real-World Document Benchmarks (Hybrid `Qwen3-Embedding-0.6B` + BM25)
 
-Evaluated end-to-end with unmodified `Swift-Qwen4-35B-A3B` + DFlash2 (`Qwen/Qwen3-Embedding-0.6B-Q` on CPU, `0` VRAM):
+Evaluated end-to-end with unmodified `Swift-Qwen4-35B-A3B` across Tessera (ROCm R9700 `gfx1201` and CUDA GB10 `sm_121`, dense QSA frame override) and Hipfire (ROCm R9700 + DFlash2):
 
-- **NoLiMa `16K` (all 68 official cases, standard + hard, 1-hop + 2-hop):** **`62/68` (`91.2%`)** live end-to-end (`100%` retrieval Recall@12, `127.9 ms` avg recall, `231.0 tok/s` decode, `25.18 GiB` VRAM).
-- **NoLiMa `64K` (all 68 official cases, standard + hard, 1-hop + 2-hop):** **`58/68` (`85.3%`)** live end-to-end (`95.6%` retrieval Recall@12, `131.6 ms` avg recall, `239.6 tok/s` decode, **`25.18 GiB` VRAM** — `0.00 GiB` growth from `16K` to `64K`).
-- **LongBench v2 (`<=64K`, 24-item 6-domain stratified slice, `max_new = 2048`):** Full-KV + DFlash2 (`73,728` ctx) scored **`14/23` (`60.9%`)** at `238.9 tok/s` (`26.65 GiB`, 1 item skipped at `88.6K` tokens); Hybrid `narmer` with the zero-dep structured auto-profiler (`10,240` physical ctx, `3,584` recalled cap) scored **`14/24` (`14/23 = 60.9%` on the same 23 items)** at **`266.7 tok/s`** (`26.22 GiB`), outperforming Full-KV on **Code Repository Understanding (`5/5` vs `4/5`)** and **Single-Document QA (`3/4` vs `2/4`)**.
+- **NoLiMa `64K` (all 68 official cases, standard + hard, 1-hop + 2-hop, Tessera ROCm R9700):** Full-KV (`65K`) scored **`18/68` (`26.5%`)**; `narmer` `FieldAndOrbital` (`4,096` fixed frame, `20.18 GiB` VRAM) scored **`61/68` (`89.7%`, `+63.2 pp` over Full-KV)** with `64/68` (`94.1%`) retrieval Recall@12 (`308.0 ms` avg rehydrate, `76.4 tok/s`); `StreamingAndOrbital` scored **`60/68` (`88.2%`, `299.2 ms` avg rehydrate)**. On NVIDIA GB10 (`sm_121` CUDA), `FieldAndOrbital` scored **`60/68` (`88.2%`)** and `StreamingAndOrbital` scored **`61/68` (`89.7%`)**.
+- **LongBench v2 `<=64K` (48-item 6-domain stratified slice, Tessera ROCm R9700, `max_new = 2048`):** Full-KV (`73,728` ctx, 1 item skipped) scored **`29/47` (`61.7%`)**; `narmer` `StreamingAndOrbital` with document-centered MMR and `recall_mmr_min_gain = 0.40` (`10,240` fixed frame, `20.45 GiB` VRAM, 0 skipped) scored **`24/48` (`50.0%`)** at `932.5 ms` avg rehydrate and `75.8 tok/s` (outperforming Full-KV on Code Repository Understanding `3/5` vs `2/5` and Single-Document QA `5/10` vs `4/10`).
+- **LongBench v2 `64K–128K` (48-item stratified slice, Tessera ROCm R9700):** `narmer` `FieldAndOrbital` (`10,240` fixed frame, `20.45 GiB`) scored **`21/48` (`43.8%`, `+6.3 pp` over zero-gist `StreamingAndOrbital` `18/48`)**; `StreamingAndOrbital` with `recall_mmr_min_gain = 0.40` scored **`20/48` (`41.7%`)** at `991.9 ms` avg rehydrate. On Sparky GB10 (`24` items), Full-KV (`135K`, 4 skipped) scored **`8/20` (`40.0%`)** vs `narmer` **`9/24` (`37.5%`, 0 skipped)**.
+- **LongBench v2 `128K–256K` (24-item stratified slice, Tessera CUDA GB10):** Full-KV (`266,240` ctx, `25.81 GiB` VRAM, 3 items skipped) scored **`16/21` (`76.2%`, `16/24 = 66.7%` overall)**; `narmer` `FieldAndOrbital` (`10,240` fixed frame, `20.32 GiB` VRAM, 0 skipped) scored **`15/24` (`62.5%`, `+12.5 pp` over zero-gist `StreamingAndOrbital` `12/24 = 50.0%`)**, and text-only `Prompt-RAG` using `narmer`'s orbital recall scored **`16/24` (`66.7%`)** in `2.8 ms` retrieval latency.
+- **NoLiMa `16K` / `64K` (Hipfire ROCm R9700 + DFlash2):** `16K` **`62/68` (`91.2%`, `100%` Recall@12)**; `64K` **`58/68` (`85.3%`, `95.6%` Recall@12)** at flat `25.18 GiB` VRAM (`239.6 tok/s`).
 
 ### NVIDIA GB10 (`sm_121`, CUDA) & AMD R9700 (`gfx1201`, ROCm) — Tessera `Swift-Qwen4-35B-A3B`
 

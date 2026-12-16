@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.0] - 2026-12-16
+
+### Added
+- `narmer-core`, `narmer-ffi`: Added `OperatingMode::StreamingAndOrbital = 3` (`NM_MODE_STREAMING_AND_ORBITAL = 3` in `include/narmer.h`) plus `OperatingMode::uses_gist_field()` and `OperatingMode::uses_orbital()` helpers to disable Tier-1 gist merging while retaining full Tier-2 orbital recall.
+- `narmer-core`: Added `NarmerConfig::recall_mmr_min_gain` (default `0.40`, `<= 0.0` disables) for budget-gated marginal-utility MMR stopping on large recall budgets (`recalled_cap >= 2048`, `>= 6` passages, and `>= 1,536` estimated tokens packed), leaving short-budget needle recall untouched.
+- `narmer-gpu`: Exported `MAX_ZERO_COPY_WELLS` (`1024`), added `ZeroCopyError::InvalidConfig`, and added upfront `AnyZeroCopyField::validate_config` to reject `gist_cap >= 1024` in gist-merging modes before device allocation.
+
+### Changed
+- `narmer-core`: Upgraded Stage-5 MMR diversity selection to document-centered cosine similarity (`beta = 0.90`) with `0.55×` relaxation for adjacent continuation chunks (`abs_diff == 1`, `raw < 0.94`), preventing shared document prose bias from distorting chunk redundancy estimates.
+- `narmer-gpu`: Skipped unused gist well allocations and compaction inside `GpuZeroCopyField` when `!cfg.mode.uses_gist_field()`, and auto-chunked large evictions inside `ZeroCopyField::step_on_stream` so multi-batch evictions never exceed `MAX_ZERO_COPY_WELLS`.
+
+### Fixed
+- `narmer-core`: Raised default `NarmerConfig::sharpness_mass_ratio` from `6.0` to `1_000_000.0` so unread tokens (`read_ema == 0`) do not overwrite heavy Tier-1 gist centroids when host engines do not feed per-token attention reads back via `record_attention_reads`. On Tessera ROCm (`Swift-Qwen4-35B-A3B`), this raised NoLiMa 64K `FieldAndOrbital` accuracy from `45/68` (`66.2%`) to `61/68` (`89.7%`, `+23.5 pp`), and turned Tier-1 gist wells into a `+6.3 pp` (`64K–128K`) and `+12.5 pp` (`128K–256K`) gain over zero-gist `StreamingAndOrbital`.
+
 ## [0.4.1] - 2026-12-15
 
 ### Added

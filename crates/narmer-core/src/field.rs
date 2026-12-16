@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::codebook::{TopicCodebook, dot_slice, l2_norm};
-use crate::config::{NarmerConfig, OperatingMode};
+use crate::config::NarmerConfig;
 use crate::field_spill::{HeadGistSnapshot, load_gist_pools, save_gist_pools};
 use crate::frame::{FramePlan, compute_frame_plan};
 use crate::rope::RopeTable;
@@ -391,8 +391,8 @@ impl HeadField {
 
         while self.window.len() > cfg.window_cap {
             if let Some(evicted) = self.window.pop_front() {
-                if cfg.mode == OperatingMode::StreamingBaseline {
-                    // Equal-memory streaming baseline discards tokens leaving the window.
+                if !cfg.mode.uses_gist_field() {
+                    // Streaming modes discard tokens leaving the window instead of merging into gist wells.
                     self.recycle_vec(evicted.k_post);
                     self.recycle_vec(evicted.v);
                     continue;
@@ -401,7 +401,7 @@ impl HeadField {
             }
         }
 
-        if cfg.mode != OperatingMode::StreamingBaseline && self.bridge.len() >= cfg.bridge_cap {
+        if cfg.mode.uses_gist_field() && self.bridge.len() >= cfg.bridge_cap {
             self.absorb_bridge(cfg, rope);
         }
     }
@@ -432,7 +432,7 @@ impl HeadField {
 
         while self.window.len() > cfg.window_cap {
             if let Some(evicted) = self.window.pop_front() {
-                if cfg.mode == OperatingMode::StreamingBaseline {
+                if !cfg.mode.uses_gist_field() {
                     self.recycle_vec(evicted.k_post);
                     self.recycle_vec(evicted.v);
                     continue;
@@ -445,7 +445,7 @@ impl HeadField {
     /// Inverse-RoPEs and appends pending `[bridge]` tokens into `[wells]` without running CPU
     /// Gram-matrix updates or CPU `merge_to_budget` (ready for GPU batched compaction).
     pub fn drain_bridge_unmerged(&mut self, cfg: &NarmerConfig, rope: &RopeTable) {
-        if self.bridge.is_empty() || cfg.mode == OperatingMode::StreamingBaseline {
+        if self.bridge.is_empty() || !cfg.mode.uses_gist_field() {
             while let Some(e) = self.bridge.pop_front() {
                 self.recycle_vec(e.k_post);
                 self.recycle_vec(e.v);
@@ -616,7 +616,7 @@ impl HeadField {
 
     /// Absorbs all pending `[bridge]` tokens into `[gist wells]` and merges back to `gist_cap`.
     pub fn absorb_bridge(&mut self, cfg: &NarmerConfig, rope: &RopeTable) {
-        if self.bridge.is_empty() || cfg.mode == OperatingMode::StreamingBaseline {
+        if self.bridge.is_empty() || !cfg.mode.uses_gist_field() {
             while let Some(e) = self.bridge.pop_front() {
                 self.recycle_vec(e.k_post);
                 self.recycle_vec(e.v);

@@ -10,7 +10,7 @@ use narmer_core::{DenseScorer, NarmerConfig, RopeTable, SemanticField};
 
 use crate::{KvCacheLayout, KvDtype, KvCacheView, ZeroCopyError, ZeroCopyField, ZeroCopyStep};
 
-pub(crate) const MAX_FUSED_WELLS: usize = 1024;
+pub(crate) const MAX_FUSED_WELLS: usize = crate::MAX_ZERO_COPY_WELLS;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1350,7 +1350,11 @@ impl<B: GpuBackend> GpuZeroCopyField<B> {
         let num_kv_heads = cfg.num_kv_heads.max(1);
         let num_heads = num_global_layers * num_kv_heads;
         let head_dim = cfg.head_dim;
-        let max_wells = (cfg.gist_cap + cfg.bridge_cap).clamp(1, MAX_FUSED_WELLS);
+        let max_wells = if cfg.mode.uses_gist_field() {
+            (cfg.gist_cap + cfg.bridge_cap.max(1)).clamp(1, MAX_FUSED_WELLS)
+        } else {
+            1
+        };
         let total = num_heads * max_wells;
         let vec_len = total * head_dim;
 
@@ -2124,16 +2128,43 @@ impl<B: GpuBackend> ZeroCopyField for GpuZeroCopyField<B> {
         stream: *mut c_void,
     ) -> Result<(u64, usize), ZeroCopyError> {
         unsafe {
-            self.ingest_on_stream(
-                kv,
-                step.evict_slot_start,
-                step.evict_count,
-                step.evict_stored_pos_start,
-                None,
-                step.evict_true_pos_start,
-                stream,
-            )?;
-            let merges = self.compact_on_stream(step.focus_topic, stream)?;
+            if !self.cfg.mode.uses_gist_field() {
+                self.shift_window_on_stream(
+                    kv,
+                    step.window_src_slot,
+                    step.window_dst_slot,
+                    step.window_count,
+                    step.window_delta_pos,
+                    stream,
+                )?;
+                return Ok((0, 0));
+            }
+            let mut total_merges = 0u64;
+            let mut done = 0usize;
+            while done < step.evict_count {
+                let headroom = self.max_wells.saturating_sub(self.num_wells);
+                if headroom == 0 {
+                    total_merges += self.compact_on_stream(step.focus_topic, stream)?;
+                }
+                let room = self.max_wells.saturating_sub(self.num_wells);
+                if room == 0 {
+                    return Err(ZeroCopyError::InvalidConfig(
+                        "gist_cap leaves zero headroom for zero-copy ingest",
+                    ));
+                }
+                let take = (step.evict_count - done).min(room);
+                self.ingest_on_stream(
+                    kv,
+                    step.evict_slot_start + done,
+                    take,
+                    step.evict_stored_pos_start + done as f32,
+                    None,
+                    step.evict_true_pos_start + done as u64,
+                    stream,
+                )?;
+                total_merges += self.compact_on_stream(step.focus_topic, stream)?;
+                done += take;
+            }
             self.shift_window_on_stream(
                 kv,
                 step.window_src_slot,
@@ -2142,14 +2173,16 @@ impl<B: GpuBackend> ZeroCopyField for GpuZeroCopyField<B> {
                 step.window_delta_pos,
                 stream,
             )?;
-            self.materialize_gist_on_stream(
-                kv,
-                step.gist_dst_slot,
-                step.gist_dst_pos_start,
-                None,
-                stream,
-            )?;
-            Ok((merges, self.num_wells))
+            if self.num_wells > 0 {
+                self.materialize_gist_on_stream(
+                    kv,
+                    step.gist_dst_slot,
+                    step.gist_dst_pos_start,
+                    None,
+                    stream,
+                )?;
+            }
+            Ok((total_merges, self.num_wells))
         }
     }
 }
