@@ -151,6 +151,7 @@ impl TryFrom<&NmConfig> for NarmerConfig {
             0 => OperatingMode::FieldAndOrbital,
             1 => OperatingMode::FieldOnly,
             2 => OperatingMode::StreamingBaseline,
+            3 => OperatingMode::StreamingAndOrbital,
             _ => return Err(NmStatus::ErrConfig),
         };
         let rope_layout = match c.rope_layout {

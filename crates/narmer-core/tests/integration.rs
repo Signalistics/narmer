@@ -928,3 +928,57 @@ fn session_checkpoint_save_and_cold_restore_exact_parity() {
     let _ = std::fs::remove_file(&spill_rest);
     let _ = std::fs::remove_file(&ckpt_path);
 }
+
+#[test]
+fn streaming_and_orbital_disables_gist_merging_while_preserving_recall() {
+    let cfg = small_config(OperatingMode::StreamingAndOrbital);
+    assert!(!cfg.mode.uses_gist_field());
+    assert!(cfg.mode.uses_orbital());
+
+    let kv_len = cfg.num_global_layers * cfg.num_kv_heads * cfg.head_dim;
+    let mut session = NarmerSession::new(cfg.clone(), None).unwrap();
+
+    for pos in 0..4usize {
+        let k = vec![0.25_f32; kv_len];
+        let v = vec![0.50_f32; kv_len];
+        session.push_anchor_token(&k, &v, pos as f32);
+    }
+
+    let stored = session
+        .commit_user_turn_memory(
+            "Remember the reactor access passkey is AMBER-FALCON-7491.",
+            4,
+            1,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(stored >= 1);
+
+    for t in 4..400usize {
+        let k: Vec<f32> = (0..kv_len)
+            .map(|i| ((t % 11) as f32 * 0.2 + i as f32 * 0.03).sin())
+            .collect();
+        let v: Vec<f32> = (0..kv_len)
+            .map(|i| ((t % 7) as f32 * 0.3 + i as f32 * 0.02).cos())
+            .collect();
+        session.push_token(&k, &v, t as f32, (t + 10) as u32);
+    }
+    session.flush_bridges();
+
+    let st = session.stats();
+    assert_eq!(st.total_merges, 0);
+    assert_eq!(session.field().head(0, 0).gist_len(), 0);
+    assert_eq!(session.field().head(0, 0).bridge_len(), 0);
+    assert_eq!(session.field().head(0, 0).window_len(), cfg.window_cap);
+
+    let prep = session
+        .begin_user_turn("What is the reactor access passkey?", None)
+        .unwrap();
+    assert!(
+        prep.recalled_jobs
+            .iter()
+            .any(|j| j.statement.contains("AMBER-FALCON-7491")),
+        "orbital recall must remain active under StreamingAndOrbital"
+    );
+}

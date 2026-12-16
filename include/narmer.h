@@ -27,6 +27,7 @@ typedef enum NmMode {
     NM_MODE_FIELD_AND_ORBITAL = 0,
     NM_MODE_FIELD_ONLY = 1,
     NM_MODE_STREAMING_BASELINE = 2,
+    NM_MODE_STREAMING_AND_ORBITAL = 3,
 } NmMode;
 
 typedef enum NmRopeLayout {

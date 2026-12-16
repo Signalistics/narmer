@@ -23,11 +23,16 @@ pub enum GpuDeviceKind {
     Cuda,
 }
 
+/// Maximum per-head well capacity supported by the fused GPU Tier-1 compaction kernel.
+pub const MAX_ZERO_COPY_WELLS: usize = 1024;
+
 /// Error returned when creating or executing a [`ZeroCopyField`] operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZeroCopyError {
     /// Requested GPU backend was not compiled into `narmer-gpu`.
     BackendUnavailable(GpuDeviceKind),
+    /// Configuration violates a hard GPU kernel capacity invariant.
+    InvalidConfig(&'static str),
     /// Native HIP or CUDA runtime returned a non-zero error code.
     RuntimeCode { backend: &'static str, code: i32 },
 }
@@ -39,6 +44,7 @@ impl fmt::Display for ZeroCopyError {
                 f,
                 "narmer-gpu backend {kind:?} is not enabled (compile with --features rocm or --features cuda)"
             ),
+            Self::InvalidConfig(msg) => write!(f, "invalid narmer-gpu configuration: {msg}"),
             Self::RuntimeCode { backend, code } => {
                 write!(f, "{backend} runtime error code {code}")
             }
@@ -246,9 +252,20 @@ pub enum AnyZeroCopyField {
 }
 
 impl AnyZeroCopyField {
+    /// Validates a [`NarmerConfig`] against zero-copy GPU kernel capacity invariants.
+    pub fn validate_config(cfg: &NarmerConfig) -> Result<(), ZeroCopyError> {
+        if cfg.mode.uses_gist_field() && cfg.gist_cap >= MAX_ZERO_COPY_WELLS {
+            return Err(ZeroCopyError::InvalidConfig(
+                "gist_cap must be strictly less than MAX_ZERO_COPY_WELLS (1024) so evicted tokens have room to ingest",
+            ));
+        }
+        Ok(())
+    }
+
     /// Creates a zero-copy GPU field for the requested [`GpuDeviceKind`] (or [`GpuDeviceKind::Auto`]).
     #[allow(unused_variables)]
     pub fn new(cfg: NarmerConfig, kind: GpuDeviceKind) -> Result<Self, ZeroCopyError> {
+        Self::validate_config(&cfg)?;
         match kind {
             GpuDeviceKind::Auto => {
                 #[cfg(feature = "rocm")]
@@ -469,5 +486,24 @@ mod tests {
             assert!(boxed.backend_name() == "HIP" || boxed.backend_name() == "CUDA");
             assert_eq!(boxed.num_wells(), 0);
         }
+    }
+
+    #[test]
+    fn validate_config_rejects_gist_cap_at_or_above_fused_limit() {
+        let mut cfg = NarmerConfig {
+            gist_cap: MAX_ZERO_COPY_WELLS - 1,
+            ..NarmerConfig::default()
+        };
+        assert!(AnyZeroCopyField::validate_config(&cfg).is_ok());
+
+        cfg.gist_cap = MAX_ZERO_COPY_WELLS;
+        assert!(matches!(
+            AnyZeroCopyField::validate_config(&cfg),
+            Err(ZeroCopyError::InvalidConfig(_))
+        ));
+
+        // Streaming-only modes bypass the Tier-1 gist kernel so gist_cap is unused.
+        cfg.mode = narmer_core::OperatingMode::StreamingAndOrbital;
+        assert!(AnyZeroCopyField::validate_config(&cfg).is_ok());
     }
 }

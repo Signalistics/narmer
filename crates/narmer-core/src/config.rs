@@ -28,6 +28,22 @@ pub enum OperatingMode {
     FieldOnly = 1,
     /// Equal-memory streaming baseline: anchor + recent window only (evicts older tokens).
     StreamingBaseline = 2,
+    /// Tier 2 only: exact anchor + recent window + orbital recall without Tier 1 gist merging.
+    StreamingAndOrbital = 3,
+}
+
+impl OperatingMode {
+    /// Returns `true` when Tier 1 pre-RoPE gist merging is enabled.
+    #[inline]
+    pub const fn uses_gist_field(self) -> bool {
+        matches!(self, Self::FieldAndOrbital | Self::FieldOnly)
+    }
+
+    /// Returns `true` when Tier 2 orbital memory and recall are enabled.
+    #[inline]
+    pub const fn uses_orbital(self) -> bool {
+        matches!(self, Self::FieldAndOrbital | Self::StreamingAndOrbital)
+    }
 }
 
 /// Storage / compute residency tier for gist pools and orbital notebooks.
@@ -219,6 +235,10 @@ pub struct NarmerConfig {
     /// Maximal Marginal Relevance (MMR) diversity trade-off in `(0, 1]` when dense embeddings
     /// are available (`1.0` = pure relevance, `< 1.0` penalizes near-duplicate overlapping chunks).
     pub recall_mmr_lambda: f32,
+    /// Minimum marginal-utility MMR score required to keep packing tail chunks once a large
+    /// recalled buffer (`recalled_cap >= 2048`) already holds at least 6 chunks and `1,536`
+    /// estimated tokens (`<= 0.0` disables early stopping; never triggers on short budgets).
+    pub recall_mmr_min_gain: f32,
     /// When true, bypass the surprisal/entity write gate and index every non-empty statement.
     pub orbital_store_all: bool,
     /// Number of prior user turns whose content words enrich ambiguous/referential follow-up
@@ -268,7 +288,7 @@ impl Default for NarmerConfig {
             mass_bias_alpha: 1.0,
             mass_bias_max: 4.5,
             read_ema_decay: 0.85,
-            sharpness_mass_ratio: 6.0,
+            sharpness_mass_ratio: 1_000_000.0,
             monopoly_ema_threshold: 0.45,
             monopoly_max_steps: 24,
 
@@ -289,6 +309,7 @@ impl Default for NarmerConfig {
             recall_semantic_weight: 1.25,
             recall_min_semantic_cosine: 0.22,
             recall_mmr_lambda: 0.78,
+            recall_mmr_min_gain: 0.40,
             orbital_store_all: false,
             recall_context_turns: 2,
             recall_kv_cache_cap: 64,
