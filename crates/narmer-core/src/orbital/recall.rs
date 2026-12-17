@@ -1043,7 +1043,7 @@ pub fn pack_reranked_jobs(
             }
             let job_tokens = job_est_tokens(&job.statement);
             if est_tokens + job_tokens > cfg.recalled_cap && !selected.is_empty() {
-                continue;
+                break;
             }
             est_tokens += job_tokens;
             selected.push(job);
@@ -1086,10 +1086,6 @@ pub fn pack_reranked_jobs(
                 if used[idx] {
                     continue;
                 }
-                let jt = job_est_tokens(&job.statement);
-                if est_tokens + jt > cfg.recalled_cap {
-                    continue;
-                }
                 let rel = (job.score / top_score).clamp(0.0, 1.0);
                 let max_sim = if let Some(cand_emb) = store.embedding(job.record_id) {
                     let (hc, dc) = emb_stats(cand_emb);
@@ -1123,6 +1119,12 @@ pub fn pack_reranked_jobs(
             let Some(pick) = best_idx else {
                 break;
             };
+            // Stop cleanly once the next highest-MMR candidate exceeds the remaining budget,
+            // rather than scanning down the tail for an artificially short outlier chunk.
+            let pick_tokens = job_est_tokens(&ranked[pick].statement);
+            if est_tokens + pick_tokens > cfg.recalled_cap {
+                break;
+            }
             // On large recall budgets, stop adding low-marginal-utility tail distractors once
             // at least 6 passages and 1,536 tokens are packed; short budgets (e.g. NoLiMa) are untouched.
             if cfg.recall_mmr_min_gain > 0.0
@@ -1134,7 +1136,7 @@ pub fn pack_reranked_jobs(
                 break;
             }
             used[pick] = true;
-            est_tokens += job_est_tokens(&ranked[pick].statement);
+            est_tokens += pick_tokens;
             if let Some(emb) = store.embedding(ranked[pick].record_id) {
                 let (h, d) = emb_stats(emb);
                 selected_embs.push((ranked[pick].record_id, emb, h, d));
@@ -1782,5 +1784,65 @@ mod tests {
         };
         let short_picked = pack_reranked_jobs(&store, short_jobs, true, &short_cfg);
         assert_eq!(short_picked.len(), 10);
+    }
+
+    #[test]
+    fn pack_reranked_jobs_stops_without_length_bias() {
+        let mut store = OrbitalStore::new(1024 * 1024, 0, None).unwrap();
+        let body = "word ".repeat(60); // ~300 chars -> ~116 est tokens
+        let mut jobs = Vec::new();
+        for i in 0..4u64 {
+            let mut emb = vec![0.0_f32; 4];
+            emb[i as usize] = 1.0;
+            // Rank #3 (last) is tiny (~20 tokens) and much lower scored than rank #2 (~116 tokens).
+            let stmt = if i == 3 {
+                "tiny tail outlier".to_string()
+            } else {
+                format!("chunk {i} {body}")
+            };
+            let id = store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &[format!("k{i}")],
+                Vec::new(),
+                None,
+                i * 100,
+                1,
+                i as i32,
+                false,
+                Some(&emb),
+            );
+            jobs.push(RehydrateJob {
+                record_id: id,
+                prev_span: String::new(),
+                statement: stmt,
+                true_pos: i * 100,
+                timestamp_day: i as i32,
+                role: RecordRole::User,
+                score: 10.0 - 2.0 * i as f32,
+                is_retired: false,
+            });
+        }
+
+        // Budget fits 2 normal chunks (~232 tokens) with ~48 tokens leftover — enough for the
+        // tiny rank-#3 outlier, which must NOT jump ahead of the higher-ranked rank-#2 chunk.
+        let cfg = NarmerConfig {
+            recalled_cap: 280,
+            recall_max_records: 4,
+            recall_mmr_lambda: 0.78,
+            recall_mmr_min_gain: 0.0,
+            ..NarmerConfig::default()
+        };
+        let picked_mmr = pack_reranked_jobs(&store, jobs.clone(), true, &cfg);
+        assert_eq!(picked_mmr.len(), 2);
+        assert!(picked_mmr.iter().all(|j| j.statement != "tiny tail outlier"));
+
+        let picked_plain = pack_reranked_jobs(&store, jobs, false, &cfg);
+        assert_eq!(picked_plain.len(), 2);
+        assert!(picked_plain.iter().all(|j| j.statement != "tiny tail outlier"));
     }
 }
