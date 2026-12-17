@@ -7,7 +7,16 @@ use std::io;
 use crate::codebook::dot_slice;
 use crate::config::NarmerConfig;
 use crate::orbital::gate::{extract_content_words, is_followup_only};
-use crate::orbital::store::{OrbitalStore, RecordRole, normalize_l2_vec, score_slab_parallel};
+use crate::orbital::store::{
+    OrbitalStore, RecordMeta, RecordRole, normalize_l2_vec, score_slab_parallel,
+};
+
+#[inline]
+fn is_recall_eligible(meta: &RecordMeta, window_floor: u64) -> bool {
+    meta.true_pos < window_floor
+        || meta.is_summary
+        || (meta.role.is_system_overflow() && window_floor == 0)
+}
 
 /// Device- or host-resident dense similarity scorer (`Q @ D^T`) for orbital recall.
 ///
@@ -53,7 +62,11 @@ impl RehydrateJob {
         out.push_str("] ");
         let prev = self.prev_span.trim();
         let stmt = self.statement.trim();
-        if !prev.is_empty() && prev != stmt && !stmt.contains(prev) {
+        if self.role != RecordRole::ToolSchema
+            && !prev.is_empty()
+            && prev != stmt
+            && !stmt.contains(prev)
+        {
             out.push_str(prev);
             out.push(' ');
         }
@@ -303,7 +316,7 @@ fn score_stage1a_lexical(
             let Some(meta) = store.meta(rec_id) else {
                 continue;
             };
-            if meta.true_pos >= window_floor && !meta.is_summary {
+            if !is_recall_eligible(meta, window_floor) {
                 continue;
             }
             let tf_f = f32::from(tf);
@@ -334,7 +347,7 @@ fn score_stage1a_lexical(
                 let Some(meta) = store.meta(rec_id) else {
                     continue;
                 };
-                if meta.true_pos >= window_floor && !meta.is_summary {
+                if !is_recall_eligible(meta, window_floor) {
                     continue;
                 }
                 let tf_f = f32::from(tf);
@@ -411,7 +424,7 @@ fn score_stage1b_dense(
                 let inv_q_denom = 1.0 / (1.0 - hub_beta * h_q * h_q).max(1e-4).sqrt();
                 let beta_hq = hub_beta * h_q;
                 for meta in metas {
-                    if meta.true_pos >= window_floor && !meta.is_summary {
+                    if !is_recall_eligible(meta, window_floor) {
                         continue;
                     }
                     let slot = emb_slot[meta.id as usize];
@@ -432,7 +445,7 @@ fn score_stage1b_dense(
                 }
             } else {
                 for meta in metas {
-                    if meta.true_pos >= window_floor && !meta.is_summary {
+                    if !is_recall_eligible(meta, window_floor) {
                         continue;
                     }
                     let slot = emb_slot[meta.id as usize];
@@ -501,7 +514,7 @@ fn score_stage1b_dense(
         let mut ranked_raw: Vec<(u64, f32)> = Vec::new();
         let mut ranked_ctr: Vec<(u64, f32)> = Vec::new();
         for meta in store.metas() {
-            if meta.true_pos >= window_floor && !meta.is_summary {
+            if !is_recall_eligible(meta, window_floor) {
                 continue;
             }
             let Some(rec_emb) = store.embedding(meta.id) else {
@@ -655,7 +668,7 @@ fn expand_stage2_graph(
             for linked_opt in [meta.supersedes, meta.superseded_by] {
                 if let Some(linked_id) = linked_opt
                     && let Some(lm) = store.meta(linked_id)
-                    && (lm.true_pos < window_floor || lm.is_summary)
+                    && is_recall_eligible(lm, window_floor)
                 {
                     let boost = seed_score * 0.85 * decay;
                     let entry = scores.entry(linked_id).or_insert(0.0);
@@ -678,7 +691,7 @@ fn expand_stage2_graph(
                         let Some(nm) = store.meta(nbr_id) else {
                             continue;
                         };
-                        if nm.true_pos >= window_floor && !nm.is_summary {
+                        if !is_recall_eligible(nm, window_floor) {
                             continue;
                         }
                         if nm.superseded_by.is_some() {
@@ -730,7 +743,7 @@ fn expand_stage2_graph(
                 continue;
             }
             if let Some(nm) = store.meta(nbr_id)
-                && (nm.true_pos < window_floor || nm.is_summary)
+                && is_recall_eligible(nm, window_floor)
                 && (nm.timestamp_day - seed_day).abs() == 1
                 && nm.turn_id == seed_turn
             {

@@ -55,6 +55,8 @@ typedef enum NmRecordRole {
     NM_ROLE_ASSISTANT = 1,
     NM_ROLE_TOOL = 2,
     NM_ROLE_DOCUMENT = 3,
+    NM_ROLE_SYSTEM = 4,
+    NM_ROLE_TOOL_SCHEMA = 5,
 } NmRecordRole;
 
 typedef struct NmSession NmSession;
@@ -285,6 +287,31 @@ NmStatus nm_session_commit_summary(
     const float* embedding,
     size_t embedding_dim,
     uint64_t* out_record_id
+);
+
+NmStatus nm_session_commit_tool_schema(
+    NmSession* session,
+    const char* name_utf8,
+    const char* schema_json_utf8,
+    uint64_t true_pos,
+    const float* embedding,
+    size_t embedding_dim,
+    uint64_t* out_record_id
+);
+
+NmStatus nm_session_commit_system_overflow(
+    NmSession* session,
+    const char* overflow_utf8,
+    uint64_t overflow_start_true_pos,
+    size_t* out_stored
+);
+
+NmStatus nm_session_tool_directory(
+    const NmSession* session,
+    size_t max_chars,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len
 );
 
 NmStatus nm_session_materialize_head(
