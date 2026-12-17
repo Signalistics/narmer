@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.1] - 2026-12-17
+
+### Added
+- `narmer-core`, `narmer-ffi`: Added `RecordRole::System = 4` and `RecordRole::ToolSchema = 5` (`NM_ROLE_SYSTEM = 4`, `NM_ROLE_TOOL_SCHEMA = 5` in `include/narmer.h`) for attributing spilled system instructions and tool definitions separately from conversational turns.
+- `narmer-core`, `narmer-ffi`: Added zero-dependency `orbital/system.rs` (`parse_system_overflow`, `format_tool_directory`, `extract_identifier_subtokens`) plus `NarmerSession::commit_tool_schema`, `commit_system_overflow`, `commit_system_overflow_with_embedder`, and `tool_directory` (with `nm_commit_tool_schema`, `nm_commit_system_overflow`, and `nm_tool_directory` in C99 FFI) to extract atomic `<tools>` JSON/JSONL/array/standalone-JSON schemas and markdown sections from large system prompts (`12K–25K+` tokens) into Tier-2 orbital storage, retaining a compact always-resident `[Tool Directory]` summary and restoring directory metadata across `NMS1` checkpoints.
+
+### Fixed
+- `narmer-core`: Made `RecordRole::System` and `RecordRole::ToolSchema` records eligible for cold Turn-1 orbital recall (`is_recall_eligible`) even when `true_len <= live_recent_span`, resolving Issue `#3` where overflowing system prompts and `<tools>` schemas were evicted into lossy gist without Tier-2 recall. On live Autarch R9700 GPU verification (`Swift-Qwen4-35B-A3B`, `~16.5K`-token system + 12 tools, `frame_ctx = 1536`, `39–40` compactions), exact tool-name and schema-key recall rose from `1/6` (`16.7%`) to `6/6` (`100.0%`) in `88–183 ms` Turn-1 rehydration (`75.5 tok/s`).
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
