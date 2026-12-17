@@ -375,7 +375,7 @@ fn detect_json_meta_breadcrumb(text: &str) -> Option<String> {
 }
 
 fn update_json_section_key(line: &str, active_key: &mut Option<String>) {
-    // Track top-level keys (`  "round_records": [`) or entity ids (`    "id": "player_0"`).
+    // Track top-level collection keys (`  "records": [`) or entity ids (`    "id": "svc_0"`).
     let indent = line.bytes().take_while(|&b| b == b' ').count();
     let trimmed = line.trim().trim_end_matches(',');
     if indent <= 2
@@ -388,7 +388,9 @@ fn update_json_section_key(line: &str, active_key: &mut Option<String>) {
         }
     } else if let Some((k, v)) = trimmed.split_once(':') {
         let k = k.trim().trim_matches('"');
-        if (k == "id" || k == "name" || k == "player_id") && v.trim().starts_with('"') {
+        if matches!(k, "id" | "name" | "entity_id" | "agent_id" | "user_id")
+            && v.trim().starts_with('"')
+        {
             let id_val = v.trim().trim_matches('"');
             if !id_val.is_empty() && id_val.len() <= 40 {
                 *active_key = Some(id_val.to_string());
@@ -862,8 +864,8 @@ fn profile_structured_json(text: &str) -> Option<String> {
             break;
         }
 
-        // Track entity identifier (`"id": "player_0"` / `"name": "..."`).
-        if matches!(key, "id" | "name" | "player_id" | "agent_id") && bytes[i] == b'"' {
+        // Track entity identifier (`"id": "svc_0"` / `"name": "..."`).
+        if matches!(key, "id" | "name" | "entity_id" | "agent_id" | "user_id") && bytes[i] == b'"' {
             let v_start = i + 1;
             let mut k = v_start;
             while k < len && bytes[k] != b'"' {
@@ -876,16 +878,24 @@ fn profile_structured_json(text: &str) -> Option<String> {
             continue;
         }
 
-        // Reset entity scope when entering a new top-level array like `"round_records": [`
-        if key == "round_records" && bytes[i] == b'[' {
-            current_entity = None;
-            continue;
+        // Reset entity scope when entering any array of objects (`"records": [ { ...`).
+        if bytes[i] == b'[' {
+            let mut look = i + 1;
+            while look < len && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < len && bytes[look] == b'{' {
+                current_entity = None;
+                continue;
+            }
         }
 
-        // Count repeated round-level categorical outcome fields (e.g. `"winner": "player_4"` or
-        // `"winner": 4`) across rounds.
+        // Count repeated record-level categorical status/outcome fields across records.
         if current_entity.is_none()
-            && matches!(key, "winner" | "winners" | "status" | "outcome" | "result")
+            && matches!(
+                key,
+                "status" | "state" | "outcome" | "result" | "category" | "label" | "level" | "winner"
+            )
             && bytes[i] != b'['
             && bytes[i] != b'{'
         {
@@ -946,9 +956,9 @@ fn profile_structured_json(text: &str) -> Option<String> {
             if !nested && k < len && k > arr_start && k - arr_start <= 4096 {
                 let inner = &text[arr_start..k];
                 let items: Vec<&str> = inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-                // Single-element or small outcome list (e.g. `"winner": [4]` or `"winner": ["player_4"]`).
+                // Single-element or small categorical outcome list (e.g. `"result": ["ok"]`).
                 if current_entity.is_none()
-                    && matches!(key, "winner" | "winners")
+                    && matches!(key, "status" | "outcome" | "result" | "winner" | "winners")
                     && !items.is_empty()
                     && items.len() <= 16
                 {
@@ -1105,7 +1115,7 @@ fn profile_structured_json(text: &str) -> Option<String> {
         ));
         for (idx, sum, cnt) in &ranked {
             out.push_str(&format!(
-                "  * index_{idx} (player_{idx}): sum={sum:.2} (mean={:.2})\n",
+                "  * index_{idx}: sum={sum:.2} (mean={:.2})\n",
                 sum / (*cnt).max(1) as f64
             ));
         }
@@ -1119,10 +1129,10 @@ fn profile_structured_json(text: &str) -> Option<String> {
         if occ < 3 || slots.len() < 2 || out.len() >= 2800 {
             continue;
         }
-        out.push_str(&format!("Round-level `{metric}` choice counts ({occ} rounds):\n"));
+        out.push_str(&format!("Series `{metric}` choice counts ({occ} records):\n"));
         for (idx, counts) in slots.iter().enumerate() {
             let desc: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            out.push_str(&format!("  * index_{idx} (player_{idx}): {}\n", desc.join(", ")));
+            out.push_str(&format!("  * index_{idx}: {}\n", desc.join(", ")));
         }
     }
 

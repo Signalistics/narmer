@@ -900,19 +900,15 @@ fn select_candidates_inner(
         || lower_q.contains("last year")
         || lower_q.contains("used to");
     let asks_aggregation = lower_q.contains("most frequent")
-        || lower_q.contains("common word")
-        || lower_q.contains("frequent word")
-        || lower_q.contains("most ")
-        || lower_q.contains("least ")
         || lower_q.contains("highest")
         || lower_q.contains("lowest")
         || lower_q.contains("average")
+        || lower_q.contains("mean ")
         || lower_q.contains("total")
         || lower_q.contains("how many")
-        || lower_q.contains("predict")
-        || lower_q.contains("correlat")
         || lower_q.contains("overall")
-        || lower_q.contains("table ")
+        || lower_q.contains("breakdown")
+        || lower_q.contains("distribution")
         || lower_q.contains("summary");
 
     let window_floor = true_len.saturating_sub(live_recent_span);
