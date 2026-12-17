@@ -900,6 +900,8 @@ fn select_candidates_inner(
         || lower_q.contains("last year")
         || lower_q.contains("used to");
     let asks_aggregation = lower_q.contains("most frequent")
+        || lower_q.contains("most ")
+        || lower_q.contains("least ")
         || lower_q.contains("highest")
         || lower_q.contains("lowest")
         || lower_q.contains("average")

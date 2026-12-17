@@ -388,9 +388,7 @@ fn update_json_section_key(line: &str, active_key: &mut Option<String>) {
         }
     } else if let Some((k, v)) = trimmed.split_once(':') {
         let k = k.trim().trim_matches('"');
-        if matches!(k, "id" | "name" | "entity_id" | "agent_id" | "user_id")
-            && v.trim().starts_with('"')
-        {
+        if (matches!(k, "id" | "name") || k.ends_with("_id")) && v.trim().starts_with('"') {
             let id_val = v.trim().trim_matches('"');
             if !id_val.is_empty() && id_val.len() <= 40 {
                 *active_key = Some(id_val.to_string());
@@ -828,8 +826,19 @@ fn profile_structured_json(text: &str) -> Option<String> {
     let mut round_scalar_counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
 
     let mut i = 0usize;
+    let mut brace_depth = 0usize;
     while i < len {
         // Find next quoted JSON key `"..."` followed by optional whitespace and `:`.
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
         if bytes[i] != b'"' {
             i += 1;
             continue;
@@ -864,8 +873,8 @@ fn profile_structured_json(text: &str) -> Option<String> {
             break;
         }
 
-        // Track entity identifier (`"id": "svc_0"` / `"name": "..."`).
-        if matches!(key, "id" | "name" | "entity_id" | "agent_id" | "user_id") && bytes[i] == b'"' {
+        // Track entity identifier (`"id": "svc_0"`, `"name": "..."`, or any `"*_id": "..."`).
+        if (matches!(key, "id" | "name") || key.ends_with("_id")) && bytes[i] == b'"' {
             let v_start = i + 1;
             let mut k = v_start;
             while k < len && bytes[k] != b'"' {
@@ -878,8 +887,8 @@ fn profile_structured_json(text: &str) -> Option<String> {
             continue;
         }
 
-        // Reset entity scope when entering any array of objects (`"records": [ { ...`).
-        if bytes[i] == b'[' {
+        // Reset entity scope when entering a top-level array of objects (`"records": [ { ...`).
+        if brace_depth <= 1 && bytes[i] == b'[' {
             let mut look = i + 1;
             while look < len && bytes[look].is_ascii_whitespace() {
                 look += 1;
