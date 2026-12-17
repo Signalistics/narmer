@@ -67,6 +67,10 @@ pub enum RecordRole {
     Tool = 2,
     /// Pre-chunked document passage or document summary.
     Document = 3,
+    /// System/developer instruction section that overflowed `anchor_cap`.
+    System = 4,
+    /// Declared tool/function JSON schema that overflowed `anchor_cap`.
+    ToolSchema = 5,
 }
 
 impl RecordRole {
@@ -76,6 +80,8 @@ impl RecordRole {
             1 => Some(Self::Assistant),
             2 => Some(Self::Tool),
             3 => Some(Self::Document),
+            4 => Some(Self::System),
+            5 => Some(Self::ToolSchema),
             _ => None,
         }
     }
@@ -86,7 +92,15 @@ impl RecordRole {
             Self::Assistant => "Assistant",
             Self::Tool => "Tool",
             Self::Document => "Document",
+            Self::System => "System",
+            Self::ToolSchema => "ToolSchema",
         }
+    }
+
+    /// Returns `true` for spilled system/developer instructions and tool declarations that
+    /// overflowed `[anchor]` and must be eligible for cold Turn-1 orbital recall.
+    pub const fn is_system_overflow(self) -> bool {
+        matches!(self, Self::System | Self::ToolSchema)
     }
 }
 

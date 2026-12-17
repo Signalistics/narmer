@@ -11,10 +11,11 @@ use crate::checkpoint::{load_session_checkpoint, save_session_checkpoint};
 use crate::config::{ConfigError, NarmerConfig, ResidencyTier};
 use crate::field::{MaterializedFrame, SemanticField};
 use crate::orbital::{
-    DenseScorer, FrequencySketch, OrbitalStore, RecordPayload, RecordRole, RehydrateJob,
-    extract_content_words, fuse_rerank_scores, is_followup_only, needs_context_enrichment,
-    pack_reranked_jobs, passes_write_gate, select_candidates_with_context, split_long_document,
-    split_statements,
+    DEFAULT_SYSTEM_SECTION_CHARS, DenseScorer, FrequencySketch, OrbitalStore, ParsedToolSchema,
+    RecordPayload, RecordRole, RehydrateJob, extract_content_words, extract_tool_content_words,
+    format_tool_directory, fuse_rerank_scores, is_followup_only, needs_context_enrichment,
+    pack_reranked_jobs, parse_system_overflow, passes_write_gate, select_candidates_with_context,
+    split_long_document, split_statements,
 };
 
 /// One rehydrated KV token returned by the engine's scratch-context forward pass.
@@ -81,6 +82,8 @@ pub struct NarmerSession {
     /// Bounded LRU cache of rehydrated KV slices keyed by `record_id`: `(last_used_turn, tokens)`.
     rehydrate_cache: HashMap<u64, (u64, Vec<RehydratedToken>)>,
     rehydrate_cache_hits: u64,
+    /// Compact always-resident list of declared tool schemas indexed into Tier 2.
+    tool_directory_entries: Vec<ParsedToolSchema>,
 }
 
 fn derive_gist_spill_path(spill_path: &Path) -> PathBuf {
@@ -134,6 +137,7 @@ impl NarmerSession {
             recent_query_terms: VecDeque::new(),
             rehydrate_cache: HashMap::new(),
             rehydrate_cache_hits: 0,
+            tool_directory_entries: Vec::new(),
         })
     }
 
@@ -760,7 +764,15 @@ impl NarmerSession {
         timestamp_day: i32,
         embedding: Option<&[f32]>,
     ) -> io::Result<Option<u64>> {
-        self.commit_record_inner(text, prev_span, true_pos, timestamp_day, false, embedding)
+        self.commit_record_inner(
+            text,
+            prev_span,
+            true_pos,
+            timestamp_day,
+            RecordRole::Document,
+            false,
+            embedding,
+        )
     }
 
     /// Indexes a whole-document summary or structured-data profile record (`is_summary = true`)
@@ -773,15 +785,192 @@ impl NarmerSession {
         timestamp_day: i32,
         embedding: Option<&[f32]>,
     ) -> io::Result<Option<u64>> {
-        self.commit_record_inner(text, "", true_pos, timestamp_day, true, embedding)
+        self.commit_record_inner(
+            text,
+            "",
+            true_pos,
+            timestamp_day,
+            RecordRole::Document,
+            true,
+            embedding,
+        )
     }
 
+    /// Indexes one atomic tool/function JSON declaration (`RecordRole::ToolSchema`) directly into
+    /// Tier 2 orbital memory (bypassing NLL surprisal gating and sentence splitting) so declared
+    /// tools that overflow `anchor_cap` remain verbatim-recallable starting on Turn 1.
+    pub fn commit_tool_schema(
+        &mut self,
+        name: &str,
+        schema_json: &str,
+        true_pos: u64,
+        embedding: Option<&[f32]>,
+    ) -> io::Result<Option<u64>> {
+        let cfg = self.field.config().clone();
+        if !cfg.mode.uses_orbital() {
+            return Ok(None);
+        }
+        let trimmed = schema_json.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let parsed = crate::orbital::system::parse_tool_json_object(trimmed);
+        let eff_name = if !name.trim().is_empty() {
+            name.trim().to_string()
+        } else {
+            parsed
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "tool".to_string())
+        };
+        let description = parsed.map(|p| p.description).unwrap_or_default();
+        let content_words = extract_tool_content_words(&eff_name, trimmed);
+        let mut entities = vec![eff_name.to_ascii_lowercase()];
+        let (extra_ents, _, _) = crate::orbital::gate::extract_entities_and_cues(trimmed);
+        for e in extra_ents {
+            if !entities.contains(&e) {
+                entities.push(e);
+            }
+        }
+        let key_sig = self.field.pooled_signature(32);
+        let payload = RecordPayload {
+            statement: trimmed.to_string(),
+            turn_text: String::new(),
+            prev_span: format!("Tool: {eff_name}"),
+            key_sig,
+        };
+        let id = self.orbital.insert_with_role_and_embedding(
+            payload,
+            &content_words,
+            entities,
+            None,
+            true_pos,
+            self.turn_id,
+            0,
+            RecordRole::ToolSchema,
+            false,
+            embedding,
+        );
+        if let (Some(scorer), Some(norm_emb)) =
+            (self.dense_scorer.as_mut(), self.orbital.embedding(id))
+        {
+            scorer.set_doc(id as usize, norm_emb)?;
+        }
+        if !self
+            .tool_directory_entries
+            .iter()
+            .any(|t| t.name == eff_name)
+        {
+            self.tool_directory_entries.push(ParsedToolSchema {
+                name: eff_name,
+                description,
+                raw_schema: trimmed.to_string(),
+            });
+        }
+        self.orbital.enforce_ram_budget()?;
+        Ok(Some(id))
+    }
+
+    /// Segments a spilled system/developer preamble (including `<tools>...</tools>` JSON schemas
+    /// and markdown instruction sections that overflowed `anchor_cap`) and commits every tool
+    /// schema (`RecordRole::ToolSchema`) and instruction section (`RecordRole::System`) to Tier 2.
+    pub fn commit_system_overflow(
+        &mut self,
+        overflow_text: &str,
+        overflow_start_true_pos: u64,
+    ) -> io::Result<usize> {
+        self.commit_system_overflow_with_embedder(overflow_text, overflow_start_true_pos, |_| {
+            Ok(Vec::new())
+        })
+    }
+
+    /// Hybrid variant of [`Self::commit_system_overflow`] that calls `embed_batch` once for all
+    /// extracted tool schemas and system sections so dense semantic recall works on cold Turn 1.
+    pub fn commit_system_overflow_with_embedder<F>(
+        &mut self,
+        overflow_text: &str,
+        overflow_start_true_pos: u64,
+        mut embed_batch: F,
+    ) -> io::Result<usize>
+    where
+        F: FnMut(&[&str]) -> io::Result<Vec<Vec<f32>>>,
+    {
+        let cfg = self.field.config().clone();
+        if !cfg.mode.uses_orbital() {
+            return Ok(0);
+        }
+        let split = parse_system_overflow(overflow_text, DEFAULT_SYSTEM_SECTION_CHARS);
+        let total_items = split.tool_schemas.len() + split.system_sections.len();
+        if total_items == 0 {
+            return Ok(0);
+        }
+
+        // Embed tool schemas (as clean `name: description\nschema` strings) + system sections in one batch.
+        let mut embed_inputs: Vec<String> = Vec::with_capacity(total_items);
+        for t in &split.tool_schemas {
+            if t.description.is_empty() {
+                embed_inputs.push(format!("{}\n{}", t.name, t.raw_schema));
+            } else {
+                embed_inputs.push(format!("{}: {}\n{}", t.name, t.description, t.raw_schema));
+            }
+        }
+        for s in &split.system_sections {
+            embed_inputs.push(s.clone());
+        }
+        let refs: Vec<&str> = embed_inputs.iter().map(String::as_str).collect();
+        let embeddings = embed_batch(&refs)?;
+
+        let mut stored = 0usize;
+        let mut pos_cursor = overflow_start_true_pos;
+        for (idx, tool) in split.tool_schemas.into_iter().enumerate() {
+            let emb = embeddings.get(idx).map(Vec::as_slice);
+            let approx_toks = (tool.raw_schema.len() / 4).max(1) as u64;
+            if self
+                .commit_tool_schema(&tool.name, &tool.raw_schema, pos_cursor, emb)?
+                .is_some()
+            {
+                stored += 1;
+            }
+            pos_cursor = pos_cursor.saturating_add(approx_toks);
+        }
+
+        let sec_offset = embed_inputs.len() - split.system_sections.len();
+        for (idx, sec) in split.system_sections.into_iter().enumerate() {
+            let emb = embeddings.get(sec_offset + idx).map(Vec::as_slice);
+            let approx_toks = (sec.len() / 4).max(1) as u64;
+            if self
+                .commit_record_inner(
+                    &sec,
+                    "",
+                    pos_cursor,
+                    0,
+                    RecordRole::System,
+                    false,
+                    emb,
+                )?
+                .is_some()
+            {
+                stored += 1;
+            }
+            pos_cursor = pos_cursor.saturating_add(approx_toks);
+        }
+        Ok(stored)
+    }
+
+    /// Returns a compact one-line-per-tool directory for all declared `ToolSchema` records
+    /// indexed into this session, suitable for pinning inside `[anchor]`.
+    pub fn tool_directory(&self, max_chars: usize) -> String {
+        format_tool_directory(&self.tool_directory_entries, max_chars)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn commit_record_inner(
         &mut self,
         text: &str,
         prev_span: &str,
         true_pos: u64,
         timestamp_day: i32,
+        role: RecordRole,
         is_summary: bool,
         embedding: Option<&[f32]>,
     ) -> io::Result<Option<u64>> {
@@ -810,7 +999,7 @@ impl NarmerSession {
             true_pos,
             self.turn_id,
             timestamp_day,
-            RecordRole::Document,
+            role,
             is_summary,
             embedding,
         );
@@ -849,6 +1038,22 @@ impl NarmerSession {
         session.turn_id = meta.turn_id;
         session.rehydrate_cache_hits = meta.rehydrate_cache_hits;
         session.recent_query_terms = meta.recent_query_terms;
+        let tool_ids: Vec<u64> = session
+            .orbital
+            .metas()
+            .iter()
+            .filter(|m| m.role == RecordRole::ToolSchema)
+            .map(|m| m.id)
+            .collect();
+        for id in tool_ids {
+            if session.orbital.ensure_loaded(id, session.turn_id).is_ok()
+                && let Some(rec) = session.orbital.get_loaded(id)
+                && let Some(parsed) =
+                    crate::orbital::system::parse_tool_json_object(&rec.payload.statement)
+            {
+                session.tool_directory_entries.push(parsed);
+            }
+        }
         Ok(session)
     }
 
@@ -902,3 +1107,96 @@ impl std::fmt::Display for SessionInitError {
 }
 
 impl std::error::Error for SessionInitError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{NarmerConfig, OperatingMode, ResidencyTier};
+
+    #[test]
+    fn system_and_tool_schema_overflow_recalls_verbatim_on_cold_turn_1() {
+        let cfg = NarmerConfig {
+            mode: OperatingMode::FieldAndOrbital,
+            num_global_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 16,
+            rotary_dim: 8,
+            anchor_cap: 128,
+            gist_cap: 64,
+            recalled_cap: 512,
+            bridge_cap: 96,
+            window_cap: 384,
+            frame_span: 1536,
+            orbital_residency: ResidencyTier::Sysmem,
+            ..NarmerConfig::default()
+        };
+        let mut session = NarmerSession::new(cfg.clone(), None).expect("session init");
+
+        let overflow = r#"# Workspace Rules
+Never emit localhost links when serving LAN users. Use https://autarch.local.
+
+<tools>
+{"type":"function","function":{"name":"bash","description":"Execute a shell command in the workspace.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}}}
+{"type":"function","function":{"name":"comfyui_generate","description":"Generate images via local ComfyUI workflow pipelines.","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"seed":{"type":"integer"}},"required":["prompt"]}}}
+{"type":"function","function":{"name":"sql_query","description":"Run read-only SQL queries against analytics tables.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}
+</tools>
+
+# Deployment Guidelines
+Always verify unit tests and clippy before tagging a release.
+"#;
+
+        let stored = session
+            .commit_system_overflow(overflow, 128)
+            .expect("commit_system_overflow");
+        assert!(stored >= 5, "expected 3 tools + >=2 system sections, got {stored}");
+
+        // Compact tool directory stays tiny for anchor pinning.
+        let dir = session.tool_directory(512);
+        assert!(dir.contains("- bash:"));
+        assert!(dir.contains("- comfyui_generate:"));
+        assert!(dir.contains("- sql_query:"));
+
+        // Case A: Cold Turn-1 after 16,089-token prefill spilled past anchor_cap.
+        session.set_true_len(16_089);
+        let prep = session
+            .begin_user_turn("Please generate a cyberpunk cat picture using ComfyUI.", None)
+            .expect("turn 1 recall");
+        assert!(
+            !prep.recalled_jobs.is_empty(),
+            "expected non-empty Turn-1 tool recall"
+        );
+        assert!(
+            prep.recalled_jobs
+                .iter()
+                .any(|j| j.role == RecordRole::ToolSchema && j.statement.contains("\"comfyui_generate\"")),
+            "expected exact comfyui_generate JSON schema in Turn-1 recall: {:?}",
+            prep.recalled_jobs
+        );
+
+        // Case B: Cold Turn-1 even if caller did not advance true_len yet (window_floor == 0).
+        let mut session_cold = NarmerSession::new(cfg.clone(), None).expect("cold session");
+        session_cold
+            .commit_system_overflow(overflow, 128)
+            .expect("commit_system_overflow cold");
+        let prep_cold = session_cold
+            .begin_user_turn("Run a shell command with bash to check disk space.", None)
+            .expect("cold turn 1 recall");
+        assert!(
+            prep_cold
+                .recalled_jobs
+                .iter()
+                .any(|j| j.role == RecordRole::ToolSchema && j.statement.contains("\"bash\"")),
+            "expected bash schema even when true_len == 0: {:?}",
+            prep_cold.recalled_jobs
+        );
+
+        // Case C: Checkpoint save/load preserves tool_directory().
+        let ckpt = std::env::temp_dir().join("narmer_issue3_tool_dir_test.nms1");
+        session.save_checkpoint(&ckpt).expect("save checkpoint");
+        let restored = NarmerSession::load_checkpoint(&ckpt, cfg, None).expect("load checkpoint");
+        let _ = std::fs::remove_file(&ckpt);
+        let restored_dir = restored.tool_directory(512);
+        assert!(restored_dir.contains("- comfyui_generate:"));
+        assert!(restored_dir.contains("- bash:"));
+    }
+}

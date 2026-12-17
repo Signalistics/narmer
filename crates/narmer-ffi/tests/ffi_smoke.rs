@@ -382,3 +382,83 @@ fn c_abi_planar_batch_hybrid_checkpoint_and_document_tools() {
         let _ = std::fs::remove_file(&ckpt);
     }
 }
+
+#[test]
+fn c_abi_system_overflow_and_tool_directory() {
+    let mut cfg = std::mem::MaybeUninit::<NmConfig>::zeroed();
+    let mut cfg = unsafe {
+        assert_eq!(nm_config_default(cfg.as_mut_ptr()), NmStatus::Ok);
+        cfg.assume_init()
+    };
+    cfg.num_global_layers = 1;
+    cfg.num_kv_heads = 1;
+    cfg.head_dim = 16;
+    cfg.rotary_dim = 8;
+    cfg.anchor_cap = 128;
+    cfg.gist_cap = 64;
+    cfg.recalled_cap = 512;
+    cfg.bridge_cap = 96;
+    cfg.window_cap = 384;
+    cfg.frame_span = 1536;
+    cfg.orbital_residency = 1; // sysmem
+
+    unsafe {
+        let mut session: *mut NmSession = ptr::null_mut();
+        assert_eq!(nm_session_create(&cfg, ptr::null(), &mut session), NmStatus::Ok);
+        assert!(!session.is_null());
+
+        let ov = CString::new(
+            "# Rules\nNever emit localhost URLs.\n\n<tools>\n\
+             {\"type\":\"function\",\"function\":{\"name\":\"comfyui_generate\",\"description\":\"Generate images locally.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}}}}}\n\
+             </tools>",
+        )
+        .unwrap();
+        let mut stored = 0usize;
+        assert_eq!(
+            nm_session_commit_system_overflow(session, ov.as_ptr(), 128, &mut stored),
+            NmStatus::Ok
+        );
+        assert!(stored >= 2);
+
+        let tool_name = CString::new("bash").unwrap();
+        let tool_json = CString::new(
+            "{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run shell commands.\",\"parameters\":{\"type\":\"object\"}}}",
+        )
+        .unwrap();
+        let mut rec_id = u64::MAX;
+        assert_eq!(
+            nm_session_commit_tool_schema(
+                session,
+                tool_name.as_ptr(),
+                tool_json.as_ptr(),
+                256,
+                ptr::null(),
+                0,
+                &mut rec_id,
+            ),
+            NmStatus::Ok
+        );
+        assert_ne!(rec_id, u64::MAX);
+
+        let mut dir_buf = vec![0 as c_char; 512];
+        let mut dir_len = 0usize;
+        assert_eq!(
+            nm_session_tool_directory(session, 512, dir_buf.as_mut_ptr(), dir_buf.len(), &mut dir_len),
+            NmStatus::Ok
+        );
+        assert!(dir_len > 0);
+        let dir_str = CStr::from_ptr(dir_buf.as_ptr()).to_str().unwrap();
+        assert!(dir_str.contains("- comfyui_generate:"));
+        assert!(dir_str.contains("- bash:"));
+
+        let q = CString::new("Generate a picture with comfyui").unwrap();
+        let mut prep = NmTurnPrep::default();
+        assert_eq!(
+            nm_session_begin_turn(session, q.as_ptr(), None, ptr::null_mut(), &mut prep),
+            NmStatus::Ok
+        );
+        assert!(prep.recalled_records >= 1);
+
+        nm_session_destroy(session);
+    }
+}

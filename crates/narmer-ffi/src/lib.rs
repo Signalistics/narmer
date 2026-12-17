@@ -878,6 +878,126 @@ pub unsafe extern "C" fn nm_session_commit_summary(
     }
 }
 
+/// Indexes one atomic tool/function JSON declaration (`NM_ROLE_TOOL_SCHEMA`) directly into Tier 2.
+///
+/// # Safety
+/// `session` and `schema_json_utf8` must be valid non-null pointers. `name_utf8` and
+/// `out_record_id` may be null. When `embedding_dim > 0`, `embedding` must point to
+/// `embedding_dim` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_commit_tool_schema(
+    session: *mut NmSession,
+    name_utf8: *const c_char,
+    schema_json_utf8: *const c_char,
+    true_pos: u64,
+    embedding: *const f32,
+    embedding_dim: usize,
+    out_record_id: *mut u64,
+) -> NmStatus {
+    if session.is_null()
+        || schema_json_utf8.is_null()
+        || (embedding_dim > 0 && embedding.is_null())
+    {
+        return NmStatus::ErrNull;
+    }
+    let name = if name_utf8.is_null() {
+        ""
+    } else {
+        match unsafe { CStr::from_ptr(name_utf8) }.to_str() {
+            Ok(t) => t,
+            Err(_) => return NmStatus::ErrUtf8,
+        }
+    };
+    let schema = match unsafe { CStr::from_ptr(schema_json_utf8) }.to_str() {
+        Ok(t) => t,
+        Err(_) => return NmStatus::ErrUtf8,
+    };
+    let emb = if embedding_dim > 0 {
+        Some(unsafe { slice::from_raw_parts(embedding, embedding_dim) })
+    } else {
+        None
+    };
+    let s = unsafe { &mut *session };
+    match s.inner.commit_tool_schema(name, schema, true_pos, emb) {
+        Ok(opt_id) => {
+            if !out_record_id.is_null() {
+                unsafe {
+                    *out_record_id = opt_id.unwrap_or(u64::MAX);
+                }
+            }
+            NmStatus::Ok
+        }
+        Err(_) => NmStatus::ErrIo,
+    }
+}
+
+/// Segments and indexes a spilled system/developer preamble (including `<tools>...</tools>` JSON
+/// schemas and markdown instruction sections past `anchor_cap`) into Tier 2 for cold Turn-1 recall.
+///
+/// # Safety
+/// `session` and `overflow_utf8` must be valid non-null pointers. `out_stored` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_commit_system_overflow(
+    session: *mut NmSession,
+    overflow_utf8: *const c_char,
+    overflow_start_true_pos: u64,
+    out_stored: *mut usize,
+) -> NmStatus {
+    if session.is_null() || overflow_utf8.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let text = match unsafe { CStr::from_ptr(overflow_utf8) }.to_str() {
+        Ok(t) => t,
+        Err(_) => return NmStatus::ErrUtf8,
+    };
+    let s = unsafe { &mut *session };
+    match s.inner.commit_system_overflow(text, overflow_start_true_pos) {
+        Ok(n) => {
+            if !out_stored.is_null() {
+                unsafe {
+                    *out_stored = n;
+                }
+            }
+            NmStatus::Ok
+        }
+        Err(_) => NmStatus::ErrIo,
+    }
+}
+
+/// Copies the compact one-line-per-tool directory into `out_buf` (NUL-terminated) and writes
+/// the byte length (excluding NUL) to `out_len` if non-null.
+///
+/// # Safety
+/// `session` must be valid. If `out_buf` is non-null, it must have capacity for `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_tool_directory(
+    session: *const NmSession,
+    max_chars: usize,
+    out_buf: *mut c_char,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> NmStatus {
+    if session.is_null() {
+        return NmStatus::ErrNull;
+    }
+    let s = unsafe { &*session };
+    let dir = s.inner.tool_directory(max_chars);
+    let bytes = dir.as_bytes();
+    if !out_len.is_null() {
+        unsafe {
+            *out_len = bytes.len();
+        }
+    }
+    if !out_buf.is_null() && out_cap > 0 {
+        let copy_len = bytes.len().min(out_cap - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
+            *out_buf.add(copy_len) = 0;
+        }
+    }
+    NmStatus::Ok
+}
+
 /// Materializes rotated K/V and additive attention biases for `(layer, kv_head)` into caller buffers.
 ///
 /// # Safety
