@@ -49,15 +49,37 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 | **1M** | Full KV (FP8 + DFlash2) | ~20.0 GB | **OOM** | — | — | — | — |
 | **1M** | **narmer (`2,048` ctx + DFlash2)** | **20.2 MB (991.8× smaller)** | **24.29 GiB** | **210.1 s (4,871 tok/s)** | **57.9 ms** | **277.1 tok/s** | **12 / 12** |
 
-### Zero-Keyword & Real-World Document Benchmarks (Hybrid `Qwen3-Embedding-0.6B` + BM25)
+### Real-World Long-Context & Parent-Model Parity Benchmarks (Tessera + Hybrid `Qwen3-Embedding-0.6B` / BM25)
 
-Evaluated end-to-end with unmodified `Swift-Qwen4-35B-A3B` across Tessera (ROCm R9700 `gfx1201` and CUDA GB10 `sm_121`, dense QSA frame override) and Hipfire (ROCm R9700 + DFlash2):
+Evaluated end-to-end with unmodified `Swift-Qwen4-35B-A3B` across AMD Radeon AI PRO R9700 (32 GiB, ROCm `gfx1201`), NVIDIA GB10 (121.7 GiB, CUDA `sm_121`), and NVIDIA RTX PRO 6000 Blackwell (96 GiB, CUDA `sm_120`, dense QSA frame override, `10,240` fixed frame, `31.2 MiB` global KV):
 
-- **NoLiMa `64K` (all 68 official cases, standard + hard, 1-hop + 2-hop, Tessera ROCm R9700):** Full-KV (`65K`) scored **`18/68` (`26.5%`)**; `narmer` `FieldAndOrbital` (`4,096` fixed frame, `20.18 GiB` VRAM) scored **`61/68` (`89.7%`, `+63.2 pp` over Full-KV)** with `64/68` (`94.1%`) retrieval Recall@12 (`308.0 ms` avg rehydrate, `76.4 tok/s`); `StreamingAndOrbital` scored **`60/68` (`88.2%`, `299.2 ms` avg rehydrate)**. On NVIDIA GB10 (`sm_121` CUDA), `FieldAndOrbital` scored **`60/68` (`88.2%`)** and `StreamingAndOrbital` scored **`61/68` (`89.7%`)**.
-- **LongBench v2 `<=64K` (48-item 6-domain stratified slice, Tessera ROCm R9700, `max_new = 2048`):** Full-KV (`73,728` ctx, 1 item skipped) scored **`29/47` (`61.7%`)**; `narmer` `StreamingAndOrbital` with document-centered MMR and `recall_mmr_min_gain = 0.40` (`10,240` fixed frame, `20.45 GiB` VRAM, 0 skipped) scored **`24/48` (`50.0%`)** at `932.5 ms` avg rehydrate and `75.8 tok/s` (outperforming Full-KV on Code Repository Understanding `3/5` vs `2/5` and Single-Document QA `5/10` vs `4/10`).
-- **LongBench v2 `64K–128K` (48-item stratified slice, Tessera ROCm R9700):** `narmer` `FieldAndOrbital` (`10,240` fixed frame, `20.45 GiB`) scored **`21/48` (`43.8%`, `+6.3 pp` over zero-gist `StreamingAndOrbital` `18/48`)**; `StreamingAndOrbital` with `recall_mmr_min_gain = 0.40` scored **`20/48` (`41.7%`)** at `991.9 ms` avg rehydrate. On Sparky GB10 (`24` items), Full-KV (`135K`, 4 skipped) scored **`8/20` (`40.0%`)** vs `narmer` **`9/24` (`37.5%`, 0 skipped)**.
-- **LongBench v2 `128K–256K` (24-item stratified slice, Tessera CUDA GB10):** Full-KV (`266,240` ctx, `25.81 GiB` VRAM, 3 items skipped) scored **`16/21` (`76.2%`, `16/24 = 66.7%` overall)**; `narmer` `FieldAndOrbital` (`10,240` fixed frame, `20.32 GiB` VRAM, 0 skipped) scored **`15/24` (`62.5%`, `+12.5 pp` over zero-gist `StreamingAndOrbital` `12/24 = 50.0%`)**, and text-only `Prompt-RAG` using `narmer`'s orbital recall scored **`16/24` (`66.7%`)** in `2.8 ms` retrieval latency.
-- **NoLiMa `16K` / `64K` (Hipfire ROCm R9700 + DFlash2):** `16K` **`62/68` (`91.2%`, `100%` Recall@12)**; `64K` **`58/68` (`85.3%`, `95.6%` Recall@12)** at flat `25.18 GiB` VRAM (`239.6 tok/s`).
+#### Full 503/503 LongBench v2 & Full-KV Parent Parity
+
+| Context Band / Benchmark | Unmodified Full-KV Parent | **narmer (`v0.5.1` + generic profiler)** | Parity vs. Parent | VRAM (`narmer`) |
+| --- | :---: | :---: | :---: | ---: |
+| **LongBench v2 `<= 64K`** (182 items) | `66.9%` (`119/178` eval) | **`58.2%`** (`106/182`, `0` skip) | `~87%` of parent (`-8.5 pp`) | `20.20 GiB` |
+| **LongBench v2 `64K–128K`** (48-item matched slice) | `54.2%` (`26/48`, `27.01 GiB` RTX PRO 6000) | **`52.1%`** (`25/48`, `0` skip) | **`96.2%` of parent** (`-2.1 pp`) | `20.45 GiB` |
+| **LongBench v2 `128K–256K`** (24-item matched slice) | `58.3%` overall (`14/24`, `3` skip; `66.7%` eval) | **`62.5%`** (`15/24`, `0` skip) | **`+4.2 pp` overall** (`0` skip) | `20.32 GiB` |
+| **LongBench v2 `> 256K` up to `4.52M`** (103 items) | `0%` *(hard `262K` limit / OOM)* | **`55.3%`** (`57/103`; **`63.6%`** past `1M`!) | Full-KV cannot run | `20.45 GiB` |
+| **LongBench v2 Full `503/503`** (`135.1M` tokens total) | *OOM / hard cap past `262K`* | **`54.7%`** (`275/503`, `0` skip, `974 ms` avg reh) | `0` skipped up to `4.52M` toks | `20.45 GiB` |
+| **NoLiMa `64K`** (all 68 cases, length-neutral packing) | `26.5%` (`18/68`, attention diluted) | **`58.8%`** (`40/68`, `cap=1280`, thinking) | **`+32.3 pp` (`2.2×` parent)** | `20.18 GiB` |
+| **NoLiMa `64K` / `128K`** (unconstrained `cap=3584`, no thinking) | `26.5%` (`64K`) / — | **`55.9%`** (`38/68`) / **`33.8%`** (`23/68`) | **`2.1×` parent @ `64K`** | `20.18 GiB` |
+
+- **Tier-1 gist-well scaling:** In controlled A/B ablations on Tessera (matched centered-MMR retrieval and dense QSA), adding Tier-1 gist wells (`FieldAndOrbital`) outperforms zero-gist `StreamingAndOrbital` monotonically past `64K`: **`+10.4 pp`** on `64K–128K` (`52.1%` vs. `41.7%`) and **`+12.5 pp`** on `128K–256K` (`62.5%` vs. `50.0%`), while holding **`63.5%` (`>512K`)**, **`63.6%` (`>1M`)**, and **`57.1%` (`>2M`, passing `4.52M`-token Hard Code Repositories)** at flat `20.45 GiB` VRAM.
+- **System / tool-schema overflow recall (`16.5K` system prompt + 12 tools, `frame_ctx = 1,536`):** **`6/6` (`100%`)** exact tool names and parameter keys on cold Turn-1 rehydration (`88–183 ms`, `75.5 tok/s`).
+
+### NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GiB, CUDA) — Scaling & Multi-Slot DFlash2 (Tessera)
+
+Head-to-head `Qwen4-35B-A3B-exlr8-k4` (`bf16` KV + `DFlash2`) comparing unmodified Full-KV (`--max-model-len 262144`) against `narmer`-style bounded KV (`merge:64,512,512,512`, `--max-model-len 1048576`):
+
+| Context / Concurrency | Full-KV Parent (TTFT · Decode · VRAM) | **Bounded-KV + DFlash2 (TTFT · Decode · VRAM)** |
+| --- | :---: | :---: |
+| **`14K` tokens** (1 slot) | `1.96 s` · `116.4 tok/s` · `26.73 GiB` | `3.08 s` · `112.0 tok/s` · **`20.89 GiB`** |
+| **`112K` tokens** (1 slot) | `10.42 s` · `143.5 tok/s` · `26.84 GiB` | `17.91 s` · `121.2 tok/s` · **`21.01 GiB`** |
+| **`224K` tokens** (1 slot) | `20.85 s` · `134.1 tok/s` · `26.89 GiB` | `35.08 s` · **`132.0 tok/s`** · **`21.07 GiB`** |
+| **`448K` tokens** (1 slot) | *Hard `HTTP 400` wall (`>262K`)* | `70.90 s` (`6,316` prefill) · **`143.1 tok/s`** · **`21.13 GiB`** |
+| **`896K` tokens** (1 slot) | *Hard `HTTP 400` wall (`>262K`)* | `141.65 s` (`6,323` prefill) · **`128.3 tok/s`** · **`21.18 GiB`** |
+| **8 concurrent slots (`8 × 36.6K = 293K` tokens)** | *OOM on 24–32 GiB GPUs* | **`21.88 GiB` peak VRAM** (`170.5 tok/s` un-drafted / `158.6 tok/s` DFlash2 @ 8 slots) |
 
 ### NVIDIA GB10 (`sm_121`, CUDA) & AMD R9700 (`gfx1201`, ROCm) — Tessera `Swift-Qwen4-35B-A3B`
 
@@ -126,7 +148,7 @@ See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the step-by-step recipe to wi
 ### Architecture & Kernel Verification
 
 - **Fixed KV frame layout:** `[anchor][gist][recalled][bridge][window]` per global attention layer, supporting `RotateHalf`, `Interleaved`, and Gemma 4 `ProportionalHalf` RoPE (including partial rotary / `NOPE` dims), online spherical topic codebook, `O(N)` bilinear Gram + incremental row-minimum merge caching, L1-resident SoA well metadata, bounded log-mass attention bias (`min(α · ln(M), mass_bias_max)`), optional BF16 NVMe gist spill (`NMG2`), and full cold session checkpoints (`NMS1`).
-- **Orbital memory:** Statement segmentation with preceding context spans, `RecordRole` (`User`/`Assistant`/`Tool`/`Document`) attribution, cross-turn follow-up enrichment, NLL surprisal gating, automatic update/supersede chain linking, bounded disk-budget eviction, flat contiguous embedding slab with 4-row SIMD scoring, IDF/BM25 + optional multi-query dense RRF + multi-hop entity/variable graph recall, per-record rehydrated KV LRU cache, and Space-Saving frequency sketch.
+- **Orbital memory:** Statement segmentation with preceding context spans, `RecordRole` (`User`/`Assistant`/`Tool`/`Document`/`System`/`ToolSchema`/`Summary`) attribution, atomic `<tools>` overflow chunking with cold Turn-1 recall, generic tabular/JSON structured-document profiling, cross-turn follow-up enrichment, NLL surprisal gating, automatic update/supersede chain linking, bounded disk-budget eviction, flat contiguous embedding slab with 4-row SIMD scoring, IDF/BM25 + optional multi-query dense RRF + document-centered MMR (`β=0.90`, budget-gated marginal utility stopping, length-neutral packing) + multi-hop entity/variable graph recall, per-record rehydrated KV LRU cache, and Space-Saving frequency sketch.
 - **GPU ISA & parity:** Unified `GpuBackend` and backend-agnostic `AnyZeroCopyField` / `ZeroCopyField` adaptor (wrapping `HipZeroCopyField`/`CudaZeroCopyField` over raw `KvCacheView` device pointers in `FP32`/`BF16`/`FP16`, plus `HipFieldCompactor`/`CudaFieldCompactor` and `HipDenseScorer`/`CudaDenseScorer`), fused persistent-workgroup bilinear-Gram compaction, batched multi-head dispatch, and async `*_on_stream` pipelines verified across:
   - **AMD R9700 (`gfx1201`, ROCm):** 9/9 parity tests (`<=2.38e-7` F32 error, IEEE-754 RNE BF16/FP16 parity across interleaved & head-major layouts, Gemma 4 `ProportionalHalf`, `HipDenseScorer`, `HipFieldCompactor`, and `HipZeroCopyField`), `23` kernels, `0` VGPR spills, `0` scratch.
   - **AMD Strix Halo (`gfx1151`, ROCm):** Fused persistent-workgroup + 20-WGP batched dispatch verified.
