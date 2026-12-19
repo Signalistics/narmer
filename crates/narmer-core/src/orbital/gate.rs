@@ -26,15 +26,24 @@ pub struct StatementUnit {
     pub has_factual_cue: bool,
 }
 
-const STOPWORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
-    "did", "do", "does", "for", "from", "had", "has", "have", "he", "her", "here", "him", "his",
-    "how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "more", "my", "no", "not",
-    "now", "of", "on", "one", "or", "our", "out", "she", "so", "some", "than", "that", "the",
-    "their", "them", "then", "there", "these", "they", "this", "to", "too", "up", "us", "very",
-    "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "would",
-    "you", "your",
-];
+#[inline]
+fn is_stopword(s: &str) -> bool {
+    if s.len() > 5 {
+        return false;
+    }
+    matches!(
+        s,
+        "a" | "an" | "and" | "are" | "as" | "at" | "be" | "been" | "being" | "but" | "by"
+            | "can" | "could" | "did" | "do" | "does" | "for" | "from" | "had" | "has"
+            | "have" | "he" | "her" | "here" | "him" | "his" | "how" | "i" | "if" | "in"
+            | "into" | "is" | "it" | "its" | "just" | "me" | "more" | "my" | "no" | "not"
+            | "now" | "of" | "on" | "one" | "or" | "our" | "out" | "she" | "so" | "some"
+            | "than" | "that" | "the" | "their" | "them" | "then" | "there" | "these"
+            | "they" | "this" | "to" | "too" | "up" | "us" | "very" | "was" | "we" | "were"
+            | "what" | "when" | "where" | "which" | "who" | "why" | "will" | "with"
+            | "would" | "you" | "your"
+    )
+}
 
 /// Common abbreviations that end with `.` and should not trigger a sentence break.
 const ABBREVIATIONS: &[&str] = &[
@@ -291,48 +300,103 @@ pub(crate) fn normalize_lexical_text(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-#[inline]
-fn fold_token_lowercase(s: &str) -> String {
-    if s.is_ascii() {
-        s.to_ascii_lowercase()
-    } else {
-        s.to_lowercase()
+/// Streams normalized content words to `f` without per-word heap allocations on the ASCII fast path.
+pub(crate) fn for_each_content_word(text: &str, mut f: impl FnMut(&str)) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut buf = [0u8; 64];
+        let mut long_buf = String::new();
+        while i < len {
+            while i < len
+                && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            let mut s = start;
+            let mut e = i;
+            while s < e && (bytes[s] == b'_' || bytes[s] == b'-') {
+                s += 1;
+            }
+            while e > s && (bytes[e - 1] == b'_' || bytes[e - 1] == b'-') {
+                e -= 1;
+            }
+            let wlen = e - s;
+            if wlen < 2 {
+                continue;
+            }
+            if wlen <= buf.len() {
+                for (k, &b) in bytes[s..e].iter().enumerate() {
+                    buf[k] = b.to_ascii_lowercase();
+                }
+                // SAFETY: all bytes are ASCII lowercase.
+                let word = unsafe { std::str::from_utf8_unchecked(&buf[..wlen]) };
+                if !is_stopword(word) {
+                    f(word);
+                }
+            } else {
+                long_buf.clear();
+                for &b in &bytes[s..e] {
+                    long_buf.push(b.to_ascii_lowercase() as char);
+                }
+                f(long_buf.as_str());
+            }
+        }
+        return;
     }
-}
-
-/// Extracts normalized content words (preserving identifiers, numbers, and hyphen/underscore tokens),
-/// folding PDF ligatures/soft hyphens/Unicode dashes and emitting overlapping character bigrams
-/// for unsegmented CJK (Chinese/Japanese/Korean) runs.
-pub fn extract_content_words(text: &str) -> Vec<String> {
     let norm = normalize_lexical_text(text);
-    let mut out = Vec::new();
+    let mut scratch = String::with_capacity(32);
+    let mut non_cjk = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+    let mut bg = String::with_capacity(8);
     for raw in norm.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
         let trimmed = raw.trim_matches(|c: char| c == '_' || c == '-');
         if trimmed.len() < 2 {
             continue;
         }
         if !trimmed.is_ascii() && trimmed.chars().any(is_cjk_char) {
-            let mut non_cjk = String::new();
-            let mut cjk_run: Vec<char> = Vec::new();
-            let flush_non_cjk = |buf: &mut String, out: &mut Vec<String>| {
-                let t = buf.trim_matches(|c: char| c == '_' || c == '-');
-                if t.len() >= 2 {
-                    let lower = fold_token_lowercase(t);
-                    if STOPWORDS.binary_search(&lower.as_str()).is_err() {
-                        out.push(lower);
+            non_cjk.clear();
+            cjk_run.clear();
+            let emit_non_cjk =
+                |buf: &mut String, scratch: &mut String, cb: &mut dyn FnMut(&str)| {
+                    let t = buf.trim_matches(|c: char| c == '_' || c == '-');
+                    if t.len() >= 2 {
+                        scratch.clear();
+                        if t.is_ascii() {
+                            for b in t.bytes() {
+                                scratch.push(b.to_ascii_lowercase() as char);
+                            }
+                        } else {
+                            for ch in t.chars() {
+                                for lc in ch.to_lowercase() {
+                                    scratch.push(lc);
+                                }
+                            }
+                        }
+                        if !is_stopword(scratch.as_str()) {
+                            cb(scratch.as_str());
+                        }
                     }
-                }
-                buf.clear();
-            };
-            let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+                    buf.clear();
+                };
+            let emit_cjk = |run: &mut Vec<char>, bg: &mut String, cb: &mut dyn FnMut(&str)| {
                 if run.len() == 1 {
-                    out.push(run[0].to_string());
+                    bg.clear();
+                    bg.push(run[0]);
+                    cb(bg.as_str());
                 } else if run.len() >= 2 {
                     for w in run.windows(2) {
-                        let mut bg = String::with_capacity(6);
+                        bg.clear();
                         bg.push(w[0]);
                         bg.push(w[1]);
-                        out.push(bg);
+                        cb(bg.as_str());
                     }
                 }
                 run.clear();
@@ -340,30 +404,49 @@ pub fn extract_content_words(text: &str) -> Vec<String> {
             for ch in trimmed.chars() {
                 if is_cjk_char(ch) {
                     if !non_cjk.is_empty() {
-                        flush_non_cjk(&mut non_cjk, &mut out);
+                        emit_non_cjk(&mut non_cjk, &mut scratch, &mut f);
                     }
                     cjk_run.push(ch);
                 } else {
                     if !cjk_run.is_empty() {
-                        flush_cjk(&mut cjk_run, &mut out);
+                        emit_cjk(&mut cjk_run, &mut bg, &mut f);
                     }
                     non_cjk.push(ch);
                 }
             }
             if !non_cjk.is_empty() {
-                flush_non_cjk(&mut non_cjk, &mut out);
+                emit_non_cjk(&mut non_cjk, &mut scratch, &mut f);
             }
             if !cjk_run.is_empty() {
-                flush_cjk(&mut cjk_run, &mut out);
+                emit_cjk(&mut cjk_run, &mut bg, &mut f);
             }
             continue;
         }
-        let lower = fold_token_lowercase(trimmed);
-        if STOPWORDS.binary_search(&lower.as_str()).is_ok() {
+        scratch.clear();
+        if trimmed.is_ascii() {
+            for b in trimmed.bytes() {
+                scratch.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            for ch in trimmed.chars() {
+                for lc in ch.to_lowercase() {
+                    scratch.push(lc);
+                }
+            }
+        }
+        if is_stopword(scratch.as_str()) {
             continue;
         }
-        out.push(lower);
+        f(scratch.as_str());
     }
+}
+
+/// Extracts normalized content words (preserving identifiers, numbers, and hyphen/underscore tokens),
+/// folding PDF ligatures/soft hyphens/Unicode dashes and emitting overlapping character bigrams
+/// for unsegmented CJK (Chinese/Japanese/Korean) runs.
+pub fn extract_content_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for_each_content_word(text, |w| out.push(w.to_string()));
     out
 }
 
@@ -404,7 +487,7 @@ pub(crate) fn extract_entities_and_cues(stmt: &str) -> (Vec<String>, Option<Stri
 
         if is_entity {
             let norm = clean.trim_start_matches('$').to_ascii_lowercase();
-            if norm.len() >= 2 && STOPWORDS.binary_search(&norm.as_str()).is_err() && seen.insert(norm.clone()) {
+            if norm.len() >= 2 && !is_stopword(&norm) && seen.insert(norm.clone()) {
                 entities.push(norm);
             }
         }

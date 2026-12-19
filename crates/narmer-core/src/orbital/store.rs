@@ -885,6 +885,75 @@ pub(crate) fn score_slab_parallel(q: &[f32], slab: &[f32], dim: usize, out: &mut
     });
 }
 
+/// Fused multi-query SIMD dot-product pass over `slab`, keeping each 4-row document tile hot in
+/// L1 cache across all `queries`. Output layout is row-major `[q_idx * num_slots + slot]`.
+pub(crate) fn score_slab_batch_parallel(
+    queries: &[&[f32]],
+    slab: &[f32],
+    dim: usize,
+    num_slots: usize,
+    out: &mut [f32],
+) {
+    let nq = queries.len();
+    if nq == 0 || num_slots == 0 || dim == 0 {
+        return;
+    }
+    if nq == 1 {
+        score_slab_parallel(queries[0], slab, dim, &mut out[..num_slots]);
+        return;
+    }
+    debug_assert_eq!(out.len(), nq * num_slots);
+
+    let out_ptr = out.as_mut_ptr() as usize;
+    let run_range = |start: usize, end: usize| {
+        let base_ptr = out_ptr as *mut f32;
+        let mut i = start;
+        while i + 4 <= end {
+            let tile = &slab[i * dim..(i + 4) * dim];
+            for (qi, &q) in queries.iter().enumerate() {
+                let res = crate::codebook::dot_slab_4rows(q, tile, dim);
+                // SAFETY: Each thread owns disjoint `[start..end)` columns of row `qi`.
+                unsafe {
+                    let row = base_ptr.add(qi * num_slots + i);
+                    *row = res[0];
+                    *row.add(1) = res[1];
+                    *row.add(2) = res[2];
+                    *row.add(3) = res[3];
+                }
+            }
+            i += 4;
+        }
+        while i < end {
+            let row_slice = &slab[i * dim..(i + 1) * dim];
+            for (qi, &q) in queries.iter().enumerate() {
+                let v = crate::codebook::dot_slice(q, row_slice);
+                // SAFETY: Disjoint column `i` of row `qi`.
+                unsafe {
+                    *base_ptr.add(qi * num_slots + i) = v;
+                }
+            }
+            i += 1;
+        }
+    };
+
+    let work_floats = num_slots * dim * nq;
+    let threads = crate::pool::physical_thread_count();
+    if threads <= 1 || work_floats < 131_072 || num_slots < 64 {
+        run_range(0, num_slots);
+        return;
+    }
+    let chunks = threads.min(num_slots / 32).max(1);
+    let chunk_rows = num_slots.div_ceil(chunks);
+    crate::pool::parallel_for(chunks, |c| {
+        let start = c * chunk_rows;
+        if start >= num_slots {
+            return;
+        }
+        let end = (start + chunk_rows).min(num_slots);
+        run_range(start, end);
+    });
+}
+
 /// L2-normalizes `v` into a unit vector; returns `None` if empty or near-zero norm.
 pub(crate) fn normalize_l2_vec(v: &[f32]) -> Option<Vec<f32>> {
     if v.is_empty() {

@@ -6,9 +6,9 @@ use std::io;
 
 use crate::codebook::dot_slice;
 use crate::config::NarmerConfig;
-use crate::orbital::gate::{extract_content_words, is_followup_only};
+use crate::orbital::gate::{extract_content_words, for_each_content_word, is_followup_only};
 use crate::orbital::store::{
-    OrbitalStore, RecordMeta, RecordRole, normalize_l2_vec, score_slab_parallel,
+    OrbitalStore, RecordMeta, RecordRole, normalize_l2_vec, score_slab_batch_parallel,
 };
 
 #[inline]
@@ -413,9 +413,15 @@ fn score_stage1a_lexical(
     let bm25_k1 = 1.2_f32;
     let bm25_b = 0.65_f32;
 
-    let mut lex_scores: HashMap<u64, f32> = HashMap::new();
-    let mut matched_terms: HashMap<u64, usize> = HashMap::new();
-    let mut matched_idf: HashMap<u64, f32> = HashMap::new();
+    let store_len = store.len();
+    #[derive(Clone, Copy, Default)]
+    struct LexAcc {
+        score: f32,
+        matched_idf: f32,
+        matched_terms: u32,
+    }
+    let mut acc = vec![LexAcc::default(); store_len];
+    let mut touched: Vec<u32> = Vec::with_capacity(store_len.min(512));
     let mut rare_code_idf: HashMap<u64, f32> = HashMap::new();
     let mut rare_code_cnt: HashMap<u64, usize> = HashMap::new();
     let mut mod_code_idf: HashMap<u64, f32> = HashMap::new();
@@ -508,9 +514,16 @@ fn score_stage1a_lexical(
             let dl = meta.content_word_count.max(1) as f32;
             let tf_sat = (tf_f * (bm25_k1 + 1.0))
                 / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
-            *lex_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
-            *matched_terms.entry(rec_id).or_insert(0) += 1;
-            *matched_idf.entry(rec_id).or_insert(0.0) += idf;
+            let idx = rec_id as usize;
+            if idx < acc.len() {
+                let a = &mut acc[idx];
+                if a.matched_terms == 0 && a.score == 0.0 && a.matched_idf == 0.0 {
+                    touched.push(rec_id as u32);
+                }
+                a.score += idf * tf_sat;
+                a.matched_terms += 1;
+                a.matched_idf += idf;
+            }
             if is_rare_code {
                 let cnt = rare_code_cnt.entry(rec_id).or_insert(0);
                 if *cnt < 2 {
@@ -595,8 +608,15 @@ fn score_stage1a_lexical(
                 let dl = meta.content_word_count.max(1) as f32;
                 let tf_sat = (tf_f * (bm25_k1 + 1.0))
                     / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
-                *lex_scores.entry(rec_id).or_insert(0.0) += 0.35 * idf * tf_sat;
-                *matched_idf.entry(rec_id).or_insert(0.0) += 0.35 * idf;
+                let idx = rec_id as usize;
+                if idx < acc.len() {
+                    let a = &mut acc[idx];
+                    if a.matched_terms == 0 && a.score == 0.0 && a.matched_idf == 0.0 {
+                        touched.push(rec_id as u32);
+                    }
+                    a.score += 0.35 * idf * tf_sat;
+                    a.matched_idf += 0.35 * idf;
+                }
             }
         }
     }
@@ -604,8 +624,30 @@ fn score_stage1a_lexical(
     if asks_aggregation {
         for meta in store.metas() {
             if meta.is_summary {
-                *lex_scores.entry(meta.id).or_insert(0.0) += 18.0;
+                let idx = meta.id as usize;
+                if idx < acc.len() {
+                    let a = &mut acc[idx];
+                    if a.matched_terms == 0 && a.score == 0.0 && a.matched_idf == 0.0 {
+                        touched.push(meta.id as u32);
+                    }
+                    a.score += 18.0;
+                }
             }
+        }
+    }
+
+    let mut lex_scores: HashMap<u64, f32> = HashMap::with_capacity(touched.len());
+    let mut matched_terms: HashMap<u64, usize> = HashMap::with_capacity(touched.len());
+    let mut matched_idf: HashMap<u64, f32> = HashMap::with_capacity(touched.len());
+    for idx_u32 in touched {
+        let a = acc[idx_u32 as usize];
+        let id = u64::from(idx_u32);
+        lex_scores.insert(id, a.score);
+        if a.matched_terms > 0 {
+            matched_terms.insert(id, a.matched_terms as usize);
+        }
+        if a.matched_idf > 0.0 {
+            matched_idf.insert(id, a.matched_idf);
         }
     }
 
@@ -649,6 +691,8 @@ fn score_stage1a_lexical(
                 }
             }
             let max_shared = (clauses.len() / 2).max(1);
+            let mut cl_acc = vec![LexAcc::default(); store_len];
+            let mut cl_touched: Vec<u32> = Vec::with_capacity(store_len.min(256));
             for cl in &clauses {
                 let distinct_words: Vec<&str> = cl
                     .iter()
@@ -658,9 +702,7 @@ fn score_stage1a_lexical(
                 if distinct_words.len() < 3 {
                     continue;
                 }
-                let mut cl_scores: HashMap<u64, f32> = HashMap::new();
-                let mut cl_matched_idf: HashMap<u64, f32> = HashMap::new();
-                let mut cl_matched_terms: HashMap<u64, usize> = HashMap::new();
+                cl_touched.clear();
                 let mut cl_term_idfs: Vec<f32> = Vec::with_capacity(distinct_words.len());
 
                 for &w in &distinct_words {
@@ -678,30 +720,49 @@ fn score_stage1a_lexical(
                         if !is_recall_eligible(meta, window_floor) {
                             continue;
                         }
+                        let idx = rec_id as usize;
+                        if idx >= cl_acc.len() {
+                            continue;
+                        }
                         let tf_f = f32::from(tf);
                         let dl = meta.content_word_count.max(1) as f32;
                         let tf_sat = (tf_f * (bm25_k1 + 1.0))
                             / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
-                        *cl_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
-                        *cl_matched_idf.entry(rec_id).or_insert(0.0) += idf;
-                        *cl_matched_terms.entry(rec_id).or_insert(0) += 1;
+                        let a = &mut cl_acc[idx];
+                        if a.matched_terms == 0 {
+                            cl_touched.push(rec_id as u32);
+                        }
+                        a.score += idf * tf_sat;
+                        a.matched_idf += idf;
+                        a.matched_terms += 1;
                     }
                 }
                 cl_term_idfs.sort_by(|a, b| b.total_cmp(a));
                 let cl_total_idf = cl_term_idfs.iter().take(5).sum::<f32>().max(1.0);
-                let mut ranked_cl: Vec<(u64, f32)> = cl_scores.into_iter().collect();
-                ranked_cl.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
                 // Keep ONLY the #1 high-precision lexical representative per distinct clause
                 // so underserved clauses gain representation without flooding the pool.
-                if let Some(&(rec_id, cl_raw)) = ranked_cl.first() {
-                    let m_terms = cl_matched_terms.get(&rec_id).copied().unwrap_or(0);
-                    let cov = (cl_matched_idf.get(&rec_id).copied().unwrap_or(0.0) / cl_total_idf)
-                        .clamp(0.0, 1.0);
-                    if m_terms >= 3 && cov >= 0.45 && cl_raw >= 5.0 {
+                let mut best: Option<(u64, LexAcc)> = None;
+                for &idx_u32 in &cl_touched {
+                    let a = cl_acc[idx_u32 as usize];
+                    cl_acc[idx_u32 as usize] = LexAcc::default();
+                    let id = u64::from(idx_u32);
+                    let replace = match best {
+                        None => true,
+                        Some((bid, ba)) => {
+                            a.score > ba.score || (a.score == ba.score && id < bid)
+                        }
+                    };
+                    if replace {
+                        best = Some((id, a));
+                    }
+                }
+                if let Some((rec_id, ba)) = best {
+                    let cov = (ba.matched_idf / cl_total_idf).clamp(0.0, 1.0);
+                    if ba.matched_terms >= 3 && cov >= 0.45 && ba.score >= 5.0 {
                         let entry_cov = clause_idf_cov.entry(rec_id).or_insert(0.0);
                         *entry_cov = entry_cov.max(cov);
-                        let cl_conf = (cl_raw / (cl_raw + 3.5)).clamp(0.0, 1.0)
+                        let cl_conf = (ba.score / (ba.score + 3.5)).clamp(0.0, 1.0)
                             * (0.15 + 0.85 * cov);
                         let entry_b = clause_top_bonus.entry(rec_id).or_insert(0.0);
                         *entry_b = entry_b.max(cl_conf);
@@ -763,14 +824,16 @@ fn score_stage1b_dense(
         let num_slots = emb_slab.len() / dim;
         let centroid_cached = store.cached_centroid();
         let metas = store.metas();
-        let mut raw_scores = vec![0.0_f32; num_slots];
+        let q_slices: Vec<&[f32]> = q_embs_norm.iter().map(|(v, _)| v.as_slice()).collect();
+        let mut all_raw_scores = vec![0.0_f32; q_slices.len() * num_slots];
+        score_slab_batch_parallel(&q_slices, emb_slab, dim, num_slots, &mut all_raw_scores);
 
         let mut sem_lists = Vec::with_capacity(q_embs_norm.len());
         let mut centered_lists = Vec::with_capacity(q_embs_norm.len());
         let min_cos = cfg.recall_min_semantic_cosine;
 
-        for (q_vec, q_weight) in q_embs_norm {
-            score_slab_parallel(q_vec, emb_slab, dim, &mut raw_scores);
+        for (qi, (q_vec, q_weight)) in q_embs_norm.iter().enumerate() {
+            let raw_scores = &all_raw_scores[qi * num_slots..(qi + 1) * num_slots];
 
             let mut ranked_raw: Vec<(u64, f32)> = Vec::new();
             let mut ranked_ctr: Vec<(u64, f32)> = Vec::new();
@@ -1332,11 +1395,18 @@ fn rerank_stage4(
     asks_history: bool,
     asks_aggregation: bool,
 ) -> Vec<RehydrateJob> {
-    let query_bigrams: HashSet<(&str, &str)> = query_words
-        .windows(2)
-        .filter(|w| w[0] != w[1])
-        .map(|w| (w[0].as_str(), w[1].as_str()))
-        .collect();
+    let mut query_bigram_ids: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut query_bg_first: HashSet<&str> = HashSet::new();
+    for w in query_words.windows(2) {
+        if w[0] != w[1] {
+            let next_id = query_bigram_ids.len();
+            query_bigram_ids.entry((w[0].as_str(), w[1].as_str())).or_insert(next_id);
+            query_bg_first.insert(w[0].as_str());
+        }
+    }
+    let mut seen_bg_gen: Vec<u32> = vec![0; query_bigram_ids.len()];
+    let mut bg_gen: u32 = 0;
+    let mut prev_word = String::with_capacity(32);
 
     let mut ranked: Vec<RehydrateJob> = Vec::with_capacity(candidates.len());
     for (id, base_score) in candidates {
@@ -1353,16 +1423,30 @@ fn rerank_stage4(
             final_score += 0.35 * coverage;
         }
 
-        if !query_bigrams.is_empty() && coverage >= 2.0 {
-            let doc_words = extract_content_words(&rec.payload.statement);
-            let mut matched_bigrams = HashSet::new();
-            for pair in doc_words.windows(2) {
-                let key = (pair[0].as_str(), pair[1].as_str());
-                if query_bigrams.contains(&key) {
-                    matched_bigrams.insert(key);
-                }
+        if !query_bigram_ids.is_empty() && coverage >= 2.0 {
+            bg_gen = bg_gen.wrapping_add(1);
+            if bg_gen == 0 {
+                seen_bg_gen.fill(0);
+                bg_gen = 1;
             }
-            let bg = (matched_bigrams.len() as f32).min(6.0);
+            prev_word.clear();
+            let mut prev_can_start = false;
+            let mut matched_cnt = 0usize;
+            for_each_content_word(&rec.payload.statement, |word| {
+                if prev_can_start
+                    && let Some(&bg_idx) = query_bigram_ids.get(&(prev_word.as_str(), word))
+                    && seen_bg_gen[bg_idx] != bg_gen
+                {
+                    seen_bg_gen[bg_idx] = bg_gen;
+                    matched_cnt += 1;
+                }
+                prev_can_start = query_bg_first.contains(word);
+                if prev_can_start {
+                    prev_word.clear();
+                    prev_word.push_str(word);
+                }
+            });
+            let bg = (matched_cnt as f32).min(6.0);
             if bg > 0.0 {
                 final_score += if hybrid_active {
                     0.35 * lex_conf * bg
