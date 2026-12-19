@@ -368,6 +368,38 @@ fn is_enumerated_clause_line(line: &str) -> bool {
     false
 }
 
+/// Splits a single line containing inline parenthesized enumeration markers (`(1) ... (2) ... (3) ...`)
+/// into individual clause slices when at least 3 sequential markers appear on the line.
+fn split_inline_enumerated_clauses(line: &str) -> Option<Vec<&str>> {
+    let bytes = line.as_bytes();
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut expected = b'1';
+    let mut i = 0usize;
+    while i + 3 < bytes.len() && expected <= b'9' {
+        if bytes[i] == b'('
+            && bytes[i + 1] == expected
+            && bytes[i + 2] == b')'
+            && bytes[i + 3].is_ascii_whitespace()
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b':' | b';' | b',' | b'.'))
+        {
+            offsets.push(i);
+            expected += 1;
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    if offsets.len() < 3 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(offsets.len());
+    for (k, &start) in offsets.iter().enumerate() {
+        let end = offsets.get(k + 1).copied().unwrap_or(line.len());
+        out.push(line[start..end].trim());
+    }
+    Some(out)
+}
+
 /// Extracts distinctive named/proper-noun entities (ALL-CAPS acronyms like `HTTP`/`CUDA` and
 /// CamelCase/MixedCase identifiers like `TensorRT`/`PyTorch`/`OpenAI`) from a raw query
 /// before lowercasing, along with their query occurrence count.
@@ -659,24 +691,38 @@ fn score_stage1a_lexical(
     // clauses (e.g., multi-part checklists, comparative bullets, or verification prompts),
     // evaluate each clause independently so a passage that cleanly answers one clause is not
     // crushed by global `idf_cov` or starved out by a single dominant clause.
-    if n_docs >= 24.0 && query_text.contains('\n') {
+    if n_docs >= 24.0 && (query_text.contains('\n') || query_text.contains("(1)")) {
         let mut clauses: Vec<Vec<String>> = Vec::new();
         let mut enum_count = 0usize;
-        for line in query_text.lines() {
+        let mut push_clause = |seg: &str, force_enum: bool| -> bool {
+            if clauses.len() >= 10 {
+                return true;
+            }
             let mut seen_line: HashSet<String> = HashSet::new();
             let mut words: Vec<String> = Vec::new();
-            for w in extract_content_words(line) {
-                if seen_line.insert(w.clone()) {
-                    words.push(w);
+            for_each_content_word(seg, |w| {
+                if !seen_line.contains(w) {
+                    let s = w.to_string();
+                    seen_line.insert(s.clone());
+                    words.push(s);
                 }
-            }
+            });
             if words.len() >= 4 {
-                if is_enumerated_clause_line(line) {
+                if force_enum || is_enumerated_clause_line(seg) {
                     enum_count += 1;
                 }
                 clauses.push(words);
             }
-            if clauses.len() >= 10 {
+            clauses.len() >= 10
+        };
+        'lines: for line in query_text.lines() {
+            if let Some(inline_segs) = split_inline_enumerated_clauses(line) {
+                for seg in inline_segs {
+                    if push_clause(seg, true) {
+                        break 'lines;
+                    }
+                }
+            } else if push_clause(line, false) {
                 break;
             }
         }
@@ -1163,18 +1209,26 @@ fn fuse_stage1c_rrf(
         }
     }
 
-    // Zero-spike underserved-clause lift: on multi-clause queries where the primary stem is
-    // ungrounded (or single-query multi-bullet prompts), gently lift the top-1 high-confidence
-    // lexical representative of any starved clause (strictly capped below `0.84 * top_fused`
-    // so `top_score` never spikes and already-dominant clauses are untouched).
-    if allow_clause_lift && !lex.clause_top_bonus.is_empty() {
+    // Zero-spike underserved-clause lift: on multi-clause queries, lift the top-1 high-confidence
+    // lexical representative of any starved clause strictly below `0.84 * top_fused` (zero spike).
+    // When the primary stem is grounded (`!allow_clause_lift`), only rescue genuinely starved
+    // high-confidence clause hits (`cl_conf >= 0.72` and fused score `< 0.62 * top_fused`).
+    if !lex.clause_top_bonus.is_empty() {
         let top_fused = fused.values().copied().fold(0.0_f32, f32::max);
         if top_fused > 0.0 {
             for (&rec_id, &cl_conf) in &lex.clause_top_bonus {
-                let target = top_fused * (0.55 + 0.30 * cl_conf).min(0.84);
-                let entry = fused.entry(rec_id).or_insert(0.0);
-                if *entry < target {
-                    *entry += 0.85 * (target - *entry);
+                if allow_clause_lift {
+                    let target = top_fused * (0.55 + 0.30 * cl_conf).min(0.84);
+                    let entry = fused.entry(rec_id).or_insert(0.0);
+                    if *entry < target {
+                        *entry += 0.85 * (target - *entry);
+                    }
+                } else if cl_conf >= 0.72 {
+                    let cur = fused.get(&rec_id).copied().unwrap_or(0.0);
+                    if cur < top_fused * 0.62 {
+                        let target = top_fused * 0.78;
+                        fused.insert(rec_id, cur + 0.85 * (target - cur));
+                    }
                 }
             }
         }
