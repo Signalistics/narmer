@@ -101,6 +101,6 @@ On Windows with MSVC, run CUDA builds from a Visual Studio Developer shell with 
 
 ## License
 
-`v0.6.0` and subsequent releases are licensed under the **MIT + NO CLAUDE License (`MITNC-1.0` / `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)** — permissive source-available terms for everyone except Anthropic, PBC. See [LICENSE](LICENSE) for full terms. *(Prior tagged releases `v0.1.0`–`v0.5.1` remain under the MIT License.)*
+Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0` / `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)** — permissive source-available terms for everyone except Anthropic, PBC. See [LICENSE](LICENSE) for full terms.
 
 Copyright (c) 2026 Signalistics.

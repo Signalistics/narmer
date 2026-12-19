@@ -9,7 +9,7 @@
 - `docs/`: Added dedicated [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) covering the two-tier architecture, sparse-attention/KV-paging comparison, zero-copy PCIe & TP/EP model, version-by-version benchmark ledger, and `NarmerConfig` reference.
 
 ### Changed
-- **License:** Relicense `v0.6.0` and subsequent releases from `MIT` to **`MITNC-1.0`** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, permissive source-available terms excluding Anthropic, PBC; prior tagged commits `v0.1.0`–`v0.5.1` remain under `MIT`). Updated `Cargo.toml` manifests (`license-file = "LICENSE"`) and C/HIP/CUDA source headers.
+- **License:** Switched license to **`MITNC-1.0`** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, permissive source-available terms excluding Anthropic, PBC). Updated `Cargo.toml` manifests (`license-file = "LICENSE"`) and C/HIP/CUDA source headers.
 - `narmer-core`: Tuned default MMR parameters (`recall_mmr_lambda = 0.85`, `recall_mmr_min_gain = 0.47`) and upgraded `pack_reranked_jobs` MMR to an incremental `O(K · N · D)` `cand_max_sim` cache; eliminated redundant hot-path `String` allocations and double hash lookups in `OrbitalStore`, early-returned `enforce_ram_budget` when spill-free, and bounded `asks_history` entity-graph expansion.
 - `Cargo.toml`: Cleaned unused workspace/crate dependencies and inherited `repository.workspace = true` across all workspace crates (zero warnings on Rust 1.99–1.100).
 
