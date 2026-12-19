@@ -4,10 +4,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use crate::codebook::l2_norm;
 use crate::codec::{
-    MAX_DECODE_COUNT, read_bf16_vec, read_bounded_count, read_f32, read_f32_vec, read_f64,
-    read_u16, read_u32, read_u64, write_bf16_slice, write_f32, write_f32_slice, write_f64,
-    write_u16, write_u32, write_u64,
+    MAX_DECODE_COUNT, checked_u32, read_bf16_vec, read_bounded_count, read_f32, read_f32_vec,
+    read_f64, read_u16, read_u32, read_u64, write_bf16_slice, write_f32, write_f32_slice,
+    write_f64, write_u16, write_u32, write_u64,
 };
 use crate::field::Well;
 
@@ -36,53 +37,63 @@ pub(crate) fn save_gist_pools(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut opts = OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let file = opts.create(true).truncate(true).write(true).open(path)?;
-    let mut w = BufWriter::new(file);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = std::path::PathBuf::from(tmp_os);
 
-    if use_bf16 {
-        w.write_all(GIST_MAGIC_BF16)?;
-        write_u32(&mut w, GIST_VERSION_BF16)?;
-    } else {
-        w.write_all(GIST_MAGIC_F32)?;
-        write_u32(&mut w, GIST_VERSION_F32)?;
-    }
-    write_u32(&mut w, head_dim as u32)?;
-    write_u32(&mut w, heads.len() as u32)?;
+    let write_res = (|| -> io::Result<u64> {
+        let mut opts = OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts.create(true).truncate(true).write(true).open(&tmp_path)?;
+        let mut w = BufWriter::new(file);
 
-    for &(wells, total_merges, total_filtered_sinks, total_monopoly_releases) in heads {
-        write_u32(&mut w, wells.len() as u32)?;
-        write_u64(&mut w, total_merges)?;
-        write_u64(&mut w, total_filtered_sinks)?;
-        write_u64(&mut w, total_monopoly_releases)?;
-        for well in wells {
-            debug_assert_eq!(well.k_pre.len(), head_dim);
-            debug_assert_eq!(well.v.len(), head_dim);
-            if use_bf16 {
-                write_bf16_slice(&mut w, &well.k_pre)?;
-                write_bf16_slice(&mut w, &well.v)?;
-            } else {
-                write_f32_slice(&mut w, &well.k_pre)?;
-                write_f32_slice(&mut w, &well.v)?;
-            }
-            write_f32(&mut w, well.k_norm)?;
-            write_f32(&mut w, well.mass)?;
-            write_f64(&mut w, well.pos)?;
-            write_f32(&mut w, well.read_ema)?;
-            write_u32(&mut w, well.monopoly_steps)?;
-            write_u16(&mut w, well.topic_id)?;
-            write_u64(&mut w, well.birth_step)?;
+        if use_bf16 {
+            w.write_all(GIST_MAGIC_BF16)?;
+            write_u32(&mut w, GIST_VERSION_BF16)?;
+        } else {
+            w.write_all(GIST_MAGIC_F32)?;
+            write_u32(&mut w, GIST_VERSION_F32)?;
         }
+        write_u32(&mut w, checked_u32(head_dim, "head_dim")?)?;
+        write_u32(&mut w, checked_u32(heads.len(), "num_heads")?)?;
+
+        for &(wells, total_merges, total_filtered_sinks, total_monopoly_releases) in heads {
+            write_u32(&mut w, checked_u32(wells.len(), "gist wells")?)?;
+            write_u64(&mut w, total_merges)?;
+            write_u64(&mut w, total_filtered_sinks)?;
+            write_u64(&mut w, total_monopoly_releases)?;
+            for well in wells {
+                debug_assert_eq!(well.k_pre.len(), head_dim);
+                debug_assert_eq!(well.v.len(), head_dim);
+                if use_bf16 {
+                    write_bf16_slice(&mut w, &well.k_pre)?;
+                    write_bf16_slice(&mut w, &well.v)?;
+                } else {
+                    write_f32_slice(&mut w, &well.k_pre)?;
+                    write_f32_slice(&mut w, &well.v)?;
+                }
+                write_f32(&mut w, well.k_norm)?;
+                write_f32(&mut w, well.mass)?;
+                write_f64(&mut w, well.pos)?;
+                write_f32(&mut w, well.read_ema)?;
+                write_u32(&mut w, well.monopoly_steps)?;
+                write_u16(&mut w, well.topic_id)?;
+                write_u64(&mut w, well.birth_step)?;
+            }
+        }
+        w.flush()?;
+        let inner = w.into_inner().map_err(|e| e.into_error())?;
+        let bytes = inner.metadata()?.len();
+        drop(inner);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(bytes)
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    w.flush()?;
-    let bytes = w
-        .into_inner()
-        .map_err(|e| e.into_error())?
-        .metadata()?
-        .len();
-    Ok(bytes)
+    write_res
 }
 
 /// Loads all per-head gist wells from `path`, validating magic, version, `head_dim`, and `num_heads`.
@@ -142,7 +153,12 @@ pub(crate) fn load_gist_pools(
             } else {
                 (read_f32_vec(&mut r, head_dim)?, read_f32_vec(&mut r, head_dim)?)
             };
-            let k_norm = read_f32(&mut r)?;
+            let saved_k_norm = read_f32(&mut r)?;
+            let k_norm = if use_bf16 {
+                l2_norm(&k_pre)
+            } else {
+                saved_k_norm
+            };
             let mass = read_f32(&mut r)?;
             let pos = read_f64(&mut r)?;
             let read_ema = read_f32(&mut r)?;

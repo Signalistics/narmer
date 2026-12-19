@@ -1,5 +1,5 @@
 // Shared ROCm/HIP and CUDA device helpers for narmer Tier 1 fixed-frame KV field kernels.
-// Copyright (c) 2026 Signalistics (MIT License).
+// Copyright (c) 2026 Signalistics (MITNC-1.0 / LicenseRef-MITNC-1.0; see LICENSE).
 
 #ifndef NARMER_COMMON_H
 #define NARMER_COMMON_H

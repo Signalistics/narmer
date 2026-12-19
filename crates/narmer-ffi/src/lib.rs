@@ -5,8 +5,14 @@
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::raw::{c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::slice;
+
+#[inline]
+fn ffi_guard(f: impl FnOnce() -> NmStatus) -> NmStatus {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(NmStatus::ErrConfig)
+}
 
 use narmer_core::{
     NarmerConfig, NarmerSession, OperatingMode, RecordRole, RehydrateJob, RehydratedToken,
@@ -405,35 +411,37 @@ pub unsafe extern "C" fn nm_session_create_with_inv_freq(
     if cfg.is_null() || out.is_null() || (custom_inv_freq_len > 0 && custom_inv_freq.is_null()) {
         return NmStatus::ErrNull;
     }
-    let mut rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
-        Ok(c) => c,
-        Err(st) => return st,
-    };
-    if custom_inv_freq_len > 0 {
-        rust_cfg.custom_inv_freq = Some(
-            unsafe { slice::from_raw_parts(custom_inv_freq, custom_inv_freq_len) }.to_vec(),
-        );
-    }
-    let path_str = if spill_path_utf8.is_null() {
-        None
-    } else {
-        match unsafe { CStr::from_ptr(spill_path_utf8) }.to_str() {
-            Ok(s) if !s.is_empty() => Some(s),
-            Ok(_) => None,
-            Err(_) => return NmStatus::ErrUtf8,
+    ffi_guard(|| {
+        let mut rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
+            Ok(c) => c,
+            Err(st) => return st,
+        };
+        if custom_inv_freq_len > 0 {
+            rust_cfg.custom_inv_freq = Some(
+                unsafe { slice::from_raw_parts(custom_inv_freq, custom_inv_freq_len) }.to_vec(),
+            );
         }
-    };
-    match NarmerSession::new(rust_cfg, path_str.map(Path::new)) {
-        Ok(inner) => {
-            let boxed = Box::new(NmSession { inner });
-            unsafe {
-                *out = Box::into_raw(boxed);
+        let path_str = if spill_path_utf8.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(spill_path_utf8) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(_) => return NmStatus::ErrUtf8,
             }
-            NmStatus::Ok
+        };
+        match NarmerSession::new(rust_cfg, path_str.map(Path::new)) {
+            Ok(inner) => {
+                let boxed = Box::new(NmSession { inner });
+                unsafe {
+                    *out = Box::into_raw(boxed);
+                }
+                NmStatus::Ok
+            }
+            Err(narmer_core::SessionInitError::Config(_)) => NmStatus::ErrConfig,
+            Err(narmer_core::SessionInitError::Io(_)) => NmStatus::ErrIo,
         }
-        Err(narmer_core::SessionInitError::Config(_)) => NmStatus::ErrConfig,
-        Err(narmer_core::SessionInitError::Io(_)) => NmStatus::ErrIo,
-    }
+    })
 }
 
 /// Destroys a `NmSession` previously created by `nm_session_create`.
@@ -557,32 +565,34 @@ pub unsafe extern "C" fn nm_session_push_token_batch_planar(
     {
         return NmStatus::ErrNull;
     }
-    let s = unsafe { &mut *session };
-    let cfg = s.inner.config();
-    let num_layers = cfg.num_global_layers;
-    let Some(elems_per_layer) = count
-        .checked_mul(cfg.num_kv_heads)
-        .and_then(|v| v.checked_mul(cfg.head_dim))
-    else {
-        return NmStatus::ErrRange;
-    };
+    ffi_guard(|| {
+        let s = unsafe { &mut *session };
+        let cfg = s.inner.config();
+        let num_layers = cfg.num_global_layers;
+        let Some(elems_per_layer) = count
+            .checked_mul(cfg.num_kv_heads)
+            .and_then(|v| v.checked_mul(cfg.head_dim))
+        else {
+            return NmStatus::ErrRange;
+        };
 
-    let k_ptrs = unsafe { slice::from_raw_parts(layer_ks, num_layers) };
-    let v_ptrs = unsafe { slice::from_raw_parts(layer_vs, num_layers) };
-    let mut k_slices = Vec::with_capacity(num_layers);
-    let mut v_slices = Vec::with_capacity(num_layers);
-    for l in 0..num_layers {
-        if k_ptrs[l].is_null() || v_ptrs[l].is_null() {
-            return NmStatus::ErrNull;
+        let k_ptrs = unsafe { slice::from_raw_parts(layer_ks, num_layers) };
+        let v_ptrs = unsafe { slice::from_raw_parts(layer_vs, num_layers) };
+        let mut k_slices = Vec::with_capacity(num_layers);
+        let mut v_slices = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            if k_ptrs[l].is_null() || v_ptrs[l].is_null() {
+                return NmStatus::ErrNull;
+            }
+            k_slices.push(unsafe { slice::from_raw_parts(k_ptrs[l], elems_per_layer) });
+            v_slices.push(unsafe { slice::from_raw_parts(v_ptrs[l], elems_per_layer) });
         }
-        k_slices.push(unsafe { slice::from_raw_parts(k_ptrs[l], elems_per_layer) });
-        v_slices.push(unsafe { slice::from_raw_parts(v_ptrs[l], elems_per_layer) });
-    }
-    let pos_slice = unsafe { slice::from_raw_parts(stored_positions, count) };
-    let tok_slice = unsafe { slice::from_raw_parts(token_ids, count) };
-    s.inner
-        .push_token_batch_planar(&k_slices, &v_slices, pos_slice, tok_slice);
-    NmStatus::Ok
+        let pos_slice = unsafe { slice::from_raw_parts(stored_positions, count) };
+        let tok_slice = unsafe { slice::from_raw_parts(token_ids, count) };
+        s.inner
+            .push_token_batch_planar(&k_slices, &v_slices, pos_slice, tok_slice);
+        NmStatus::Ok
+    })
 }
 
 /// Flushes pending bridge batches into gist wells across all layers and heads.
@@ -594,8 +604,10 @@ pub unsafe extern "C" fn nm_session_flush_bridges(session: *mut NmSession) -> Nm
     if session.is_null() {
         return NmStatus::ErrNull;
     }
-    unsafe { &mut *session }.inner.flush_bridges();
-    NmStatus::Ok
+    ffi_guard(|| {
+        unsafe { &mut *session }.inner.flush_bridges();
+        NmStatus::Ok
+    })
 }
 
 /// Prepares a user turn: clears recalled pool, runs orbital selection, and invokes `cb` (if non-null).
@@ -657,7 +669,14 @@ pub unsafe extern "C" fn nm_session_begin_turn_with_embedding(
     let s = unsafe { &mut *session };
     let kv_len = {
         let cfg = s.inner.config();
-        cfg.num_global_layers * cfg.num_kv_heads * cfg.head_dim
+        match cfg
+            .num_global_layers
+            .checked_mul(cfg.num_kv_heads)
+            .and_then(|h| h.checked_mul(cfg.head_dim))
+        {
+            Some(v) => v,
+            None => return NmStatus::ErrConfig,
+        }
     };
 
     let mut c_reh = cb.map(|f| CRehydrator {
@@ -988,11 +1007,17 @@ pub unsafe extern "C" fn nm_session_tool_directory(
             *out_len = bytes.len();
         }
     }
-    if !out_buf.is_null() && out_cap > 0 {
-        let copy_len = bytes.len().min(out_cap - 1);
+    if !out_buf.is_null() {
+        if out_cap == 0 {
+            return NmStatus::ErrBufferTooSmall;
+        }
+        let copy_len = dir.floor_char_boundary(bytes.len().min(out_cap - 1));
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy_len);
             *out_buf.add(copy_len) = 0;
+        }
+        if out_cap < bytes.len() + 1 {
+            return NmStatus::ErrBufferTooSmall;
         }
     }
     NmStatus::Ok
@@ -1018,54 +1043,67 @@ pub unsafe extern "C" fn nm_session_materialize_head(
     if session.is_null() || out_meta.is_null() {
         return NmStatus::ErrNull;
     }
-    let s = unsafe { &*session };
-    let cfg = s.inner.config();
-    if layer >= cfg.num_global_layers || kv_head >= cfg.num_kv_heads {
-        return NmStatus::ErrRange;
-    }
-    let frame = s.inner.materialize_head(layer, kv_head);
-    unsafe {
-        *out_meta = NmFrameMeta {
-            total_slots: frame.len,
-            gist_offset: frame.gist_offset,
-            gist_count: frame.gist_count,
-            query_pos: frame.plan.query_pos,
-            gist_far: frame.plan.gist_far,
-            gist_near: frame.plan.gist_near,
-            recalled_start: frame.plan.recalled_start,
-            bridge_start: frame.plan.bridge_start,
-            window_start: frame.plan.window_start,
-        };
-    }
-    if frame.len > max_slots {
-        return NmStatus::ErrBufferTooSmall;
-    }
-    if !out_k_frame.is_null() {
+    ffi_guard(|| {
+        let s = unsafe { &*session };
+        if s.inner.field().is_gist_spilled() {
+            return NmStatus::ErrIo;
+        }
+        let cfg = s.inner.config();
+        if layer >= cfg.num_global_layers || kv_head >= cfg.num_kv_heads {
+            return NmStatus::ErrRange;
+        }
+        let frame = s.inner.materialize_head(layer, kv_head);
         unsafe {
-            std::ptr::copy_nonoverlapping(frame.k_frame.as_ptr(), out_k_frame, frame.k_frame.len());
+            *out_meta = NmFrameMeta {
+                total_slots: frame.len,
+                gist_offset: frame.gist_offset,
+                gist_count: frame.gist_count,
+                query_pos: frame.plan.query_pos,
+                gist_far: frame.plan.gist_far,
+                gist_near: frame.plan.gist_near,
+                recalled_start: frame.plan.recalled_start,
+                bridge_start: frame.plan.bridge_start,
+                window_start: frame.plan.window_start,
+            };
         }
-    }
-    if !out_v_frame.is_null() {
-        unsafe {
-            std::ptr::copy_nonoverlapping(frame.v_frame.as_ptr(), out_v_frame, frame.v_frame.len());
+        if frame.len > max_slots {
+            return NmStatus::ErrBufferTooSmall;
         }
-    }
-    if !out_attn_bias.is_null() {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                frame.attn_bias.as_ptr(),
-                out_attn_bias,
-                frame.attn_bias.len(),
-            );
+        if !out_k_frame.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    frame.k_frame.as_ptr(),
+                    out_k_frame,
+                    frame.k_frame.len(),
+                );
+            }
         }
-    }
-    if !out_slot_kinds.is_null() {
-        let dst = unsafe { slice::from_raw_parts_mut(out_slot_kinds, frame.len) };
-        for (d, k) in dst.iter_mut().zip(frame.slot_kinds.iter()) {
-            *d = *k as u8;
+        if !out_v_frame.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    frame.v_frame.as_ptr(),
+                    out_v_frame,
+                    frame.v_frame.len(),
+                );
+            }
         }
-    }
-    NmStatus::Ok
+        if !out_attn_bias.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    frame.attn_bias.as_ptr(),
+                    out_attn_bias,
+                    frame.attn_bias.len(),
+                );
+            }
+        }
+        if !out_slot_kinds.is_null() {
+            let dst = unsafe { slice::from_raw_parts_mut(out_slot_kinds, frame.len) };
+            for (d, k) in dst.iter_mut().zip(frame.slot_kinds.iter()) {
+                *d = *k as u8;
+            }
+        }
+        NmStatus::Ok
+    })
 }
 
 /// Materializes dense interleaved per-layer KV frames across all global layers in parallel.
@@ -1088,36 +1126,41 @@ pub unsafe extern "C" fn nm_session_materialize_layers_dense_interleaved(
     if session.is_null() || out_slots.is_null() {
         return NmStatus::ErrNull;
     }
-    let s = unsafe { &*session };
-    let (slots, ks, vs) = s.inner.materialize_layers_dense_interleaved();
-    unsafe {
-        *out_slots = slots;
-    }
-    if slots > max_slots {
-        return NmStatus::ErrBufferTooSmall;
-    }
-    let num_layers = ks.len();
-    if slots == 0 || num_layers == 0 {
-        return NmStatus::Ok;
-    }
-    if out_layer_ks.is_null() || out_layer_vs.is_null() {
-        return NmStatus::ErrNull;
-    }
-    let k_ptrs = unsafe { slice::from_raw_parts(out_layer_ks, num_layers) };
-    let v_ptrs = unsafe { slice::from_raw_parts(out_layer_vs, num_layers) };
-    for l in 0..num_layers {
-        if !k_ptrs[l].is_null() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(ks[l].as_ptr(), k_ptrs[l], ks[l].len());
+    ffi_guard(|| {
+        let s = unsafe { &*session };
+        if s.inner.field().is_gist_spilled() {
+            return NmStatus::ErrIo;
+        }
+        let (slots, ks, vs) = s.inner.materialize_layers_dense_interleaved();
+        unsafe {
+            *out_slots = slots;
+        }
+        if slots > max_slots {
+            return NmStatus::ErrBufferTooSmall;
+        }
+        let num_layers = ks.len();
+        if slots == 0 || num_layers == 0 {
+            return NmStatus::Ok;
+        }
+        if out_layer_ks.is_null() || out_layer_vs.is_null() {
+            return NmStatus::ErrNull;
+        }
+        let k_ptrs = unsafe { slice::from_raw_parts(out_layer_ks, num_layers) };
+        let v_ptrs = unsafe { slice::from_raw_parts(out_layer_vs, num_layers) };
+        for l in 0..num_layers {
+            if !k_ptrs[l].is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(ks[l].as_ptr(), k_ptrs[l], ks[l].len());
+                }
+            }
+            if !v_ptrs[l].is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(vs[l].as_ptr(), v_ptrs[l], vs[l].len());
+                }
             }
         }
-        if !v_ptrs[l].is_null() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(vs[l].as_ptr(), v_ptrs[l], vs[l].len());
-            }
-        }
-    }
-    NmStatus::Ok
+        NmStatus::Ok
+    })
 }
 
 /// Reports per-gist-well attention weights for `(layer, kv_head)`.
@@ -1235,35 +1278,38 @@ pub unsafe extern "C" fn nm_session_load_checkpoint(
     if path_utf8.is_null() || cfg.is_null() || out.is_null() {
         return NmStatus::ErrNull;
     }
-    let path_str = match unsafe { CStr::from_ptr(path_utf8) }.to_str() {
-        Ok(p) if !p.is_empty() => p,
-        Ok(_) => return NmStatus::ErrConfig,
-        Err(_) => return NmStatus::ErrUtf8,
-    };
-    let rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
-        Ok(c) => c,
-        Err(st) => return st,
-    };
-    let spill_str = if spill_path_utf8.is_null() {
-        None
-    } else {
-        match unsafe { CStr::from_ptr(spill_path_utf8) }.to_str() {
-            Ok(s) if !s.is_empty() => Some(s),
-            Ok(_) => None,
+    ffi_guard(|| {
+        let path_str = match unsafe { CStr::from_ptr(path_utf8) }.to_str() {
+            Ok(p) if !p.is_empty() => p,
+            Ok(_) => return NmStatus::ErrConfig,
             Err(_) => return NmStatus::ErrUtf8,
-        }
-    };
-    match NarmerSession::load_checkpoint(Path::new(path_str), rust_cfg, spill_str.map(Path::new)) {
-        Ok(inner) => {
-            let boxed = Box::new(NmSession { inner });
-            unsafe {
-                *out = Box::into_raw(boxed);
+        };
+        let rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
+            Ok(c) => c,
+            Err(st) => return st,
+        };
+        let spill_str = if spill_path_utf8.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(spill_path_utf8) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(_) => return NmStatus::ErrUtf8,
             }
-            NmStatus::Ok
+        };
+        match NarmerSession::load_checkpoint(Path::new(path_str), rust_cfg, spill_str.map(Path::new))
+        {
+            Ok(inner) => {
+                let boxed = Box::new(NmSession { inner });
+                unsafe {
+                    *out = Box::into_raw(boxed);
+                }
+                NmStatus::Ok
+            }
+            Err(narmer_core::SessionInitError::Config(_)) => NmStatus::ErrConfig,
+            Err(narmer_core::SessionInitError::Io(_)) => NmStatus::ErrIo,
         }
-        Err(narmer_core::SessionInitError::Config(_)) => NmStatus::ErrConfig,
-        Err(narmer_core::SessionInitError::Io(_)) => NmStatus::ErrIo,
-    }
+    })
 }
 
 /// Splits `text_utf8` into breadcrumb-framed overlapping chunks and invokes `cb` for each chunk.
@@ -1284,22 +1330,24 @@ pub unsafe extern "C" fn nm_chunk_document_with_breadcrumbs(
     let Some(callback) = cb else {
         return NmStatus::ErrNull;
     };
-    let text = match unsafe { CStr::from_ptr(text_utf8) }.to_str() {
-        Ok(t) => t,
-        Err(_) => return NmStatus::ErrUtf8,
-    };
-    let chunks = chunk_document_with_breadcrumbs(text, max_chars, overlap_chars);
-    for chunk in chunks {
-        let len = chunk.len();
-        let Ok(cstr) = CString::new(chunk) else {
-            return NmStatus::ErrUtf8;
+    ffi_guard(|| {
+        let text = match unsafe { CStr::from_ptr(text_utf8) }.to_str() {
+            Ok(t) => t,
+            Err(_) => return NmStatus::ErrUtf8,
         };
-        let rc = callback(user_ctx, cstr.as_ptr(), len);
-        if rc != NmStatus::Ok as i32 {
-            return NmStatus::ErrIo;
+        let chunks = chunk_document_with_breadcrumbs(text, max_chars, overlap_chars);
+        for chunk in chunks {
+            let len = chunk.len();
+            let Ok(cstr) = CString::new(chunk) else {
+                return NmStatus::ErrUtf8;
+            };
+            let rc = callback(user_ctx, cstr.as_ptr(), len);
+            if rc != NmStatus::Ok as i32 {
+                return NmStatus::ErrIo;
+            }
         }
-    }
-    NmStatus::Ok
+        NmStatus::Ok
+    })
 }
 
 /// Profiles tabular or multi-record JSON documents into a compact UTF-8 summary written into
@@ -1318,28 +1366,33 @@ pub unsafe extern "C" fn nm_profile_structured_document(
     if text_utf8.is_null() || out_len.is_null() {
         return NmStatus::ErrNull;
     }
-    let text = match unsafe { CStr::from_ptr(text_utf8) }.to_str() {
-        Ok(t) => t,
-        Err(_) => return NmStatus::ErrUtf8,
-    };
-    let Some(summary) = profile_structured_document(text) else {
+    ffi_guard(|| {
+        let text = match unsafe { CStr::from_ptr(text_utf8) }.to_str() {
+            Ok(t) => t,
+            Err(_) => return NmStatus::ErrUtf8,
+        };
+        let Some(summary) = profile_structured_document(text) else {
+            unsafe {
+                *out_len = 0;
+                if !out_buf.is_null() && out_buf_cap > 0 {
+                    *out_buf = 0;
+                }
+            }
+            return NmStatus::Ok;
+        };
+        let bytes = summary.as_bytes();
         unsafe {
-            *out_len = 0;
+            *out_len = bytes.len();
         }
-        return NmStatus::Ok;
-    };
-    let bytes = summary.as_bytes();
-    unsafe {
-        *out_len = bytes.len();
-    }
-    if out_buf.is_null() || out_buf_cap < bytes.len() + 1 {
-        return NmStatus::ErrBufferTooSmall;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
-        *out_buf.add(bytes.len()) = 0;
-    }
-    NmStatus::Ok
+        if out_buf.is_null() || out_buf_cap < bytes.len() + 1 {
+            return NmStatus::ErrBufferTooSmall;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), bytes.len());
+            *out_buf.add(bytes.len()) = 0;
+        }
+        NmStatus::Ok
+    })
 }
 
 /// Reads current session memory footprint and counters.

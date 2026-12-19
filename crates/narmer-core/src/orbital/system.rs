@@ -48,12 +48,11 @@ pub fn parse_system_overflow(text: &str, max_section_chars: usize) -> SystemOver
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut remaining_prose = String::with_capacity(text.len());
 
-    // Pass 1: Extract every `<tools>...</tools>` block verbatim and strip it from prose.
+    // Pass 1: Extract every XML tool wrapper block verbatim (`<tools>`, `<tool_definitions>`,
+    // `<functions>`, `<available_tools>`, `<tool_declarations>`, with optional attributes).
     let mut cursor = 0usize;
-    while let Some(rel_open) = text[cursor..].find("<tools>") {
-        let open_start = cursor + rel_open;
-        let content_start = open_start + "<tools>".len();
-        if let Some(rel_close) = text[content_start..].find("</tools>") {
+    while let Some((open_start, content_start, close_tag)) = find_next_tool_xml_open(text, cursor) {
+        if let Some(rel_close) = text[content_start..].find(close_tag) {
             let close_start = content_start + rel_close;
             remaining_prose.push_str(&text[cursor..open_start]);
             remaining_prose.push('\n');
@@ -62,9 +61,9 @@ pub fn parse_system_overflow(text: &str, max_section_chars: usize) -> SystemOver
                 &mut tool_schemas,
                 &mut seen_names,
             );
-            cursor = close_start + "</tools>".len();
+            cursor = close_start + close_tag.len();
         } else {
-            // Unclosed `<tools>` tag: parse through end of string.
+            // Unclosed tool tag: parse through end of string.
             remaining_prose.push_str(&text[cursor..open_start]);
             extract_tools_from_slice(&text[content_start..], &mut tool_schemas, &mut seen_names);
             cursor = text.len();
@@ -133,10 +132,19 @@ pub fn extract_tool_content_words(name: &str, schema_json: &str) -> Vec<String> 
         extra.push(lower);
         push_identifier_subtokens(trimmed, &mut extra);
     }
-    // Also split sub-tokens from snake_case/camelCase identifiers inside schema words.
-    for w in &words {
-        if w.contains('_') || w.contains('-') {
-            push_identifier_subtokens(w, &mut extra);
+    // Also split sub-tokens from raw snake_case/kebab-case/camelCase identifiers inside schema
+    // JSON before lowercasing so camelCase parameter names (e.g. `maxOutputTokens`) are recallable.
+    for raw_tok in schema_json.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))) {
+        if raw_tok.len() < 3 || raw_tok.len() > 64 {
+            continue;
+        }
+        let has_delim = raw_tok.contains('_') || raw_tok.contains('-');
+        let has_camel = raw_tok
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+        if has_delim || has_camel {
+            push_identifier_subtokens(raw_tok, &mut extra);
         }
     }
     words.extend(extra);
@@ -185,7 +193,47 @@ pub(crate) fn push_identifier_subtokens(ident: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Extracts balanced JSON objects representing tools from inside a `<tools>` block.
+const TOOL_XML_TAGS: &[(&str, &str)] = &[
+    ("tools", "</tools>"),
+    ("tool_definitions", "</tool_definitions>"),
+    ("functions", "</functions>"),
+    ("available_tools", "</available_tools>"),
+    ("tool_declarations", "</tool_declarations>"),
+];
+
+/// Finds the earliest XML tool wrapper opening tag at or after `cursor`, supporting optional
+/// attributes (e.g. `<tools format="json">`). Returns `(open_start, content_start, close_tag)`.
+fn find_next_tool_xml_open(text: &str, cursor: usize) -> Option<(usize, usize, &'static str)> {
+    let bytes = text.as_bytes();
+    let mut best: Option<(usize, usize, &'static str)> = None;
+    for &(tag, close_tag) in TOOL_XML_TAGS {
+        let mut search_from = cursor;
+        while let Some(rel) = text[search_from..].find('<') {
+            let pos = search_from + rel;
+            let after_lt = pos + 1;
+            if text[after_lt..].starts_with(tag) {
+                let after_tag = after_lt + tag.len();
+                let next_b = bytes.get(after_tag).copied();
+                if matches!(next_b, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r'))
+                    && let Some(gt_rel) = text[after_tag..].find('>')
+                {
+                    let content_start = after_tag + gt_rel + 1;
+                    let cand = (pos, content_start, close_tag);
+                    if best.is_none_or(|b| cand.0 < b.0) {
+                        best = Some(cand);
+                    }
+                    break;
+                }
+            }
+            search_from = pos + 1;
+        }
+    }
+    best
+}
+
+/// Extracts balanced JSON objects representing tools from inside a tool wrapper slice,
+/// unwrapping container objects such as `{"function_declarations": [...]}`, `{"tools": [...]}`,
+/// or `{"functions": [...]}`.
 fn extract_tools_from_slice(
     slice: &str,
     out: &mut Vec<ParsedToolSchema>,
@@ -198,7 +246,9 @@ fn extract_tools_from_slice(
             && let Some(end) = find_balanced_json_object(bytes, i)
         {
             let raw = slice[i..=end].trim();
-            if let Some(parsed) = parse_tool_json_object(raw)
+            if let Some(arr_slice) = extract_tool_container_array(raw) {
+                extract_tools_from_slice(arr_slice, out, seen_names);
+            } else if let Some(parsed) = parse_tool_json_object(raw)
                 && seen_names.insert(parsed.name.clone())
             {
                 out.push(parsed);
@@ -210,8 +260,25 @@ fn extract_tools_from_slice(
     }
 }
 
-/// Scans prose outside `<tools>` blocks for standalone top-level JSON tool objects, stripping
-/// recognized tool schemas from the returned prose while preserving ordinary prose/JSON intact.
+/// Extracts the inner array slice `[...]` from a tool wrapper object such as Gemini's
+/// `{"function_declarations": [...]}` or `{"tools": [...]}` / `{"functions": [...]}`.
+fn extract_tool_container_array(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    for key in ["function_declarations", "tools", "functions"] {
+        if let Some(val_start) = find_top_level_key_value_start(bytes, key)
+            && bytes.get(val_start) == Some(&b'[')
+            && let Some(val_end) = skip_json_value(bytes, val_start)
+            && val_end > val_start + 1
+        {
+            return Some(&raw[val_start + 1..val_end - 1]);
+        }
+    }
+    None
+}
+
+/// Scans prose outside `<tools>` blocks for standalone top-level JSON tool objects (or wrapper
+/// containers like `{"function_declarations": [...]}`), stripping recognized tool schemas from
+/// the returned prose while preserving ordinary prose/JSON intact.
 fn extract_standalone_json_tools(
     text: &str,
     out: &mut Vec<ParsedToolSchema>,
@@ -228,7 +295,26 @@ fn extract_standalone_json_tools(
             && let Some(end) = find_balanced_json_object(bytes, i)
         {
             let raw = text[i..=end].trim();
-            if looks_like_tool_declaration(raw)
+            if let Some(arr_slice) = extract_tool_container_array(raw) {
+                let mut temp = Vec::new();
+                let mut temp_seen = seen_names.clone();
+                extract_tools_from_slice(arr_slice, &mut temp, &mut temp_seen);
+                let has_valid_tools = temp
+                    .iter()
+                    .any(|t| looks_like_tool_declaration(&t.raw_schema));
+                if has_valid_tools {
+                    prose.push_str(&text[last_copied..i]);
+                    prose.push('\n');
+                    for parsed in temp {
+                        if seen_names.insert(parsed.name.clone()) {
+                            out.push(parsed);
+                        }
+                    }
+                    i = end + 1;
+                    last_copied = i;
+                    continue;
+                }
+            } else if looks_like_tool_declaration(raw)
                 && let Some(parsed) = parse_tool_json_object(raw)
             {
                 prose.push_str(&text[last_copied..i]);
@@ -292,7 +378,10 @@ fn find_balanced_json_object(bytes: &[u8], start: usize) -> Option<usize> {
 /// Conservative check preventing arbitrary JSON examples in prose from being misclassified as tools.
 fn looks_like_tool_declaration(raw: &str) -> bool {
     let has_fn_wrapper = raw.contains("\"type\"") && raw.contains("\"function\"");
-    let has_schema_key = raw.contains("\"parameters\"") || raw.contains("\"input_schema\"");
+    let has_schema_key = raw.contains("\"parameters\"")
+        || raw.contains("\"input_schema\"")
+        || raw.contains("\"inputSchema\"")
+        || raw.contains("\"parametersJsonSchema\"");
     raw.contains("\"name\"") && (has_fn_wrapper || has_schema_key)
 }
 
@@ -460,28 +549,65 @@ fn decode_json_string_bytes(bytes: &[u8], quote_pos: usize) -> Option<(String, u
                 b'"' => out.push('"'),
                 b'\\' => out.push('\\'),
                 b'/' => out.push('/'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0C'),
                 b'n' => out.push('\n'),
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'u' if i + 4 < bytes.len() => {
                     if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 5])
                         && let Ok(code) = u32::from_str_radix(hex, 16)
-                        && let Some(ch) = char::from_u32(code)
                     {
-                        out.push(ch);
+                        // Handle UTF-16 surrogate pairs (`\uD800..\uDBFF` + `\uDC00..\uDFFF`).
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && i + 10 < bytes.len()
+                            && bytes[i + 5] == b'\\'
+                            && bytes[i + 6] == b'u'
+                            && let Ok(lo_hex) = std::str::from_utf8(&bytes[i + 7..i + 11])
+                            && let Ok(lo) = u32::from_str_radix(lo_hex, 16)
+                            && (0xDC00..=0xDFFF).contains(&lo)
+                        {
+                            let cp = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                            i += 10;
+                        } else if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i += 4;
+                        } else {
+                            i += 4;
+                        }
+                    } else {
+                        i += 4;
                     }
-                    i += 4;
                 }
                 other => out.push(other as char),
             }
             i += 1;
             continue;
         }
-        // Preserve valid UTF-8 multi-byte sequences cleanly.
-        let rest = std::str::from_utf8(&bytes[i..]).ok()?;
-        let ch = rest.chars().next()?;
+        // O(1) ASCII fast path; for multi-byte UTF-8 only validate the 1..=4 byte sequence.
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        let width = match b {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return None,
+        };
+        if i + width > bytes.len() {
+            return None;
+        }
+        let ch = std::str::from_utf8(&bytes[i..i + width])
+            .ok()?
+            .chars()
+            .next()?;
         out.push(ch);
-        i += ch.len_utf8();
+        i += width;
     }
     None
 }
@@ -495,23 +621,27 @@ fn concise_first_sentence(desc: &str, max_chars: usize) -> String {
         .split_once(". ")
         .map(|(a, _)| a)
         .unwrap_or(&collapsed);
-    let mut out = String::new();
-    for ch in first.chars() {
-        if out.chars().count() + 1 >= max_chars {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
+    let total_chars = first.chars().count();
+    if total_chars <= max_chars {
+        return first.trim_end_matches('.').trim().to_string();
     }
-    out.trim_end_matches('.').trim().to_string()
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = first.chars().take(keep).collect();
+    let trimmed = prefix.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("{trimmed}...")
 }
 
 /// Splits non-tool system instructions on markdown headings (`# `, `## `, `### `) and paragraph
-/// boundaries, carrying the active heading breadcrumb onto continuation chunks.
+/// boundaries, carrying the active heading breadcrumb onto continuation chunks while ignoring
+/// `#` comments inside fenced code blocks.
 fn split_system_sections(text: &str, max_chars: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut active_heading = String::new();
     let mut cur = String::new();
+    let mut in_code_fence = false;
 
     let flush = |cur: &mut String, out: &mut Vec<String>| {
         let trimmed = cur.trim();
@@ -524,9 +654,13 @@ fn split_system_sections(text: &str, max_chars: usize) -> Vec<String> {
     for raw_line in text.lines() {
         let line = raw_line.trim_end();
         let trimmed = line.trim();
-        let is_heading = trimmed.starts_with("# ")
-            || trimmed.starts_with("## ")
-            || trimmed.starts_with("### ");
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+        }
+        let is_heading = !in_code_fence
+            && (trimmed.starts_with("# ")
+                || trimmed.starts_with("## ")
+                || trimmed.starts_with("### "));
 
         if is_heading {
             flush(&mut cur, &mut out);
@@ -624,5 +758,43 @@ Always run tests before declaring a task complete.
         assert_eq!(split.tool_schemas.len(), 1);
         assert_eq!(split.tool_schemas[0].name, "search_docs");
         assert!(!split.system_sections.iter().any(|s| s.contains("search_docs")));
+    }
+
+    #[test]
+    fn parses_gemini_mcp_xml_variants_surrogates_camelcase_and_code_fences() {
+        let prompt = r#"# Setup
+Run checks carefully:
+```bash
+# not a heading inside code fence
+echo ok
+```
+
+<tool_definitions format="json">
+{"function_declarations": [
+  {"name": "fetchOrderStatus", "description": "Inspect order status \uD83D\uDE80 with an intentionally very long description that should end with a clean ellipsis when truncated to budget", "parametersJsonSchema": {"type": "object", "properties": {"maxOutputTokens": {"type": "integer"}}}},
+  {"name": "mcp_query_db", "description": "Query database via MCP.", "inputSchema": {"type": "object", "properties": {"tableName": {"type": "string"}}}}
+]}
+</tool_definitions>
+"#;
+        let split = parse_system_overflow(prompt, 1200);
+        assert_eq!(split.tool_schemas.len(), 2);
+        assert_eq!(split.tool_schemas[0].name, "fetchOrderStatus");
+        assert!(split.tool_schemas[0].description.contains('🚀'));
+        assert_eq!(split.tool_schemas[1].name, "mcp_query_db");
+        assert!(
+            !split.system_sections.iter().any(|s| s.starts_with("# not a heading")),
+            "fenced comment split into section: {:?}",
+            split.system_sections
+        );
+
+        let dir = format_tool_directory(&split.tool_schemas, 512);
+        assert!(dir.contains("..."), "expected ellipsis in truncated dir: {dir}");
+
+        let toks = extract_tool_content_words(
+            &split.tool_schemas[0].name,
+            &split.tool_schemas[0].raw_schema,
+        );
+        assert!(toks.contains(&"output".to_string()), "missing camelCase param subtoken: {toks:?}");
+        assert!(toks.contains(&"tokens".to_string()), "missing camelCase param subtoken: {toks:?}");
     }
 }

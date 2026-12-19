@@ -579,7 +579,9 @@ impl HeadField {
                 w.mass = mass[i];
                 w.pos = true_pos[i];
                 w.read_ema = read_ema[i];
+                w.monopoly_steps = 0;
                 w.topic_id = topics[i];
+                w.birth_step = true_pos[i].max(0.0) as u64;
             } else {
                 let k_pre = self.alloc_vec_from(&k_pre_flat[off..off + d]);
                 let v = self.alloc_vec_from(&v_flat[off..off + d]);
@@ -600,6 +602,7 @@ impl HeadField {
         self.well_mass.extend_from_slice(&mass[..new_count]);
         self.well_read_ema.clear();
         self.well_read_ema.extend_from_slice(&read_ema[..new_count]);
+        self.has_nonzero_read = read_ema[..new_count].iter().any(|&r| r > 0.0);
         self.well_topic.clear();
         self.well_topic.extend_from_slice(&topics[..new_count]);
         self.well_gram_updates.clear();
@@ -1440,6 +1443,7 @@ impl HeadField {
     /// Writes this head's dense materialized `(K, V)` directly into interleaved per-layer
     /// output buffers (`[slot * row_stride + head_offset .. + head_dim]`) with zero intermediate
     /// `MaterializedFrame` allocation or second pass copy.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn materialize_dense_into_strided(
         &self,
         true_len: u64,
@@ -1448,7 +1452,20 @@ impl HeadField {
         v_dst: &mut [f32],
         head_offset: usize,
         row_stride: usize,
+        max_slots: usize,
     ) {
+        let head_slots = self.total_slots();
+        assert!(
+            head_slots <= max_slots,
+            "head total_slots ({head_slots}) exceeds allocated frame slots ({max_slots})"
+        );
+        let required = max_slots * row_stride;
+        assert!(
+            k_dst.len() >= required && v_dst.len() >= required,
+            "destination slice too small: k={}, v={}, required={required}",
+            k_dst.len(),
+            v_dst.len()
+        );
         let gist_true_pos: Vec<f64> = self.wells.iter().map(|w| w.pos).collect();
         let effective_span =
             self.wells.len() + self.recalled.len() + self.bridge.len() + self.window.len();
@@ -1569,6 +1586,13 @@ impl HeadField {
                 k_dst[dst..dst + d].copy_from_slice(&w.k_post);
             }
             v_dst[dst..dst + d].copy_from_slice(&w.v);
+            slot += 1;
+        }
+        // Zero any trailing slots when heads are ragged so reused buffers never leak stale KV.
+        while slot < max_slots {
+            let dst = slot * row_stride + head_offset;
+            k_dst[dst..dst + d].fill(0.0);
+            v_dst[dst..dst + d].fill(0.0);
             slot += 1;
         }
     }
@@ -1776,10 +1800,13 @@ impl SemanticField {
     /// Spills all per-head gist wells to `path` on NVMe and releases host RAM for wells + Gram caches.
     pub fn spill_gist_to_nvme(&mut self, path: &Path) -> io::Result<u64> {
         if self.gist_spilled {
-            if self.gist_spill_path.as_deref() == Some(path) {
+            let all_empty = self.heads.iter().all(|h| h.wells.is_empty());
+            if all_empty && self.gist_spill_path.as_deref() == Some(path) {
                 return Ok(self.gist_spill_bytes);
             }
-            self.load_gist_from_nvme()?;
+            if all_empty {
+                self.load_gist_from_nvme()?;
+            }
         }
         let tuples: Vec<(&[Well], u64, u64, u64)> =
             self.heads.iter().map(HeadField::spill_tuple).collect();
@@ -2000,18 +2027,27 @@ impl SemanticField {
         deferred: bool,
     ) {
         let count = token_ids.len();
-        debug_assert_eq!(layer_ks.len(), self.cfg.num_global_layers);
-        debug_assert_eq!(layer_vs.len(), self.cfg.num_global_layers);
-        debug_assert_eq!(stored_positions.len(), count);
+        assert_eq!(layer_ks.len(), self.cfg.num_global_layers);
+        assert_eq!(layer_vs.len(), self.cfg.num_global_layers);
+        assert_eq!(stored_positions.len(), count);
         if count == 0 {
             return;
-        }
-        if !deferred && self.gist_spilled {
-            let _ = self.load_gist_from_nvme();
         }
         let d = self.cfg.head_dim;
         let kv_heads = self.cfg.num_kv_heads;
         let row_w = kv_heads * d;
+        let expected_elems = count * row_w;
+        for l in 0..self.cfg.num_global_layers {
+            assert!(
+                layer_ks[l].len() >= expected_elems && layer_vs[l].len() >= expected_elems,
+                "planar batch slice too short at layer {l}: k={}, v={}, needed={expected_elems}",
+                layer_ks[l].len(),
+                layer_vs[l].len()
+            );
+        }
+        if !deferred && self.gist_spilled {
+            let _ = self.load_gist_from_nvme();
+        }
         let base_true_pos = self.true_len;
         let has_sinks = !self.sink_tokens.is_empty();
         let sinks: Vec<bool> = if has_sinks {
@@ -2220,12 +2256,17 @@ impl SemanticField {
         layer_v: &mut [Vec<f32>],
     ) -> usize {
         let num_layers = self.cfg.num_global_layers;
-        debug_assert_eq!(layer_k.len(), num_layers);
-        debug_assert_eq!(layer_v.len(), num_layers);
+        assert_eq!(layer_k.len(), num_layers);
+        assert_eq!(layer_v.len(), num_layers);
         let kv_heads = self.cfg.num_kv_heads;
         let d = self.cfg.head_dim;
         let row_w = kv_heads * d;
-        let n_slots = self.heads.first().map_or(0, HeadField::total_slots);
+        let n_slots = self
+            .heads
+            .iter()
+            .map(HeadField::total_slots)
+            .max()
+            .unwrap_or(0);
         let needed = n_slots * row_w;
         if n_slots == 0 || num_layers == 0 {
             for l in 0..num_layers {
@@ -2272,6 +2313,7 @@ impl SemanticField {
                     v_slice,
                     h * d,
                     row_w,
+                    n_slots,
                 );
             }
         });

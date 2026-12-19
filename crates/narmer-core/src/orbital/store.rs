@@ -306,6 +306,7 @@ impl OrbitalStore {
         if idx >= self.emb_slot.len() {
             return;
         }
+        let normed = normalize_l2_vec(embedding);
         // Remove any existing embedding from centroid / byte accounting.
         let existing_slot = self.emb_slot[idx];
         if existing_slot != u32::MAX {
@@ -324,7 +325,7 @@ impl OrbitalStore {
             self.embedding_bytes = self
                 .embedding_bytes
                 .saturating_sub(d * std::mem::size_of::<f32>());
-            if normalize_l2_vec(embedding).is_none() {
+            if normed.is_none() {
                 // Clearing an existing slab entry: zero it and unlink slot.
                 self.emb_slab[start..start + d].fill(0.0);
                 self.emb_slot[idx] = u32::MAX;
@@ -343,7 +344,7 @@ impl OrbitalStore {
             }
         }
 
-        let Some(normed) = normalize_l2_vec(embedding) else {
+        let Some(normed) = normed else {
             self.centroid_dirty = true;
             return;
         };
@@ -545,11 +546,12 @@ impl OrbitalStore {
         self.next_id += 1;
 
         let supersedes = if let Some(ref sk) = subject_key {
-            if let Some(&prev_id) = self.subject_latest.get(sk) {
+            if let Some(slot) = self.subject_latest.get_mut(sk.as_str()) {
+                let prev_id = *slot;
+                *slot = id;
                 if let Some(prev_meta) = self.metas.get_mut(prev_id as usize) {
                     prev_meta.superseded_by = Some(id);
                 }
-                self.subject_latest.insert(sk.clone(), id);
                 Some(prev_id)
             } else {
                 self.subject_latest.insert(sk.clone(), id);
@@ -560,21 +562,26 @@ impl OrbitalStore {
         };
 
         // Update inverted term index with per-record term frequency.
-        let mut tf_map: HashMap<&str, u16> = HashMap::new();
+        let mut tf_map: HashMap<&str, u16> = HashMap::with_capacity(content_words.len().min(64));
         for w in content_words {
-            *tf_map.entry(w.as_str()).or_insert(0) =
-                tf_map.get(w.as_str()).copied().unwrap_or(0).saturating_add(1);
+            let c = tf_map.entry(w.as_str()).or_insert(0);
+            *c = c.saturating_add(1);
         }
         for (term, tf) in tf_map {
-            self.inverted
-                .entry(term.to_string())
-                .or_default()
-                .push((id, tf));
+            if let Some(postings) = self.inverted.get_mut(term) {
+                postings.push((id, tf));
+            } else {
+                self.inverted.insert(term.to_string(), vec![(id, tf)]);
+            }
         }
 
         // Update entity graph index.
         for ent in &entities {
-            self.entity_index.entry(ent.clone()).or_default().push(id);
+            if let Some(list) = self.entity_index.get_mut(ent.as_str()) {
+                list.push(id);
+            } else {
+                self.entity_index.insert(ent.clone(), vec![id]);
+            }
         }
 
         let content_word_count = content_words.len().min(u32::MAX as usize) as u32;
@@ -612,7 +619,7 @@ impl OrbitalStore {
             return Ok(0);
         }
         let has_spill = self.spill_file.is_some();
-        if !has_spill && self.ram_budget_bytes == usize::MAX {
+        if !has_spill {
             return Ok(0);
         }
 
@@ -637,10 +644,6 @@ impl OrbitalStore {
                 break;
             }
             let already_spilled = self.metas[id as usize].disk_loc.is_some();
-            if !has_spill && !already_spilled {
-                // Ephemeral in-memory store with no spill path: keep payloads intact.
-                continue;
-            }
             let Some(payload) = self.hot_payloads.remove(&id) else {
                 continue;
             };
@@ -761,28 +764,54 @@ impl OrbitalStore {
         if id >= self.next_id {
             self.next_id = id + 1;
         }
-        // Rebuild inverted index from statement text (when payload exists).
+        // Rebuild inverted index from statement text (when payload exists), preserving boosted
+        // exact tool names and snake/kebab/camelCase sub-tokens for `ToolSchema` records.
         if let Some(ref p) = payload {
-            let content_words = crate::orbital::gate::extract_content_words(&p.statement);
-            let mut tf_map: HashMap<&str, u16> = HashMap::new();
+            let content_words = if meta.role == RecordRole::ToolSchema {
+                let tool_name = p
+                    .prev_span
+                    .strip_prefix("Tool: ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::orbital::system::parse_tool_json_object(&p.statement)
+                            .map(|t| t.name)
+                    })
+                    .unwrap_or_default();
+                crate::orbital::system::extract_tool_content_words(&tool_name, &p.statement)
+            } else {
+                crate::orbital::gate::extract_content_words(&p.statement)
+            };
+            let mut tf_map: HashMap<&str, u16> =
+                HashMap::with_capacity(content_words.len().min(64));
             for w in &content_words {
-                *tf_map.entry(w.as_str()).or_insert(0) =
-                    tf_map.get(w.as_str()).copied().unwrap_or(0).saturating_add(1);
+                let c = tf_map.entry(w.as_str()).or_insert(0);
+                *c = c.saturating_add(1);
             }
             for (term, tf) in tf_map {
-                self.inverted
-                    .entry(term.to_string())
-                    .or_default()
-                    .push((id, tf));
+                if let Some(postings) = self.inverted.get_mut(term) {
+                    postings.push((id, tf));
+                } else {
+                    self.inverted.insert(term.to_string(), vec![(id, tf)]);
+                }
             }
         }
         for ent in &meta.entities {
-            self.entity_index.entry(ent.clone()).or_default().push(id);
+            if let Some(list) = self.entity_index.get_mut(ent.as_str()) {
+                list.push(id);
+            } else {
+                self.entity_index.insert(ent.clone(), vec![id]);
+            }
         }
         if let Some(ref sk) = meta.subject_key
             && meta.superseded_by.is_none()
         {
-            self.subject_latest.insert(sk.clone(), id);
+            if let Some(slot) = self.subject_latest.get_mut(sk.as_str()) {
+                *slot = id;
+            } else {
+                self.subject_latest.insert(sk.clone(), id);
+            }
         }
         self.total_content_words = self
             .total_content_words

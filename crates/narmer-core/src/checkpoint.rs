@@ -7,9 +7,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::codec::{
-    MAX_DECODE_COUNT, read_bf16_vec, read_bounded_count, read_f32, read_f32_vec, read_f64,
-    read_i32, read_opt_str, read_opt_u64, read_str, read_u8, read_u16, read_u32, read_u64,
-    write_bf16_slice, write_f32, write_f32_slice, write_f64, write_i32, write_opt_str,
+    MAX_DECODE_COUNT, checked_u32, read_bf16_vec, read_bounded_count, read_f32, read_f32_vec,
+    read_f64, read_i32, read_opt_str, read_opt_u64, read_str, read_u8, read_u16, read_u32,
+    read_u64, write_bf16_slice, write_f32, write_f32_slice, write_f64, write_i32, write_opt_str,
     write_opt_u64, write_str, write_u8, write_u16, write_u32, write_u64,
 };
 use crate::config::NarmerConfig;
@@ -76,7 +76,7 @@ pub(crate) fn save_session_checkpoint(
     }
 
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
     let tmp_path = std::path::PathBuf::from(tmp_os);
 
     let write_res = (|| -> io::Result<u64> {
@@ -94,10 +94,10 @@ pub(crate) fn save_session_checkpoint(
         w.write_all(CKPT_MAGIC)?;
         write_u32(&mut w, CKPT_VERSION)?;
         write_u32(&mut w, flags)?;
-        write_u32(&mut w, cfg.num_global_layers as u32)?;
-        write_u32(&mut w, cfg.num_kv_heads as u32)?;
-        write_u32(&mut w, cfg.head_dim as u32)?;
-        write_u32(&mut w, cfg.rotary_dim as u32)?;
+        write_u32(&mut w, checked_u32(cfg.num_global_layers, "num_global_layers")?)?;
+        write_u32(&mut w, checked_u32(cfg.num_kv_heads, "num_kv_heads")?)?;
+        write_u32(&mut w, checked_u32(cfg.head_dim, "head_dim")?)?;
+        write_u32(&mut w, checked_u32(cfg.rotary_dim, "rotary_dim")?)?;
         write_u32(&mut w, cfg.rope_layout as u32)?;
 
         // Session scalars & sink tokens
@@ -107,14 +107,14 @@ pub(crate) fn save_session_checkpoint(
 
         let mut sinks: Vec<u32> = field.sink_tokens().iter().copied().collect();
         sinks.sort_unstable();
-        write_u32(&mut w, sinks.len() as u32)?;
+        write_u32(&mut w, checked_u32(sinks.len(), "sink_tokens")?)?;
         for s in sinks {
             write_u32(&mut w, s)?;
         }
 
-        write_u32(&mut w, recent_query_terms.len() as u32)?;
+        write_u32(&mut w, checked_u32(recent_query_terms.len(), "recent_query_terms")?)?;
         for turn_terms in recent_query_terms {
-            write_u32(&mut w, turn_terms.len() as u32)?;
+            write_u32(&mut w, checked_u32(turn_terms.len(), "turn_terms")?)?;
             for t in turn_terms {
                 write_str(&mut w, t)?;
             }
@@ -122,11 +122,11 @@ pub(crate) fn save_session_checkpoint(
 
         // Tier 1 heads
         let heads = field.heads();
-        write_u32(&mut w, heads.len() as u32)?;
+        write_u32(&mut w, checked_u32(heads.len(), "heads")?)?;
         for head in heads {
             // Anchor
             let anchor = head.anchor();
-            write_u32(&mut w, anchor.len() as u32)?;
+            write_u32(&mut w, checked_u32(anchor.len(), "anchor")?)?;
             for a in anchor {
                 write_f32_slice(&mut w, &a.k_pre)?;
                 write_f32_slice(&mut w, &a.v)?;
@@ -136,7 +136,7 @@ pub(crate) fn save_session_checkpoint(
             // Gist wells + counters
             let (wells, total_merges, total_filtered_sinks, total_monopoly_releases) =
                 head.spill_tuple();
-            write_u32(&mut w, wells.len() as u32)?;
+            write_u32(&mut w, checked_u32(wells.len(), "gist wells")?)?;
             write_u64(&mut w, total_merges)?;
             write_u64(&mut w, total_filtered_sinks)?;
             write_u64(&mut w, total_monopoly_releases)?;
@@ -159,21 +159,21 @@ pub(crate) fn save_session_checkpoint(
 
             // Bridge
             let bridge = head.bridge();
-            write_u32(&mut w, bridge.len() as u32)?;
+            write_u32(&mut w, checked_u32(bridge.len(), "bridge")?)?;
             for entry in bridge {
                 write_window_entry(&mut w, entry)?;
             }
 
             // Window
             let window = head.window();
-            write_u32(&mut w, window.len() as u32)?;
+            write_u32(&mut w, checked_u32(window.len(), "window")?)?;
             for entry in window {
                 write_window_entry(&mut w, entry)?;
             }
 
             // Codebook
             let (cb_count, cb_centroids, cb_last_active, cb_focus_ema) = head.codebook().snapshot();
-            write_u32(&mut w, cb_count as u32)?;
+            write_u32(&mut w, checked_u32(cb_count, "codebook")?)?;
             write_f32_slice(&mut w, cb_centroids)?;
             for &t in cb_last_active {
                 write_u64(&mut w, t)?;
@@ -184,7 +184,7 @@ pub(crate) fn save_session_checkpoint(
         // Tier 2 OrbitalStore (streamed per record so paged cold payloads do not spike RAM)
         write_u64(&mut w, orbital.evicted_records())?;
         let n_records = orbital.len();
-        write_u32(&mut w, n_records as u32)?;
+        write_u32(&mut w, checked_u32(n_records, "orbital records")?)?;
         for idx in 0..n_records {
             let meta = orbital.metas()[idx].clone();
             let emb: Option<Vec<f32>> = orbital.embedding(meta.id).map(<[f32]>::to_vec);
@@ -195,7 +195,7 @@ pub(crate) fn save_session_checkpoint(
             write_u64(&mut w, meta.turn_id)?;
             write_i32(&mut w, meta.timestamp_day)?;
             write_u8(&mut w, meta.role as u8)?;
-            write_u32(&mut w, meta.entities.len() as u32)?;
+            write_u32(&mut w, checked_u32(meta.entities.len(), "entities")?)?;
             for e in &meta.entities {
                 write_str(&mut w, e)?;
             }
@@ -212,7 +212,7 @@ pub(crate) fn save_session_checkpoint(
                     write_str(&mut w, &p.statement)?;
                     write_str(&mut w, &p.turn_text)?;
                     write_str(&mut w, &p.prev_span)?;
-                    write_u32(&mut w, p.key_sig.len() as u32)?;
+                    write_u32(&mut w, checked_u32(p.key_sig.len(), "key_sig")?)?;
                     write_f32_slice(&mut w, &p.key_sig)?;
                 }
                 None => write_u8(&mut w, 0)?,
@@ -220,7 +220,7 @@ pub(crate) fn save_session_checkpoint(
 
             match emb {
                 Some(e) => {
-                    write_u32(&mut w, e.len() as u32)?;
+                    write_u32(&mut w, checked_u32(e.len(), "embedding")?)?;
                     write_f32_slice(&mut w, &e)?;
                 }
                 None => write_u32(&mut w, 0)?,
@@ -241,7 +241,11 @@ pub(crate) fn save_session_checkpoint(
     if was_spilled
         && let Some(sp) = spill_path_restore
     {
-        let _ = field.spill_gist_to_nvme(&sp);
+        if write_res.is_ok() {
+            field.spill_gist_to_nvme(&sp)?;
+        } else {
+            let _ = field.spill_gist_to_nvme(&sp);
+        }
     }
     write_res
 }
@@ -272,6 +276,12 @@ pub(crate) fn load_session_checkpoint(
         ));
     }
     let flags = read_u32(&mut r)?;
+    if (flags & !FLAG_GIST_BF16) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported narmer session checkpoint flags 0x{flags:x}"),
+        ));
+    }
     let use_bf16 = (flags & FLAG_GIST_BF16) != 0;
 
     let num_layers = read_u32(&mut r)? as usize;
@@ -359,7 +369,12 @@ pub(crate) fn load_session_checkpoint(
             } else {
                 (read_f32_vec(&mut r, head_dim)?, read_f32_vec(&mut r, head_dim)?)
             };
-            let k_norm = read_f32(&mut r)?;
+            let saved_k_norm = read_f32(&mut r)?;
+            let k_norm = if use_bf16 {
+                crate::codebook::l2_norm(&k_pre)
+            } else {
+                saved_k_norm
+            };
             let mass = read_f32(&mut r)?;
             let pos = read_f64(&mut r)?;
             let read_ema = read_f32(&mut r)?;
@@ -423,8 +438,16 @@ pub(crate) fn load_session_checkpoint(
 
     let evicted = read_u64(&mut r)?;
     let n_records = read_bounded_count(&mut r, MAX_DECODE_COUNT, "orbital record")?;
-    for _ in 0..n_records {
+    for expected_idx in 0..n_records {
         let id = read_u64(&mut r)?;
+        if id != expected_idx as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "non-contiguous orbital record id {id} at index {expected_idx} in checkpoint"
+                ),
+            ));
+        }
         let rec_true_pos = read_u64(&mut r)?;
         let rec_turn_id = read_u64(&mut r)?;
         let timestamp_day = read_i32(&mut r)?;
@@ -494,7 +517,7 @@ pub(crate) fn load_session_checkpoint(
         };
         orbital.restore_checkpoint_record(meta, payload, emb.as_deref())?;
     }
-    orbital.set_evicted_records(evicted);
+    orbital.set_evicted_records(evicted.saturating_add(orbital.evicted_records()));
 
     Ok(RestoredSessionMeta {
         turn_id,

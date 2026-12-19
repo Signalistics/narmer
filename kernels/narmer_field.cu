@@ -1,7 +1,7 @@
 // CUDA entry translation unit for narmer GPU kernels (sm_80 .. sm_121).
 // Compile with: nvcc -arch=sm_121 -O3 --shared -Xcompiler -fPIC narmer_field.cu -o libnarmer_cuda.so
 // Or JIT via NVRTC using NARMER_COMMON_H + NARMER_CUDA_SRC.
-// Copyright (c) 2026 Signalistics (MIT License).
+// Copyright (c) 2026 Signalistics (MITNC-1.0 / LicenseRef-MITNC-1.0; see LICENSE).
 
 #include "narmer_common.h"
 

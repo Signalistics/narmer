@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.6.0] - 2026-12-19
+
+### Added
+- `narmer-core` (`orbital/document.rs`): Added structural document chunkers and profilers for multi-file code bundles & `git diff` (`[File: path/to/file.ext]` breadcrumbs), turn-paired JSON conversation arrays and object-wrapped multi-session chat logs (`[Dialogue Session #N | <date>]`), exact container-stack minified JSON entity boundaries, RFC-4180 quote-aware comma/semicolon CSV parsing with comment/`sep=` preamble skipping, JSONL/NDJSON entity-scope profiling, Markdown heading breadcrumb flushing with code-fence tracking, and embedded chapter/appendix-numbered table continuation headers (`Table 4-2`, `Table A.1`) preserved up to `240` bytes.
+- `narmer-core` (`orbital/gate.rs`, `orbital/recall.rs`): Added Unicode & PDF lexical normalization (ligatures `ff/fi/fl/ffi/ffl`, soft hyphens, zero-width chars, Unicode hyphens, fullwidth ASCII, non-ASCII case folding), overlapping CJK character-bigram tokenization and unspaced CJK sentence splitting (`。！？`), rare opaque-code & ALL-CAPS hyphenated-code rescue (`IE-CE`, `UTF-8`), conjunctive dual-code join bonus, rare short-label & comma-tuple glossary lifts, enumerated/bulleted checklist per-clause lift, same-table continuation lift, zero-spike starved-entity coverage lift for comparative multi-entity queries, and verbatim subsumption deduplication in `pack_reranked_jobs`.
+- `narmer-core` (`orbital/system.rs`, `orbital/store.rs`): Expanded `<tools>` overflow parsing to support `<tool_definitions>`, `<functions>`, `<available_tools>`, `<tool_declarations>`, Gemini `function_declarations`/`tools`/`functions` containers, MCP `inputSchema` / `parametersJsonSchema`, O(N) ASCII-fast-path JSON string decoding with UTF-16 surrogates, raw camelCase parameter sub-token indexing, and `ToolSchema` inverted-index preservation across `NMS1` checkpoint restore.
+- `docs/`: Added dedicated [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) covering the two-tier architecture, sparse-attention/KV-paging comparison, zero-copy PCIe & TP/EP model, version-by-version benchmark ledger, and `NarmerConfig` reference.
+
+### Changed
+- **License:** Relicense `v0.6.0` and subsequent releases from `MIT` to **`MITNC-1.0`** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, permissive source-available terms excluding Anthropic, PBC; prior tagged commits `v0.1.0`–`v0.5.1` remain under `MIT`). Updated `Cargo.toml` manifests (`license-file = "LICENSE"`) and C/HIP/CUDA source headers.
+- `narmer-core`: Tuned default MMR parameters (`recall_mmr_lambda = 0.85`, `recall_mmr_min_gain = 0.47`) and upgraded `pack_reranked_jobs` MMR to an incremental `O(K · N · D)` `cand_max_sim` cache; eliminated redundant hot-path `String` allocations and double hash lookups in `OrbitalStore`, early-returned `enforce_ram_budget` when spill-free, and bounded `asks_history` entity-graph expansion.
+- `Cargo.toml`: Cleaned unused workspace/crate dependencies and inherited `repository.workspace = true` across all workspace crates (zero warnings on Rust 1.99–1.100).
+
+### Fixed
+- `narmer-core` (`pool.rs`, `field.rs`, `field_spill.rs`, `checkpoint.rs`, `config.rs`, `document.rs`):
+  - Fixed panic-induced deadlock/UAF risk in `pool::parallel_for` with RAII `Drop` guards and `catch_unwind` propagation.
+  - Replaced `debug_assert_eq!` with runtime bounds checks and ragged-head tail zeroing in `materialize_layers_dense_interleaved_into`; refreshed `has_nonzero_read`/`monopoly_steps`/`birth_step` in `HeadField::apply_external_merge`.
+  - Made NVMe gist spill and `NMS1` checkpoint writes atomic via PID-scoped `.tmp.<pid>` + rename, recomputed BF16 `k_norm` on reload, guarded `spill_gist_to_nvme` against stale spill flags on I/O errors, validated contiguous record IDs & unknown flags on `NMS1` restore, and added overflow guards in `NarmerConfig::validate`.
+  - Fixed runtime UTF-8 slice-boundary panics on non-ASCII table headers, JSON string unescaping, and tabular preamble stripping; guarded synthetic `[File: ...]`/`[JSON ...]`/`[Dialogue ...]` breadcrumbs from colliding with conversational supersession keys.
+- `narmer-ffi`: Wrapped all exported C ABI entry points in `ffi_guard` `catch_unwind` boundaries, returned `NM_ERR_IO` from `nm_session_materialize_*` while Tier-1 gist is spilled to NVMe, fixed UTF-8 truncation/NUL-termination in `nm_session_tool_directory` and `nm_profile_structured_document`, and added `checked_mul` overflow guards.
+
+### Benchmarks (`v0.6.0` Qualification)
+- **Full `503/503` LongBench v2 (`Swift-Qwen4-35B-A3B`, `135.05M` tokens, max `4.52M`, `0` skipped, `20.45 GiB` VRAM, `964.6 ms` avg rehydrate, `75.8 tok/s` R9700):** **`56.5%` (`284/503`)** — up **`+3.8 pp` (`+19` items)** over raw `v0.5.1` (`265/503 = 52.7%`) and **`+1.8 pp` (`+9` items)** over profiler-patched `v0.5.1` (`275/503 = 54.7%`), with **zero regressions across all 6 domains** (`Code 70.0%`, `Long-dialogue 66.7%`, `Long ICL 60.5%`, `Structured Data 57.6%`, `Single-Doc 52.6%`, `Multi-Doc 50.4%`) and gains on both Easy (`59.9%`) and Hard (`54.3%`).
+- **Length bands (`v0.6.0` vs raw `v0.5.1`):** `<= 64K` **`60.4%` (`110/182`, `+7.1 pp`)**, `64K–128K` **`50.0%` (`48/96`, `+7.3 pp`)**, `128K–256K` **`54.1%` (`66/122`)**, `256K–512K` **`58.3%` (`28/48`, `+10.4 pp`, Code `5/5 = 100%`)**, `> 512K` **`58.2%` (`32/55`)**, combined `> 256K` **`58.3%` (`60/103`, `+2.9 pp`, `62.5%` past `3M`)**.
+- **Head-to-head vs. RTX PRO 6000 Full-KV (`64K–128K`, matched `48` items):** **`60.4%` (`29/48`)** — up **`+8.3 pp`** over `v0.5.1` (`25/48 = 52.1%`) and **`+6.2 pp` ahead of Full-KV (`26/48 = 54.2%`)** at `20.45 GiB` vs `27.01 GiB` VRAM.
+- **NoLiMa `64K` (all `68` cases):** **`61.8%` (`42/68`, `onehop 84.4%`)** — **`2.33×` Full-KV (`26.5%`)**, up `+3.0 pp` over `v0.5.1`.
+- **NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GiB, CUDA 12.8):** `65/65` workspace release tests + **`9/9` `narmer-gpu --features cuda` `sm_120` parity tests PASS** (`0.55s`); unmodified base `Qwen4-35B-A3B-exlr8-k4` scored `6/6` synthetic (`137.4 tok/s`), `24/48` (`50.0%`) on `64K–128K` (`761.3 ms` reh, `139.0 tok/s`), and `12/24` (`50.0%`) on `128K–256K` (`590.0 ms` reh, `138.9 tok/s`) at `18.44 GiB` VRAM.
+
 ## [0.5.1] - 2026-12-17
 
 ### Added

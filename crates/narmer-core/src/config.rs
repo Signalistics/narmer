@@ -308,8 +308,8 @@ impl Default for NarmerConfig {
             recall_lexical_weight: 1.0,
             recall_semantic_weight: 1.25,
             recall_min_semantic_cosine: 0.22,
-            recall_mmr_lambda: 0.78,
-            recall_mmr_min_gain: 0.40,
+            recall_mmr_lambda: 0.85,
+            recall_mmr_min_gain: 0.47,
             orbital_store_all: false,
             recall_context_turns: 2,
             recall_kv_cache_cap: 64,
@@ -366,6 +366,17 @@ impl NarmerConfig {
         if self.head_dim == 0 {
             return Err(ConfigError::ZeroDimension("head_dim"));
         }
+        if self
+            .num_global_layers
+            .checked_mul(self.num_kv_heads)
+            .and_then(|h| h.checked_mul(self.head_dim))
+            .is_none()
+        {
+            return Err(ConfigError::InvalidFrameBudget {
+                frame_span: self.frame_span,
+                min_required: usize::MAX,
+            });
+        }
         if self.rotary_dim > self.head_dim || !self.rotary_dim.is_multiple_of(2) {
             return Err(ConfigError::InvalidRotaryDim {
                 rotary_dim: self.rotary_dim,
@@ -381,6 +392,18 @@ impl NarmerConfig {
         if self.window_cap == 0 {
             return Err(ConfigError::ZeroDimension("window_cap"));
         }
+        if self
+            .gist_cap
+            .checked_add(self.bridge_cap)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(n))
+            .is_none()
+        {
+            return Err(ConfigError::InvalidFrameBudget {
+                frame_span: self.frame_span,
+                min_required: usize::MAX,
+            });
+        }
         let min_required = self
             .window_cap
             .saturating_add(self.bridge_cap)
@@ -390,6 +413,27 @@ impl NarmerConfig {
             return Err(ConfigError::InvalidFrameBudget {
                 frame_span: self.frame_span,
                 min_required,
+            });
+        }
+        let Some(max_slots) = self
+            .anchor_cap
+            .checked_add(self.frame_span)
+            .and_then(|s| s.checked_add(1))
+        else {
+            return Err(ConfigError::InvalidFrameBudget {
+                frame_span: self.frame_span,
+                min_required: usize::MAX,
+            });
+        };
+        if max_slots
+            .checked_mul(self.num_kv_heads)
+            .and_then(|n| n.checked_mul(self.head_dim))
+            .is_none()
+            || self.num_topics.checked_mul(self.head_dim).is_none()
+        {
+            return Err(ConfigError::InvalidFrameBudget {
+                frame_span: self.frame_span,
+                min_required: usize::MAX,
             });
         }
         if let Some(ref inv) = self.custom_inv_freq {
@@ -444,6 +488,9 @@ impl NarmerConfig {
             || self.recall_mmr_lambda > 1.0
         {
             return Err(ConfigError::InvalidWeight("recall_mmr_lambda"));
+        }
+        if !self.recall_mmr_min_gain.is_finite() || self.recall_mmr_min_gain < 0.0 {
+            return Err(ConfigError::InvalidWeight("recall_mmr_min_gain"));
         }
         if self.rope_theta <= 0.0 {
             return Err(ConfigError::InvalidWeight("rope_theta"));

@@ -277,13 +277,132 @@ struct LexicalStageResult {
     scores: HashMap<u64, f32>,
     matched_terms: HashMap<u64, usize>,
     matched_idf: HashMap<u64, f32>,
+    rare_code_idf: HashMap<u64, f32>,
+    rare_label_postings: Vec<Vec<u64>>,
+    starved_entity_postings: Vec<Vec<u64>>,
+    clause_idf_cov: HashMap<u64, f32>,
+    clause_top_bonus: HashMap<u64, f32>,
+    has_enumerated_clauses: bool,
+    has_uppercase_hyphen_code: bool,
     query_total_idf: f32,
+}
+
+/// Returns `true` for opaque alphanumeric identifiers (e.g., `SKU40921`, `E02387`, `ENG-4821`,
+/// `CVE-2024-1234`) that dense bi-encoders cannot generalize across semantically.
+/// Excludes plain numbers, dates, single-digit tokens, and English ordinals (`19th`, `21st`).
+#[inline]
+fn is_opaque_code_token(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if bytes.len() < 4 {
+        return false;
+    }
+    let alpha = bytes.iter().filter(|b| b.is_ascii_alphabetic()).count();
+    let digits = bytes.iter().filter(|b| b.is_ascii_digit()).count();
+    if alpha == 0 || digits < 2 {
+        return false;
+    }
+    if alpha == 2 && bytes.len() == digits + 2 {
+        let suf = &word[word.len() - 2..];
+        if matches!(suf, "st" | "nd" | "rd" | "th") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` for raw ALL-CAPS hyphenated codes (e.g., `IE-CE`, `US-CA`, `UTF-8`,
+/// `FIN-WAIT-1`) that carry exact identifier semantics lost by lowercasing and bi-encoder smoothing.
+#[inline]
+fn is_uppercase_hyphen_code(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4 || bytes.len() > 20 || !bytes.contains(&b'-') {
+        return false;
+    }
+    let mut upper = 0usize;
+    let mut seg_has_alnum = false;
+    for &b in bytes {
+        if b.is_ascii_lowercase() {
+            return false;
+        }
+        if b.is_ascii_uppercase() {
+            upper += 1;
+            seg_has_alnum = true;
+        } else if b.is_ascii_digit() {
+            seg_has_alnum = true;
+        } else if b == b'-' {
+            if !seg_has_alnum {
+                return false;
+            }
+            seg_has_alnum = false;
+        } else {
+            return false;
+        }
+    }
+    upper >= 2 && seg_has_alnum
+}
+
+/// Returns `true` if a trimmed line begins with an explicit list/enumeration marker such as
+/// `(1) `, `1. `, `1) `, `- `, `* `, or `• `.
+#[inline]
+fn is_enumerated_clause_line(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ") {
+        return true;
+    }
+    let bytes = t.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'('
+        && bytes[1].is_ascii_digit()
+        && bytes[2] == b')'
+        && bytes[3].is_ascii_whitespace()
+    {
+        return true;
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_digit()
+        && matches!(bytes[1], b'.' | b')')
+        && bytes[2].is_ascii_whitespace()
+    {
+        return true;
+    }
+    false
+}
+
+/// Extracts distinctive named/proper-noun entities (ALL-CAPS acronyms like `HTTP`/`CUDA` and
+/// CamelCase/MixedCase identifiers like `TensorRT`/`PyTorch`/`OpenAI`) from a raw query
+/// before lowercasing, along with their query occurrence count.
+fn extract_distinctive_query_entities(query_text: &str) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for raw in query_text.split_whitespace() {
+        let clean = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+        let bytes = clean.as_bytes();
+        let is_all_caps = (4..=24).contains(&bytes.len())
+            && bytes.iter().filter(|b| b.is_ascii_uppercase()).count() >= 4
+            && !bytes.iter().any(|b| b.is_ascii_lowercase())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let is_mixed_case = (4..=32).contains(&bytes.len())
+            && bytes.iter().skip(1).any(|b| b.is_ascii_uppercase())
+            && bytes.iter().any(|b| b.is_ascii_lowercase())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if is_all_caps || is_mixed_case {
+            let words = extract_content_words(clean);
+            if words.len() == 1 && words[0].len() >= 4 {
+                *counts.entry(words[0].clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
 }
 
 /// Stage 1A: Okapi BM25 lexical scoring + query-IDF coverage + damped cross-turn context terms.
 #[allow(clippy::too_many_arguments)]
 fn score_stage1a_lexical(
     store: &OrbitalStore,
+    query_text: &str,
     query_words: &[String],
     context_terms: &[String],
     window_floor: u64,
@@ -297,9 +416,53 @@ fn score_stage1a_lexical(
     let mut lex_scores: HashMap<u64, f32> = HashMap::new();
     let mut matched_terms: HashMap<u64, usize> = HashMap::new();
     let mut matched_idf: HashMap<u64, f32> = HashMap::new();
+    let mut rare_code_idf: HashMap<u64, f32> = HashMap::new();
+    let mut rare_code_cnt: HashMap<u64, usize> = HashMap::new();
+    let mut mod_code_idf: HashMap<u64, f32> = HashMap::new();
     let max_term_idf = ((n_docs + 0.5) / 0.5 + 1.0).ln().max(0.1);
     let mut query_term_idfs: Vec<f32> = Vec::with_capacity(query_words.len());
     let mut seen_q_words: HashSet<&str> = HashSet::with_capacity(query_words.len());
+
+    let norm_query = crate::orbital::gate::normalize_lexical_text(query_text);
+    let uppercase_hyphen_codes: HashSet<String> = norm_query
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .map(|s| s.trim_matches('-'))
+        .filter(|s| is_uppercase_hyphen_code(s))
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let has_uppercase_hyphen_code = !uppercase_hyphen_codes.is_empty();
+
+    let mut short_label_tokens: HashSet<String> = HashSet::new();
+    if n_docs >= 40.0 && query_text.contains('\n') {
+        let mut short_lines = 0usize;
+        let mut short_line_tokens: Vec<String> = Vec::new();
+        for line in query_text.lines() {
+            let words = extract_content_words(line);
+            let has_list_sep = line.contains(',') || line.contains('，') || line.contains('、');
+            if words.len() == 1 || (has_list_sep && (2..=4).contains(&words.len())) {
+                short_lines += 1;
+                short_line_tokens.extend(words);
+            }
+        }
+        if short_lines >= 3 {
+            let candidates: HashSet<String> = short_line_tokens
+                .into_iter()
+                .filter(|w| w.len() >= 3 && w.chars().any(char::is_alphabetic))
+                .collect();
+            if candidates.len() >= 2 && candidates.len() <= 12 {
+                short_label_tokens = candidates;
+            }
+        }
+    }
+
+    let distinctive_entities = if n_docs >= 40.0 {
+        extract_distinctive_query_entities(query_text)
+    } else {
+        HashMap::new()
+    };
+    let mut matched_distinctive_count = 0usize;
+    let mut rare_label_postings: Vec<(f32, Vec<u64>)> = Vec::new();
+    let mut starved_entity_candidates: Vec<(f32, Vec<u64>)> = Vec::new();
 
     for word in query_words {
         if !seen_q_words.insert(word.as_str()) {
@@ -311,6 +474,28 @@ fn score_stage1a_lexical(
         };
         let df = postings.len() as f32;
         let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
+        let is_any_code =
+            is_opaque_code_token(word) || uppercase_hyphen_codes.contains(word.as_str());
+        let is_rare_code = n_docs >= 24.0 && is_any_code && df / n_docs <= 0.04 && idf >= 3.2;
+        let is_mod_code =
+            n_docs >= 24.0 && is_any_code && !is_rare_code && df / n_docs <= 0.25 && idf >= 1.2;
+        let is_rare_short_label = n_docs >= 40.0
+            && !is_rare_code
+            && short_label_tokens.contains(word.as_str())
+            && df / n_docs <= 0.06
+            && idf >= 2.8;
+        let ent_q_tf = distinctive_entities.get(word.as_str()).copied().unwrap_or(0);
+        if ent_q_tf > 0 {
+            matched_distinctive_count += 1;
+        }
+        let is_rare_distinctive_ent = n_docs >= 40.0
+            && ent_q_tf >= 2
+            && !is_rare_code
+            && !is_rare_short_label
+            && df / n_docs <= 0.08
+            && idf >= 2.6;
+        let mut label_recs: Vec<u64> = Vec::new();
+        let mut ent_recs: Vec<u64> = Vec::new();
         query_term_idfs.push(idf);
         for &(rec_id, tf) in postings {
             let Some(meta) = store.meta(rec_id) else {
@@ -326,6 +511,62 @@ fn score_stage1a_lexical(
             *lex_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
             *matched_terms.entry(rec_id).or_insert(0) += 1;
             *matched_idf.entry(rec_id).or_insert(0.0) += idf;
+            if is_rare_code {
+                let cnt = rare_code_cnt.entry(rec_id).or_insert(0);
+                if *cnt < 2 {
+                    *cnt += 1;
+                    *rare_code_idf.entry(rec_id).or_insert(0.0) += idf;
+                }
+            } else if is_mod_code {
+                let entry = mod_code_idf.entry(rec_id).or_insert(0.0);
+                *entry = (*entry + idf).min(3.5);
+            }
+            if is_rare_short_label {
+                label_recs.push(rec_id);
+            }
+            if is_rare_distinctive_ent {
+                ent_recs.push(rec_id);
+            }
+        }
+        if !label_recs.is_empty() {
+            rare_label_postings.push((idf, label_recs));
+        }
+        if !ent_recs.is_empty() {
+            starved_entity_candidates.push((idf, ent_recs));
+        }
+    }
+
+    // Only guard against entity starvation on comparative/multi-entity queries (`>= 2` matched
+    // distinctive entities), capping at the 2 rarest entities.
+    let starved_entity_postings: Vec<Vec<u64>> = if matched_distinctive_count >= 2 {
+        starved_entity_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        starved_entity_candidates.truncate(2);
+        starved_entity_candidates
+            .into_iter()
+            .map(|(_, recs)| recs)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Keep at most the 6 rarest candidate labels so multi-token label lists never flood the pool.
+    if rare_label_postings.len() > 6 {
+        rare_label_postings.sort_by(|a, b| b.0.total_cmp(&a.0));
+        rare_label_postings.truncate(6);
+    }
+    let rare_label_postings: Vec<Vec<u64>> = rare_label_postings
+        .into_iter()
+        .map(|(_, recs)| recs)
+        .collect();
+
+    // Conjunctive opaque-code join: when a record matches a rare opaque code AND also
+    // co-occurs with a queried moderate-df opaque code (e.g. entity ID + country/category ID),
+    // boost its rare-code score so conjunctive joins outrank single-code partial matches.
+    if !mod_code_idf.is_empty() && !rare_code_idf.is_empty() {
+        for (rec_id, rare_val) in &mut rare_code_idf {
+            if let Some(&mod_val) = mod_code_idf.get(rec_id) {
+                *rare_val += (mod_val * 0.75).min(2.5);
+            }
         }
     }
 
@@ -368,15 +609,130 @@ fn score_stage1a_lexical(
         }
     }
 
+    let mut clause_idf_cov: HashMap<u64, f32> = HashMap::new();
+    let mut clause_top_bonus: HashMap<u64, f32> = HashMap::new();
+    let mut has_enumerated_clauses = false;
+
+    // Multi-clause lexical coverage: when a query contains >=3 substantial newline-separated
+    // clauses (e.g., multi-part checklists, comparative bullets, or verification prompts),
+    // evaluate each clause independently so a passage that cleanly answers one clause is not
+    // crushed by global `idf_cov` or starved out by a single dominant clause.
+    if n_docs >= 24.0 && query_text.contains('\n') {
+        let mut clauses: Vec<Vec<String>> = Vec::new();
+        let mut enum_count = 0usize;
+        for line in query_text.lines() {
+            let mut seen_line: HashSet<String> = HashSet::new();
+            let mut words: Vec<String> = Vec::new();
+            for w in extract_content_words(line) {
+                if seen_line.insert(w.clone()) {
+                    words.push(w);
+                }
+            }
+            if words.len() >= 4 {
+                if is_enumerated_clause_line(line) {
+                    enum_count += 1;
+                }
+                clauses.push(words);
+            }
+            if clauses.len() >= 10 {
+                break;
+            }
+        }
+        has_enumerated_clauses = enum_count >= 3;
+        if clauses.len() >= 3 {
+            // Count how many clauses share each word so shared stem/boilerplate words
+            // don't dilute clause-specific distinctiveness.
+            let mut word_clause_df: HashMap<&str, usize> = HashMap::new();
+            for cl in &clauses {
+                for w in cl {
+                    *word_clause_df.entry(w.as_str()).or_insert(0) += 1;
+                }
+            }
+            let max_shared = (clauses.len() / 2).max(1);
+            for cl in &clauses {
+                let distinct_words: Vec<&str> = cl
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|w| word_clause_df.get(w).copied().unwrap_or(0) <= max_shared)
+                    .collect();
+                if distinct_words.len() < 3 {
+                    continue;
+                }
+                let mut cl_scores: HashMap<u64, f32> = HashMap::new();
+                let mut cl_matched_idf: HashMap<u64, f32> = HashMap::new();
+                let mut cl_matched_terms: HashMap<u64, usize> = HashMap::new();
+                let mut cl_term_idfs: Vec<f32> = Vec::with_capacity(distinct_words.len());
+
+                for &w in &distinct_words {
+                    let Some(postings) = store.inverted_postings(w) else {
+                        cl_term_idfs.push(max_term_idf * 0.75);
+                        continue;
+                    };
+                    let df = postings.len() as f32;
+                    let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.1);
+                    cl_term_idfs.push(idf);
+                    for &(rec_id, tf) in postings {
+                        let Some(meta) = store.meta(rec_id) else {
+                            continue;
+                        };
+                        if !is_recall_eligible(meta, window_floor) {
+                            continue;
+                        }
+                        let tf_f = f32::from(tf);
+                        let dl = meta.content_word_count.max(1) as f32;
+                        let tf_sat = (tf_f * (bm25_k1 + 1.0))
+                            / (tf_f + bm25_k1 * (1.0 - bm25_b + bm25_b * (dl / avg_dl)));
+                        *cl_scores.entry(rec_id).or_insert(0.0) += idf * tf_sat;
+                        *cl_matched_idf.entry(rec_id).or_insert(0.0) += idf;
+                        *cl_matched_terms.entry(rec_id).or_insert(0) += 1;
+                    }
+                }
+                cl_term_idfs.sort_by(|a, b| b.total_cmp(a));
+                let cl_total_idf = cl_term_idfs.iter().take(5).sum::<f32>().max(1.0);
+                let mut ranked_cl: Vec<(u64, f32)> = cl_scores.into_iter().collect();
+                ranked_cl.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+                // Keep ONLY the #1 high-precision lexical representative per distinct clause
+                // so underserved clauses gain representation without flooding the pool.
+                if let Some(&(rec_id, cl_raw)) = ranked_cl.first() {
+                    let m_terms = cl_matched_terms.get(&rec_id).copied().unwrap_or(0);
+                    let cov = (cl_matched_idf.get(&rec_id).copied().unwrap_or(0.0) / cl_total_idf)
+                        .clamp(0.0, 1.0);
+                    if m_terms >= 3 && cov >= 0.45 && cl_raw >= 5.0 {
+                        let entry_cov = clause_idf_cov.entry(rec_id).or_insert(0.0);
+                        *entry_cov = entry_cov.max(cov);
+                        let cl_conf = (cl_raw / (cl_raw + 3.5)).clamp(0.0, 1.0)
+                            * (0.15 + 0.85 * cov);
+                        let entry_b = clause_top_bonus.entry(rec_id).or_insert(0.0);
+                        *entry_b = entry_b.max(cl_conf);
+                    }
+                }
+            }
+        }
+    }
+
     LexicalStageResult {
         scores: lex_scores,
         matched_terms,
         matched_idf,
+        rare_code_idf,
+        rare_label_postings,
+        starved_entity_postings,
+        clause_idf_cov,
+        clause_top_bonus,
+        has_enumerated_clauses,
+        has_uppercase_hyphen_code,
         query_total_idf,
     }
 }
 
-type RankedDenseLists = Vec<(f32, Vec<(u64, f32)>)>;
+struct DenseSubqueryList {
+    weight: f32,
+    raw_peak: f32,
+    ranked: Vec<(u64, f32)>,
+}
+
+type RankedDenseLists = Vec<DenseSubqueryList>;
 
 /// Stage 1B: Dual-channel raw + document-centroid hubness-removed dense semantic search.
 fn score_stage1b_dense(
@@ -418,6 +774,7 @@ fn score_stage1b_dense(
 
             let mut ranked_raw: Vec<(u64, f32)> = Vec::new();
             let mut ranked_ctr: Vec<(u64, f32)> = Vec::new();
+            let mut raw_peak = f32::NEG_INFINITY;
 
             if let Some((c_unit, c_dots)) = centroid_cached {
                 let h_q = dot_slice(q_vec, c_unit).clamp(-1.0, 1.0);
@@ -433,6 +790,7 @@ fn score_stage1b_dense(
                     }
                     let s_idx = slot as usize;
                     let raw_cos = raw_scores[s_idx].clamp(-1.0, 1.0);
+                    raw_peak = raw_peak.max(raw_cos);
                     if raw_cos >= min_cos {
                         ranked_raw.push((meta.id, raw_cos));
                     }
@@ -453,12 +811,14 @@ fn score_stage1b_dense(
                         continue;
                     }
                     let raw_cos = raw_scores[slot as usize].clamp(-1.0, 1.0);
+                    raw_peak = raw_peak.max(raw_cos);
                     if raw_cos >= min_cos {
                         ranked_raw.push((meta.id, raw_cos));
                     }
                 }
             }
 
+            let raw_peak = if raw_peak.is_finite() { raw_peak } else { 0.0 };
             let cmp_desc = |a: &(u64, f32), b: &(u64, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
             if ranked_raw.len() > pool_cap {
                 ranked_raw.select_nth_unstable_by(pool_cap, cmp_desc);
@@ -466,7 +826,11 @@ fn score_stage1b_dense(
             }
             ranked_raw.sort_unstable_by(cmp_desc);
             if !ranked_raw.is_empty() {
-                sem_lists.push((*q_weight, ranked_raw));
+                sem_lists.push(DenseSubqueryList {
+                    weight: *q_weight,
+                    raw_peak,
+                    ranked: ranked_raw,
+                });
             }
             if !ranked_ctr.is_empty() {
                 if ranked_ctr.len() > pool_cap {
@@ -474,7 +838,11 @@ fn score_stage1b_dense(
                     ranked_ctr.truncate(pool_cap);
                 }
                 ranked_ctr.sort_unstable_by(cmp_desc);
-                centered_lists.push((*q_weight, ranked_ctr));
+                centered_lists.push(DenseSubqueryList {
+                    weight: *q_weight,
+                    raw_peak,
+                    ranked: ranked_ctr,
+                });
             }
         }
         return (sem_lists, centered_lists);
@@ -513,6 +881,7 @@ fn score_stage1b_dense(
 
         let mut ranked_raw: Vec<(u64, f32)> = Vec::new();
         let mut ranked_ctr: Vec<(u64, f32)> = Vec::new();
+        let mut raw_peak = f32::NEG_INFINITY;
         for meta in store.metas() {
             if !is_recall_eligible(meta, window_floor) {
                 continue;
@@ -529,6 +898,7 @@ fn score_stage1b_dense(
             } else {
                 dot_slice(q_vec, rec_emb).clamp(-1.0, 1.0)
             };
+            raw_peak = raw_peak.max(raw_cos);
             if raw_cos >= cfg.recall_min_semantic_cosine {
                 ranked_raw.push((meta.id, raw_cos));
             }
@@ -546,15 +916,24 @@ fn score_stage1b_dense(
                 }
             }
         }
+        let raw_peak = if raw_peak.is_finite() { raw_peak } else { 0.0 };
         ranked_raw.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked_raw.truncate(pool_cap);
         if !ranked_raw.is_empty() {
-            sem_lists.push((*q_weight, ranked_raw));
+            sem_lists.push(DenseSubqueryList {
+                weight: *q_weight,
+                raw_peak,
+                ranked: ranked_raw,
+            });
         }
         if !ranked_ctr.is_empty() {
             ranked_ctr.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             ranked_ctr.truncate(pool_cap);
-            centered_lists.push((*q_weight, ranked_ctr));
+            centered_lists.push(DenseSubqueryList {
+                weight: *q_weight,
+                raw_peak,
+                ranked: ranked_ctr,
+            });
         }
     }
     (sem_lists, centered_lists)
@@ -578,13 +957,45 @@ fn fuse_stage1c_rrf(
     let hybrid_active = !sem_lists.is_empty();
     let mut lex_conf_map: HashMap<u64, f32> = HashMap::new();
     if !hybrid_active {
+        let mut scores = lex.scores;
+        for (&id, &rare_idf) in &lex.rare_code_idf {
+            *scores.entry(id).or_insert(0.0) += 2.0 * rare_idf.min(9.0);
+        }
         return FusionStageResult {
-            scores: lex.scores,
+            scores,
             lex_conf_map,
             matched_terms: lex.matched_terms,
             hybrid_active: false,
         };
     }
+
+    let multi_query = sem_lists.len() > 1 || centered_lists.len() > 1;
+    let max_raw_peak = sem_lists
+        .iter()
+        .chain(centered_lists.iter())
+        .map(|l| l.raw_peak)
+        .fold(0.0_f32, f32::max);
+    let max_margin = (max_raw_peak - cfg.recall_min_semantic_cosine).max(1e-6);
+    let subquery_gate = |raw_peak: f32| -> f32 {
+        if !multi_query {
+            return 1.0;
+        }
+        // Keep caller weights unchanged for grounded sub-queries (rel >= 0.65); smoothly damp
+        // content-free or off-corpus sub-queries whose peak cosine margin lags far behind.
+        let margin = (raw_peak - cfg.recall_min_semantic_cosine).max(0.0);
+        let rel = (margin / max_margin).clamp(0.0, 1.0);
+        (rel / 0.65).clamp(0.0, 1.0).powi(3)
+    };
+    let sem_gates: Vec<(f32, f32)> = sem_lists
+        .iter()
+        .map(|l| {
+            let g = subquery_gate(l.raw_peak);
+            (l.weight * g, g)
+        })
+        .collect();
+    let allow_clause_lift = !multi_query
+        || sem_gates.first().is_none_or(|&(_, g)| g < 0.50)
+        || lex.has_enumerated_clauses;
 
     let mut lex_ranked: Vec<(u64, f32)> = lex.scores.into_iter().collect();
     lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -592,20 +1003,61 @@ fn fuse_stage1c_rrf(
 
     let mut fused: HashMap<u64, f32> = HashMap::with_capacity(lex_ranked.len() + pool_cap);
     for (rank, &(id, lex_raw)) in lex_ranked.iter().enumerate() {
-        let idf_cov =
+        let rare_idf = lex.rare_code_idf.get(&id).copied().unwrap_or(0.0);
+        let clause_cov = if allow_clause_lift {
+            lex.clause_idf_cov.get(&id).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let raw_idf_cov =
             (lex.matched_idf.get(&id).copied().unwrap_or(0.0) / lex.query_total_idf).clamp(0.0, 1.0);
+        let mut idf_cov = raw_idf_cov.max(clause_cov);
+        if rare_idf > 0.0 {
+            idf_cov = idf_cov.max((rare_idf / 6.0).clamp(0.55, 1.0));
+        }
         let lex_conf = (lex_raw / (lex_raw + 3.5)).clamp(0.0, 1.0) * (0.15 + 0.85 * idf_cov);
         lex_conf_map.insert(id, lex_conf);
         let rrf =
             lex_conf * cfg.recall_lexical_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
         let exact_bonus = 0.08 * lex_conf * lex_raw.min(24.0);
-        *fused.entry(id).or_insert(0.0) += rrf + exact_bonus;
+        let rare_code_bonus = 2.0 * rare_idf.min(9.0);
+        *fused.entry(id).or_insert(0.0) += rrf + exact_bonus + rare_code_bonus;
     }
 
-    let total_qw: f32 = sem_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
-    for (q_weight, sem_ranked) in sem_lists {
-        let norm_w = (*q_weight / total_qw) * (sem_lists.len() as f32).sqrt().min(1.6);
-        for (rank, &(id, cos)) in sem_ranked.iter().enumerate() {
+    // Never allow `lex_ranked.truncate(pool_cap)` to silently drop rare opaque-code matches on
+    // large 256K-1M+ corpora where verbose prose distractors outrank terse ID/JSON chunks in BM25.
+    for (&id, &rare_idf) in &lex.rare_code_idf {
+        if lex_conf_map.contains_key(&id) {
+            continue;
+        }
+        let idf_cov = (rare_idf / 6.0).clamp(0.55, 1.0);
+        let lex_conf = (rare_idf / (rare_idf + 3.5)).clamp(0.0, 1.0) * (0.15 + 0.85 * idf_cov);
+        lex_conf_map.insert(id, lex_conf);
+        let rrf = lex_conf * cfg.recall_lexical_weight * 100.0
+            / (cfg.recall_rrf_k + pool_cap as f32 + 1.0);
+        let rare_code_bonus = 2.0 * rare_idf.min(9.0);
+        *fused.entry(id).or_insert(0.0) += rrf + rare_code_bonus;
+    }
+
+    let total_qw: f32 = sem_gates.iter().map(|&(ew, _)| ew).sum();
+    let qw_denom = if multi_query {
+        total_qw.max(1e-6)
+    } else {
+        total_qw.max(1.0)
+    };
+    let sem_eff_scale = sem_gates
+        .iter()
+        .map(|&(_, g)| g)
+        .sum::<f32>()
+        .clamp(1.0, sem_lists.len() as f32)
+        .sqrt()
+        .min(1.6);
+    for (list, &(eff_w, _)) in sem_lists.iter().zip(sem_gates.iter()) {
+        if eff_w <= 0.0 {
+            continue;
+        }
+        let norm_w = (eff_w / qw_denom) * sem_eff_scale;
+        for (rank, &(id, cos)) in list.ranked.iter().enumerate() {
             let rrf = cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
             let cos_margin = (cos - cfg.recall_min_semantic_cosine).max(0.0);
             *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * cos_margin);
@@ -613,20 +1065,112 @@ fn fuse_stage1c_rrf(
     }
 
     if !centered_lists.is_empty() {
-        let raw_peak = sem_lists
-            .first()
-            .and_then(|(_, list)| list.first().map(|&(_, c)| c))
-            .unwrap_or(0.5);
-        let hub_weight = (1.15 - 3.2 * (raw_peak - 0.42).max(0.0)).clamp(0.35, 1.15);
-        let total_cw: f32 = centered_lists.iter().map(|(w, _)| *w).sum::<f32>().max(1.0);
-        for (q_weight, ctr_ranked) in centered_lists {
-            let norm_w =
-                hub_weight * (*q_weight / total_cw) * (centered_lists.len() as f32).sqrt().min(1.6);
-            for (rank, &(id, ctr_cos)) in ctr_ranked.iter().enumerate() {
+        let hub_weight = (1.15 - 3.2 * (max_raw_peak - 0.42).max(0.0)).clamp(0.35, 1.15);
+        let ctr_gates: Vec<(f32, f32)> = centered_lists
+            .iter()
+            .map(|l| {
+                let g = subquery_gate(l.raw_peak);
+                (l.weight * g, g)
+            })
+            .collect();
+        let total_cw: f32 = ctr_gates.iter().map(|&(ew, _)| ew).sum();
+        let cw_denom = if multi_query {
+            total_cw.max(1e-6)
+        } else {
+            total_cw.max(1.0)
+        };
+        let ctr_eff_scale = ctr_gates
+            .iter()
+            .map(|&(_, g)| g)
+            .sum::<f32>()
+            .clamp(1.0, centered_lists.len() as f32)
+            .sqrt()
+            .min(1.6);
+        for (list, &(eff_w, _)) in centered_lists.iter().zip(ctr_gates.iter()) {
+            if eff_w <= 0.0 {
+                continue;
+            }
+            let norm_w = hub_weight * (eff_w / cw_denom) * ctr_eff_scale;
+            for (rank, &(id, ctr_cos)) in list.ranked.iter().enumerate() {
                 let rrf =
                     cfg.recall_semantic_weight * 100.0 / (cfg.recall_rrf_k + rank as f32 + 1.0);
                 let ctr_margin = (ctr_cos - 0.14).max(0.0);
                 *fused.entry(id).or_insert(0.0) += norm_w * (rrf + 4.0 * ctr_margin);
+            }
+        }
+    }
+
+    // Zero-spike underserved-clause lift: on multi-clause queries where the primary stem is
+    // ungrounded (or single-query multi-bullet prompts), gently lift the top-1 high-confidence
+    // lexical representative of any starved clause (strictly capped below `0.84 * top_fused`
+    // so `top_score` never spikes and already-dominant clauses are untouched).
+    if allow_clause_lift && !lex.clause_top_bonus.is_empty() {
+        let top_fused = fused.values().copied().fold(0.0_f32, f32::max);
+        if top_fused > 0.0 {
+            for (&rec_id, &cl_conf) in &lex.clause_top_bonus {
+                let target = top_fused * (0.55 + 0.30 * cl_conf).min(0.84);
+                let entry = fused.entry(rec_id).or_insert(0.0);
+                if *entry < target {
+                    *entry += 0.85 * (target - *entry);
+                }
+            }
+        }
+    }
+
+    // Zero-spike rare short-label lift: when a query lists >=3 single-token or short-tuple
+    // candidate labels (e.g. taxonomy codes, enum values, or symbols) that are rare in the
+    // corpus (`df/N <= 0.06, idf >= 2.8`), ensure the highest-scoring semantic/lexical exemplar
+    // for each queried label is represented strictly below `0.80 * top_fused` (zero spike).
+    if !lex.rare_label_postings.is_empty() {
+        let top_fused = fused.values().copied().fold(0.0_f32, f32::max);
+        if top_fused > 0.0 {
+            let target = top_fused * 0.80;
+            for postings in &lex.rare_label_postings {
+                let best = postings
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| {
+                        let sa = fused.get(a).copied().unwrap_or(0.0);
+                        let sb = fused.get(b).copied().unwrap_or(0.0);
+                        sa.total_cmp(&sb).then_with(|| b.cmp(a))
+                    });
+                if let Some(best_id) = best {
+                    let entry = fused.entry(best_id).or_insert(0.0);
+                    if *entry < target {
+                        *entry = target;
+                    }
+                }
+            }
+        }
+    }
+
+    // Zero-spike starved-entity coverage lift: on multi-entity/comparative queries where a
+    // repeated rare distinctive entity (`q_tf >= 2`, `df/N <= 0.08`, `idf >= 2.6`) is completely
+    // absent from the top-8 fused hits (monopolized by a higher-frequency sibling entity/document),
+    // lift its single highest-scoring candidate strictly below `0.80 * top_fused` (zero spike).
+    if !lex.starved_entity_postings.is_empty() {
+        let mut top_ranked: Vec<(u64, f32)> = fused.iter().map(|(&id, &s)| (id, s)).collect();
+        top_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some(&(_, top_fused)) = top_ranked.first()
+            && top_fused > 0.0
+        {
+            let top8: Vec<u64> = top_ranked.iter().take(8).map(|&(id, _)| id).collect();
+            let target = top_fused * 0.80;
+            for postings in &lex.starved_entity_postings {
+                if top8.iter().any(|id| postings.contains(id)) {
+                    continue;
+                }
+                let best = postings.iter().copied().max_by(|a, b| {
+                    let sa = fused.get(a).copied().unwrap_or(0.0);
+                    let sb = fused.get(b).copied().unwrap_or(0.0);
+                    sa.total_cmp(&sb).then_with(|| b.cmp(a))
+                });
+                if let Some(best_id) = best {
+                    let entry = fused.entry(best_id).or_insert(0.0);
+                    if *entry < target {
+                        *entry = target;
+                    }
+                }
             }
         }
     }
@@ -640,12 +1184,14 @@ fn fuse_stage1c_rrf(
 }
 
 /// Stage 2 + 2B: Multi-hop supersede/entity expansion and adjacent-excerpt continuity.
+#[allow(clippy::too_many_arguments)]
 fn expand_stage2_graph(
     store: &OrbitalStore,
     scores: &mut HashMap<u64, f32>,
     window_floor: u64,
     hybrid_active: bool,
     asks_history: bool,
+    query_has_opaque_code: bool,
     cfg: &NarmerConfig,
 ) {
     let mut frontier: Vec<(u64, f32)> = scores.iter().map(|(&id, &s)| (id, s)).collect();
@@ -660,7 +1206,7 @@ fn expand_stage2_graph(
     for hop in 1..=cfg.recall_max_hops {
         let decay = 0.68_f32.powi(hop as i32);
         let mut next_frontier = Vec::new();
-        for &(seed_id, seed_score) in &frontier {
+        for (seed_idx, &(seed_id, seed_score)) in frontier.iter().enumerate() {
             let Some(meta) = store.meta(seed_id) else {
                 continue;
             };
@@ -681,6 +1227,13 @@ fn expand_stage2_graph(
 
             for ent in &meta.entities {
                 if let Some(neighbors) = store.entity_records(ent) {
+                    let is_foreign_key_bridge = hybrid_active
+                        && query_has_opaque_code
+                        && hop == 1
+                        && seed_idx < 2
+                        && neighbors.len() >= 2
+                        && neighbors.len() <= 5
+                        && is_opaque_code_token(ent);
                     let fanout_scale = 1.0 / (1.0 + (neighbors.len() as f32).ln());
                     active_nbrs.clear();
                     retired_nbrs.clear();
@@ -698,14 +1251,24 @@ fn expand_stage2_graph(
                             if retired_nbrs.len() < 16 {
                                 retired_nbrs.push(nbr_id);
                             }
+                            if asks_history && retired_nbrs.len() >= 16 {
+                                break;
+                            }
                         } else {
-                            active_nbrs.push(nbr_id);
-                            if active_nbrs.len() >= 16 && !asks_history {
+                            if active_nbrs.len() < 16 {
+                                active_nbrs.push(nbr_id);
+                            }
+                            if !asks_history && active_nbrs.len() >= 16 {
                                 break;
                             }
                         }
                     }
-                    let boost = seed_score * ent_scale * decay * fanout_scale;
+                    let boost = if is_foreign_key_bridge {
+                        let fk_decay = 1.0 / (1.0 + 0.15 * (neighbors.len().saturating_sub(2) as f32));
+                        seed_score * 0.72 * fk_decay
+                    } else {
+                        seed_score * ent_scale * decay * fanout_scale
+                    };
                     let (primary, secondary) = if asks_history {
                         (&retired_nbrs, &active_nbrs)
                     } else {
@@ -744,7 +1307,7 @@ fn expand_stage2_graph(
             }
             if let Some(nm) = store.meta(nbr_id)
                 && is_recall_eligible(nm, window_floor)
-                && (nm.timestamp_day - seed_day).abs() == 1
+                && nm.timestamp_day.abs_diff(seed_day) == 1
                 && nm.turn_id == seed_turn
             {
                 let boost = seed_score * 0.25;
@@ -856,7 +1419,99 @@ fn rerank_stage4(
             .total_cmp(&a.score)
             .then_with(|| b.true_pos.cmp(&a.true_pos))
     });
+
+    // Embedded multi-chunk table continuity: when a top-2 candidate is an embedded report/PDF
+    // table chunk (either its opening `Table N...` chunk or a continuation `[Table N ...]`
+    // chunk, excluding whole-file `[Table Columns: ...]`), lift immediate continuation chunks
+    // of the same table (`abs_diff <= 2`) strictly below the seed score so numeric data rows
+    // aren't starved by caption-only top chunks or breadcrumb MMR similarity.
+    let table_seeds: Vec<(u64, f32, String)> = ranked
+        .iter()
+        .take(2)
+        .filter_map(|job| {
+            let key = embedded_table_key(&job.statement)?;
+            Some((job.record_id, job.score, key))
+        })
+        .collect();
+    if !table_seeds.is_empty() {
+        let mut lifted = false;
+        for job in &mut ranked {
+            let Some(hdr_key) = embedded_table_breadcrumb_key(&job.statement) else {
+                continue;
+            };
+            for (seed_id, seed_score, seed_key) in &table_seeds {
+                if job.record_id != *seed_id
+                    && job.record_id.abs_diff(*seed_id) <= 2
+                    && hdr_key == *seed_key
+                {
+                    let floor = seed_score * 0.72;
+                    if job.score < floor {
+                        job.score = floor;
+                        lifted = true;
+                    }
+                }
+            }
+        }
+        if lifted {
+            ranked.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.true_pos.cmp(&a.true_pos))
+            });
+        }
+    }
+
     ranked
+}
+
+/// Extracts a normalized embedded table identifier (e.g. `"table 1"`, `"table 5-8"`, `"table a.1"`)
+/// from a continuation breadcrumb `[Table ...]` (excluding whole-file `[Table Columns: ...]`).
+fn embedded_table_breadcrumb_key(stmt: &str) -> Option<String> {
+    let first = stmt.lines().next()?.trim();
+    if (first.starts_with("[Table ") || first.starts_with("[TABLE "))
+        && !first.starts_with("[Table Columns:")
+        && first.ends_with(']')
+    {
+        let inner = &first[1..first.len() - 1];
+        parse_table_id_token(inner)
+    } else {
+        None
+    }
+}
+
+/// Extracts a normalized embedded table identifier from either a continuation breadcrumb
+/// `[Table N ...]` or an opening chunk containing a `Table N.` / `Table N:` / `Table N-M` line.
+fn embedded_table_key(stmt: &str) -> Option<String> {
+    if let Some(k) = embedded_table_breadcrumb_key(stmt) {
+        return Some(k);
+    }
+    for line in stmt.lines().take(24) {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("Table ") || trimmed.starts_with("TABLE "))
+            && trimmed.len() <= 180
+            && let Some(k) = parse_table_id_token(trimmed)
+        {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn parse_table_id_token(line: &str) -> Option<String> {
+    let rest = line
+        .strip_prefix("Table ")
+        .or_else(|| line.strip_prefix("TABLE "))?;
+    let tok = rest.split_whitespace().next()?.trim_end_matches(['.', ':', ')']);
+    if tok.is_empty() || tok.len() > 10 || !tok.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !tok
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(format!("table {}", tok.to_ascii_lowercase()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -900,19 +1555,26 @@ fn select_candidates_inner(
         || lower_q.contains("last year")
         || lower_q.contains("used to");
     let asks_aggregation = lower_q.contains("most frequent")
-        || lower_q.contains("common word")
-        || lower_q.contains("frequent word")
+        || lower_q.contains("frequently")
         || lower_q.contains("most ")
         || lower_q.contains("least ")
         || lower_q.contains("highest")
         || lower_q.contains("lowest")
+        || lower_q.contains("maximum")
+        || lower_q.contains("minimum")
         || lower_q.contains("average")
+        || lower_q.contains("mean ")
+        || lower_q.contains("median")
         || lower_q.contains("total")
         || lower_q.contains("how many")
-        || lower_q.contains("predict")
-        || lower_q.contains("correlat")
+        || lower_q.contains("number of")
+        || lower_q.contains("percentage")
+        || lower_q.contains("proportion")
+        || lower_q.contains("unique")
+        || lower_q.contains("distinct")
         || lower_q.contains("overall")
-        || lower_q.contains("table ")
+        || lower_q.contains("breakdown")
+        || lower_q.contains("distribution")
         || lower_q.contains("summary");
 
     let window_floor = true_len.saturating_sub(live_recent_span);
@@ -920,11 +1582,13 @@ fn select_candidates_inner(
 
     let lex = score_stage1a_lexical(
         store,
+        query_text,
         &query_words,
         context_terms,
         window_floor,
         asks_aggregation,
     );
+    let has_uppercase_hyphen_code = lex.has_uppercase_hyphen_code;
     let (sem_lists, centered_lists) =
         score_stage1b_dense(store, &q_embs_norm, window_floor, pool_cap, cfg, scorer);
     let FusionStageResult {
@@ -938,12 +1602,15 @@ fn select_candidates_inner(
         return Ok((Vec::new(), hybrid_active));
     }
 
+    let query_has_opaque_code =
+        has_uppercase_hyphen_code || query_words.iter().any(|w| is_opaque_code_token(w));
     expand_stage2_graph(
         store,
         &mut scores,
         window_floor,
         hybrid_active,
         asks_history,
+        query_has_opaque_code,
         cfg,
     );
 
@@ -1037,7 +1704,7 @@ pub fn pack_reranked_jobs(
     };
 
     let use_mmr = hybrid_active && cfg.recall_mmr_lambda < 0.999 && ranked.len() > 1;
-    let mut selected = Vec::new();
+    let mut selected: Vec<RehydrateJob> = Vec::new();
     let mut est_tokens = 0usize;
 
     if !use_mmr {
@@ -1045,9 +1712,31 @@ pub fn pack_reranked_jobs(
             if selected.len() >= cfg.recall_max_records {
                 break;
             }
+            if selected
+                .iter()
+                .any(|s| s.statement.len() >= job.statement.len() && s.statement.contains(job.statement.as_str()))
+            {
+                continue;
+            }
+            if let Some(sub_idx) = selected
+                .iter()
+                .position(|s| job.statement.len() > s.statement.len() && job.statement.contains(s.statement.as_str()))
+            {
+                let old_toks = job_est_tokens(&selected[sub_idx].statement);
+                let new_toks = job_est_tokens(&job.statement);
+                let delta_toks = new_toks.saturating_sub(old_toks);
+                if est_tokens + delta_toks <= cfg.recalled_cap {
+                    est_tokens = est_tokens.saturating_sub(old_toks) + new_toks;
+                    let keep_score = selected[sub_idx].score.max(job.score);
+                    let mut upgraded = job;
+                    upgraded.score = keep_score;
+                    selected[sub_idx] = upgraded;
+                    continue;
+                }
+            }
             let job_tokens = job_est_tokens(&job.statement);
             if est_tokens + job_tokens > cfg.recalled_cap && !selected.is_empty() {
-                continue;
+                break;
             }
             est_tokens += job_tokens;
             selected.push(job);
@@ -1073,13 +1762,63 @@ pub fn pack_reranked_jobs(
             }
         };
 
+        let pair_sim = |cand_id: u64,
+                        cand_emb: &[f32],
+                        hc: f32,
+                        dc: f32,
+                        sid: u64,
+                        se: &[f32],
+                        hs: f32,
+                        ds: f32|
+         -> f32 {
+            if se.len() != cand_emb.len() {
+                return 0.0;
+            }
+            let raw = dot_slice(cand_emb, se).clamp(0.0, 1.0);
+            let use_ctr = centroid.as_ref().is_some_and(|c| c.len() == cand_emb.len());
+            let mut sim = if use_ctr {
+                ((raw - mmr_beta * hc * hs) / (dc * ds)).clamp(0.0, 1.0)
+            } else {
+                raw
+            };
+            // Mildly relax penalty for genuine adjacent continuation chunks (not near-dups).
+            if raw < 0.94 && cand_id.abs_diff(sid) == 1 {
+                sim *= 0.55;
+            }
+            sim
+        };
+
+        // Precompute candidate embedding stats once and maintain incremental max similarity
+        // against selected embeddings in O(K * N * D) instead of O(K^2 * N * D).
+        let cand_embs: Vec<Option<(&[f32], f32, f32)>> = ranked
+            .iter()
+            .map(|job| {
+                store.embedding(job.record_id).map(|emb| {
+                    let (h, d) = emb_stats(emb);
+                    (emb, h, d)
+                })
+            })
+            .collect();
+        let mut cand_max_sim: Vec<f32> = vec![0.0; ranked.len()];
+
         // Always lock in Rank #1 first.
         let first_toks = job_est_tokens(&ranked[0].statement);
         used[0] = true;
         est_tokens += first_toks;
-        if let Some(emb) = store.embedding(ranked[0].record_id) {
-            let (h, d) = emb_stats(emb);
-            selected_embs.push((ranked[0].record_id, emb, h, d));
+        if let Some((emb, h, d)) = cand_embs[0] {
+            let sid = ranked[0].record_id;
+            selected_embs.push((sid, emb, h, d));
+            for (idx, job) in ranked.iter().enumerate() {
+                if used[idx] {
+                    continue;
+                }
+                if let Some((ce, hc, dc)) = cand_embs[idx] {
+                    let s = pair_sim(job.record_id, ce, hc, dc, sid, emb, h, d);
+                    if s > cand_max_sim[idx] {
+                        cand_max_sim[idx] = s;
+                    }
+                }
+            }
         }
         selected.push(ranked[0].clone());
 
@@ -1090,35 +1829,8 @@ pub fn pack_reranked_jobs(
                 if used[idx] {
                     continue;
                 }
-                let jt = job_est_tokens(&job.statement);
-                if est_tokens + jt > cfg.recalled_cap {
-                    continue;
-                }
                 let rel = (job.score / top_score).clamp(0.0, 1.0);
-                let max_sim = if let Some(cand_emb) = store.embedding(job.record_id) {
-                    let (hc, dc) = emb_stats(cand_emb);
-                    let use_ctr = centroid.as_ref().is_some_and(|c| c.len() == cand_emb.len());
-                    selected_embs
-                        .iter()
-                        .filter(|(_, se, _, _)| se.len() == cand_emb.len())
-                        .map(|&(sid, se, hs, ds)| {
-                            let raw = dot_slice(cand_emb, se).clamp(0.0, 1.0);
-                            let mut sim = if use_ctr {
-                                ((raw - mmr_beta * hc * hs) / (dc * ds)).clamp(0.0, 1.0)
-                            } else {
-                                raw
-                            };
-                            // Mildly relax penalty for genuine adjacent continuation chunks (not near-dups).
-                            if raw < 0.94 && job.record_id.abs_diff(sid) == 1 {
-                                sim *= 0.55;
-                            }
-                            sim
-                        })
-                        .fold(0.0_f32, f32::max)
-                } else {
-                    0.0
-                };
-                let mmr = lambda * rel - (1.0 - lambda) * max_sim;
+                let mmr = lambda * rel - (1.0 - lambda) * cand_max_sim[idx];
                 if mmr > best_mmr {
                     best_mmr = mmr;
                     best_idx = Some(idx);
@@ -1127,6 +1839,65 @@ pub fn pack_reranked_jobs(
             let Some(pick) = best_idx else {
                 break;
             };
+            // Verbatim subsumption deduplication: never pack a chunk whose entire text is already
+            // contained verbatim in a selected chunk, and upgrade in place when a new candidate
+            // strictly contains an already-selected chunk (reclaiming its duplicate tokens).
+            let pick_stmt = ranked[pick].statement.as_str();
+            if selected
+                .iter()
+                .any(|s| s.statement.len() >= pick_stmt.len() && s.statement.contains(pick_stmt))
+            {
+                used[pick] = true;
+                continue;
+            }
+            if let Some(sub_idx) = selected
+                .iter()
+                .position(|s| pick_stmt.len() > s.statement.len() && pick_stmt.contains(s.statement.as_str()))
+            {
+                let old_toks = job_est_tokens(&selected[sub_idx].statement);
+                let new_toks = job_est_tokens(pick_stmt);
+                let delta_toks = new_toks.saturating_sub(old_toks);
+                if est_tokens + delta_toks <= cfg.recalled_cap {
+                    used[pick] = true;
+                    est_tokens = est_tokens.saturating_sub(old_toks) + new_toks;
+                    let keep_score = selected[sub_idx].score.max(ranked[pick].score);
+                    let mut upgraded = ranked[pick].clone();
+                    upgraded.score = keep_score;
+                    let old_id = selected[sub_idx].record_id;
+                    selected[sub_idx] = upgraded;
+                    if let Some((emb, h, d)) = cand_embs[pick] {
+                        let new_id = ranked[pick].record_id;
+                        if let Some(slot) = selected_embs.iter_mut().find(|e| e.0 == old_id) {
+                            *slot = (new_id, emb, h, d);
+                        } else {
+                            selected_embs.push((new_id, emb, h, d));
+                        }
+                        // Recompute cached max_sim after replacing an existing selected embedding.
+                        for (idx, job) in ranked.iter().enumerate() {
+                            if used[idx] {
+                                continue;
+                            }
+                            cand_max_sim[idx] = if let Some((ce, hc, dc)) = cand_embs[idx] {
+                                selected_embs
+                                    .iter()
+                                    .map(|&(sid, se, hs, ds)| {
+                                        pair_sim(job.record_id, ce, hc, dc, sid, se, hs, ds)
+                                    })
+                                    .fold(0.0_f32, f32::max)
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Stop cleanly once the next highest-MMR candidate exceeds the remaining budget,
+            // rather than scanning down the tail for an artificially short outlier chunk.
+            let pick_tokens = job_est_tokens(pick_stmt);
+            if est_tokens + pick_tokens > cfg.recalled_cap {
+                break;
+            }
             // On large recall budgets, stop adding low-marginal-utility tail distractors once
             // at least 6 passages and 1,536 tokens are packed; short budgets (e.g. NoLiMa) are untouched.
             if cfg.recall_mmr_min_gain > 0.0
@@ -1138,10 +1909,21 @@ pub fn pack_reranked_jobs(
                 break;
             }
             used[pick] = true;
-            est_tokens += job_est_tokens(&ranked[pick].statement);
-            if let Some(emb) = store.embedding(ranked[pick].record_id) {
-                let (h, d) = emb_stats(emb);
-                selected_embs.push((ranked[pick].record_id, emb, h, d));
+            est_tokens += pick_tokens;
+            if let Some((emb, h, d)) = cand_embs[pick] {
+                let sid = ranked[pick].record_id;
+                selected_embs.push((sid, emb, h, d));
+                for (idx, job) in ranked.iter().enumerate() {
+                    if used[idx] {
+                        continue;
+                    }
+                    if let Some((ce, hc, dc)) = cand_embs[idx] {
+                        let s = pair_sim(job.record_id, ce, hc, dc, sid, emb, h, d);
+                        if s > cand_max_sim[idx] {
+                            cand_max_sim[idx] = s;
+                        }
+                    }
+                }
             }
             selected.push(ranked[pick].clone());
         }
@@ -1184,16 +1966,16 @@ mod tests {
             Some(&[1.0, 0.0, 0.0, 0.0]),
         );
 
-        // Insert zero-keyword-overlap needle ("Calvinia" <-> "South Africa") with aligned vector.
+        // Insert zero-keyword-overlap needle ("Oaxaca" <-> "Mexico") with aligned vector.
         store.insert_with_embedding(
             RecordPayload {
-                statement: "There was an engineer living in Calvinia, named Mandy.".into(),
+                statement: "There was an engineer living in Oaxaca, named Clara.".into(),
                 turn_text: String::new(),
                 prev_span: String::new(),
                 key_sig: Vec::new(),
             },
-            &extract_content_words("There was an engineer living in Calvinia, named Mandy."),
-            vec!["calvinia".into(), "mandy".into()],
+            &extract_content_words("There was an engineer living in Oaxaca, named Clara."),
+            vec!["oaxaca".into(), "clara".into()],
             None,
             200,
             2,
@@ -1205,7 +1987,7 @@ mod tests {
         // Pure lexical recall misses completely.
         let lex_only = select_for_recall(
             &mut store,
-            "Which character has been to South Africa?",
+            "Which character has been to Mexico?",
             None,
             4000,
             512,
@@ -1218,7 +2000,7 @@ mod tests {
         // Hybrid recall with aligned query embedding finds the needle cleanly.
         let hybrid = select_for_recall_hybrid(
             &mut store,
-            "Which character has been to South Africa?",
+            "Which character has been to Mexico?",
             None,
             Some(&[0.0, 1.0, 0.0, 0.0]),
             4000,
@@ -1228,8 +2010,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hybrid.len(), 1);
-        assert!(hybrid[0].statement.contains("Calvinia"));
-        assert!(hybrid[0].statement.contains("Mandy"));
+        assert!(hybrid[0].statement.contains("Oaxaca"));
+        assert!(hybrid[0].statement.contains("Clara"));
     }
 
     #[test]
@@ -1307,13 +2089,13 @@ mod tests {
         // One unique zero-keyword-overlap needle with Rank #1 semantic score & 0 neighbors.
         store.insert_with_embedding(
             RecordPayload {
-                statement: "Actually, Yuki lives next to the Kiasma museum.".into(),
+                statement: "Actually, Kenji lives next to the Rijksmuseum.".into(),
                 turn_text: String::new(),
                 prev_span: String::new(),
                 key_sig: Vec::new(),
             },
-            &extract_content_words("Actually, Yuki lives next to the Kiasma museum."),
-            vec!["yuki".into(), "kiasma".into()],
+            &extract_content_words("Actually, Kenji lives next to the Rijksmuseum."),
+            vec!["kenji".into(), "rijksmuseum".into()],
             None,
             600,
             20,
@@ -1324,7 +2106,7 @@ mod tests {
 
         let hits = select_for_recall_hybrid(
             &mut store,
-            "Which character has been to Helsinki?",
+            "Which character has been to Amsterdam?",
             None,
             Some(&[1.0, 0.0, 0.0, 0.0]),
             4000,
@@ -1335,7 +2117,7 @@ mod tests {
         .unwrap();
         assert!(
             hits.iter()
-                .any(|j| j.statement.contains("Kiasma") && j.statement.contains("Yuki")),
+                .any(|j| j.statement.contains("Rijksmuseum") && j.statement.contains("Kenji")),
             "unique Rank-#1 semantic needle was displaced by recurring entity cluster: {hits:?}"
         );
     }
@@ -1646,7 +2428,7 @@ mod tests {
         }
 
         // Buried zero-keyword-overlap needle orthogonal to the prose hub on dim 1.
-        let needle = "Mandy works near the Kiasma art museum.";
+        let needle = "Clara works near the Rijksmuseum gallery.";
         store.insert_with_embedding(
             RecordPayload {
                 statement: needle.into(),
@@ -1655,7 +2437,7 @@ mod tests {
                 key_sig: Vec::new(),
             },
             &extract_content_words(needle),
-            vec!["mandy".into(), "kiasma".into()],
+            vec!["clara".into(), "rijksmuseum".into()],
             None,
             900,
             1,
@@ -1668,7 +2450,7 @@ mod tests {
         // so raw cosine slightly favors hubs (0.46 > 0.39) while centered cosine strongly favors the needle.
         let hits = select_for_recall_hybrid(
             &mut store,
-            "Which person visited Helsinki?",
+            "Which person visited Amsterdam?",
             None,
             Some(&[0.45, 0.35, 0.0, 0.82]),
             4000,
@@ -1678,7 +2460,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            hits.iter().any(|h| h.statement.contains("Kiasma")),
+            hits.iter().any(|h| h.statement.contains("Rijksmuseum")),
             "buried needle should surface via dual-channel centered cosine: {hits:?}"
         );
     }
@@ -1786,5 +2568,1171 @@ mod tests {
         };
         let short_picked = pack_reranked_jobs(&store, short_jobs, true, &short_cfg);
         assert_eq!(short_picked.len(), 10);
+    }
+
+    #[test]
+    fn pack_reranked_jobs_stops_without_length_bias() {
+        let mut store = OrbitalStore::new(1024 * 1024, 0, None).unwrap();
+        let body = "word ".repeat(60); // ~300 chars -> ~116 est tokens
+        let mut jobs = Vec::new();
+        for i in 0..4u64 {
+            let mut emb = vec![0.0_f32; 4];
+            emb[i as usize] = 1.0;
+            // Rank #3 (last) is tiny (~20 tokens) and much lower scored than rank #2 (~116 tokens).
+            let stmt = if i == 3 {
+                "tiny tail outlier".to_string()
+            } else {
+                format!("chunk {i} {body}")
+            };
+            let id = store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &[format!("k{i}")],
+                Vec::new(),
+                None,
+                i * 100,
+                1,
+                i as i32,
+                false,
+                Some(&emb),
+            );
+            jobs.push(RehydrateJob {
+                record_id: id,
+                prev_span: String::new(),
+                statement: stmt,
+                true_pos: i * 100,
+                timestamp_day: i as i32,
+                role: RecordRole::User,
+                score: 10.0 - 2.0 * i as f32,
+                is_retired: false,
+            });
+        }
+
+        // Budget fits 2 normal chunks (~232 tokens) with ~48 tokens leftover — enough for the
+        // tiny rank-#3 outlier, which must NOT jump ahead of the higher-ranked rank-#2 chunk.
+        let cfg = NarmerConfig {
+            recalled_cap: 280,
+            recall_max_records: 4,
+            recall_mmr_lambda: 0.78,
+            recall_mmr_min_gain: 0.0,
+            ..NarmerConfig::default()
+        };
+        let picked_mmr = pack_reranked_jobs(&store, jobs.clone(), true, &cfg);
+        assert_eq!(picked_mmr.len(), 2);
+        assert!(picked_mmr.iter().all(|j| j.statement != "tiny tail outlier"));
+
+        let picked_plain = pack_reranked_jobs(&store, jobs, false, &cfg);
+        assert_eq!(picked_plain.len(), 2);
+        assert!(picked_plain.iter().all(|j| j.statement != "tiny tail outlier"));
+    }
+
+    #[test]
+    fn multi_query_rrf_damps_ungrounded_generic_subquery() {
+        let mut store = OrbitalStore::new(1024 * 1024, 0, None).unwrap();
+        // Doc 0 aligns weakly with a generic/off-topic sub-query (cos ~ 0.30);
+        // Doc 1 aligns strongly with the grounded sub-query (cos ~ 0.95).
+        let docs: [(&str, [f32; 4]); 2] = [
+            ("generic boilerplate preamble", [0.30, 0.9539, 0.0, 0.0]),
+            ("substantive evidence passage", [0.0, 0.0, 0.95, 0.3122]),
+        ];
+        for (i, (stmt, emb)) in docs.iter().enumerate() {
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: (*stmt).to_string(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &[],
+                Vec::new(),
+                None,
+                (i as u64) * 100,
+                1,
+                i as i32,
+                false,
+                Some(emb),
+            );
+        }
+
+        // Caller gives higher nominal weight (1.0) to the ungrounded query q0 and lower weight (0.5)
+        // to the grounded query q1. Grounding confidence gating must let q1 win rank #1.
+        let q0 = [1.0_f32, 0.0, 0.0, 0.0]; // max cos = 0.30 (margin 0.08)
+        let q1 = [0.0_f32, 0.0, 1.0, 0.0]; // max cos = 0.95 (margin 0.73)
+        let cfg = NarmerConfig {
+            recall_max_records: 1,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            "which statement is correct",
+            None,
+            &[(&q0, 1.0), (&q1, 0.5)],
+            10_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].statement, "substantive evidence passage");
+    }
+
+    #[test]
+    fn rare_opaque_code_rescue_surfaces_disjoint_entity_ids() {
+        assert!(is_opaque_code_token("q318428"));
+        assert!(is_opaque_code_token("e02387"));
+        assert!(is_opaque_code_token("eng-4821"));
+        assert!(!is_opaque_code_token("19th"));
+        assert!(!is_opaque_code_token("21st"));
+        assert!(!is_opaque_code_token("2024"));
+        assert!(!is_opaque_code_token("v1"));
+
+        let mut store = OrbitalStore::new(1024 * 1024, 0, None).unwrap();
+        // 40 generic film chunks aligned strongly with the dense query (cos ~ 0.92).
+        for i in 0..40u64 {
+            let stmt = format!("film record {i} publication date 2008 duration 110 minute");
+            let words = extract_content_words(&stmt);
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                i * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.92, 0.3919, 0.0, 0.0, 0.0, 0.0]),
+            );
+        }
+        // 4 disjoint target entities with lower dense similarity (dense encoder blind to opaque IDs).
+        for (idx, sku) in ["INV10421", "INV20842", "INV30915", "INV40277"].iter().enumerate() {
+            let stmt = format!("{sku} release year 2005 duration 85 minute");
+            let words = extract_content_words(&stmt);
+            let pos = (40 + idx as u64) * 100;
+            let mut emb = [0.50_f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+            emb[2 + idx] = 0.866;
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                pos,
+                1,
+                (40 + idx) as i32,
+                false,
+                Some(&emb),
+            );
+        }
+        let q = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recall_max_records: 4,
+            recall_mmr_lambda: 0.85,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            "Which entry has smallest duration?\nINV10421\nINV20842\nINV30915\nINV40277",
+            None,
+            &[(&q, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(picked.len(), 4);
+        for sku in ["INV10421", "INV20842", "INV30915", "INV40277"] {
+            assert!(
+                picked.iter().any(|j| j.statement.contains(sku)),
+                "expected disjoint rare opaque ID {sku} to be recalled"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_clause_ungrounded_stem_lifts_starved_clause_without_spiking_top() {
+        let mut store = OrbitalStore::new(1024 * 1024, 0, None).unwrap();
+        // 30 chunks dominated by clause A ("din rail adapter mounting bracket"), high dense sim.
+        for i in 0..30u64 {
+            let stmt = format!("section {i} din rail adapter mounting bracket feeder installation");
+            let words = extract_content_words(&stmt);
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                i * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.92, 0.3919, 0.0, 0.0]),
+            );
+        }
+        // 1 starved clause-D chunk ("diagnostic indicator fault threshold reset"), low dense sim.
+        let starved_stmt =
+            "contactor opens diagnostic indicator fault threshold reset error message";
+        let starved_words = extract_content_words(starved_stmt);
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: starved_stmt.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &starved_words,
+            Vec::new(),
+            None,
+            3000,
+            1,
+            30,
+            false,
+            Some(&[0.35, 0.0, 0.9367, 0.0]),
+        );
+
+        let q_ungrounded = [0.0_f32, 0.0, 0.0, 1.0]; // generic stem, cos = 0.0
+        let q_combined = [1.0_f32, 0.0, 0.0, 0.0]; // dominated by din rail adapter
+        let cfg = NarmerConfig {
+            recall_max_records: 4,
+            recall_mmr_lambda: 0.85,
+            ..NarmerConfig::default()
+        };
+        let multi_q = "Which statement is incorrect?\n\
+            Mount the din rail adapter bracket on the feeder assembly.\n\
+            Lock the feeder installation bracket onto the rail adapter.\n\
+            When the contactor opens check diagnostic indicator fault threshold reset error message.";
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            multi_q,
+            None,
+            &[(&q_ungrounded, 1.0), (&q_combined, 0.5)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.statement.contains("diagnostic indicator")),
+            "expected starved clause representative to be lifted into packed recall set"
+        );
+    }
+
+    #[test]
+    fn zero_spike_rare_short_label_lift_surfaces_starved_code_exemplars() {
+        let mut store = OrbitalStore::new(1024 * 1024, 0, None).unwrap();
+        // 50 topical concert-tour distractors with realistic decaying dense similarity.
+        for i in 0..50u64 {
+            let stmt = format!(
+                "[Dialogue #{i}] Document: World concert tour itinerary rock band arena show {i}"
+            );
+            let words = extract_content_words(&stmt);
+            let c0 = (0.94_f32 - (i as f32) * 0.008).max(0.55);
+            let c1 = (1.0 - c0 * c0).sqrt();
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                i * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[c0, c1, 0.0, 0.0, 0.0, 0.0]),
+            );
+        }
+        // 3 rare short-label demonstration turns on distinct unrelated topics (low dense sim).
+        let ex_embs = [
+            [0.25_f32, 0.0, 0.9682, 0.0, 0.0, 0.0],
+            [0.25_f32, 0.0, 0.0, 0.9682, 0.0, 0.0],
+            [0.25_f32, 0.0, 0.0, 0.0, 0.9682, 0.0],
+        ];
+        for (idx, code) in ["adx", "adm", "abv"].iter().enumerate() {
+            let stmt = format!(
+                "[Dialogue #{}] Historical treaty archive event label {code} Assistant: C",
+                60 + idx
+            );
+            let words = extract_content_words(&stmt);
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                (60 + idx as u64) * 100,
+                1,
+                60 + idx as i32,
+                false,
+                Some(&ex_embs[idx]),
+            );
+        }
+
+        let q_emb = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recalled_cap: 1024,
+            recall_max_records: 8,
+            recall_mmr_lambda: 0.85,
+            recall_mmr_min_gain: 0.47,
+            ..NarmerConfig::default()
+        };
+        let query = "Document: Croatian singer concert tour opening night album.\nA: adx\nB: adm\nC: abv";
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            query,
+            None,
+            &[(&q_emb, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        for code in ["adx", "adm", "abv"] {
+            assert!(
+                picked.iter().any(|j| j.statement.contains(code)),
+                "expected rare short-label exemplar `{code}` to be lifted; got picked={:?}",
+                picked.iter().map(|j| (j.record_id, j.score, &j.statement)).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_key_bridge_survives_hybrid_mmr_min_gain() {
+        let mut store = OrbitalStore::new(1024 * 1024, 0, None).unwrap();
+        // 30 background distractors.
+        for i in 0..30u64 {
+            let stmt = format!("Background encyclopedia article entry number {i} about literature");
+            let words = extract_content_words(&stmt);
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                i * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.50, 0.866, 0.0, 0.0]),
+            );
+        }
+        // Hop 1 seed: mentions queried entity Q181659 and points to foreign key Q994412.
+        let hop1 = "[JSON entities > Q181659] received award Q994412 in 1995";
+        let hop1_words = extract_content_words(hop1);
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: hop1.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &hop1_words,
+            vec!["q181659".into(), "q994412".into()],
+            None,
+            4000,
+            1,
+            40,
+            false,
+            Some(&[0.92, 0.3919, 0.0, 0.0]),
+        );
+        // Hop 2 target: defines Q994412 inception date (low direct dense sim to query!).
+        let hop2 = "[JSON entities > Q994412] Grand Master Award inception year 1975";
+        let hop2_words = extract_content_words(hop2);
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: hop2.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &hop2_words,
+            vec!["q994412".into()],
+            None,
+            5000,
+            1,
+            50,
+            false,
+            Some(&[0.15, 0.0, 0.9887, 0.0]),
+        );
+
+        let q = [1.0_f32, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recalled_cap: 2560,
+            recall_max_records: 8,
+            recall_mmr_lambda: 0.85,
+            recall_mmr_min_gain: 0.47,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            "What is the inception year of the award received by Q181659 in 1995?",
+            None,
+            &[(&q, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.statement.contains("Q994412") && j.statement.contains("1975")),
+            "expected 2-hop opaque foreign-key target Q994412 to survive hybrid MMR min_gain: {:?}",
+            picked.iter().map(|j| (&j.statement, j.score)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn uppercase_hyphenated_code_rescue_surfaces_iso_and_protocol_codes() {
+        assert!(is_uppercase_hyphen_code("IE-CE"));
+        assert!(is_uppercase_hyphen_code("US-CA"));
+        assert!(is_uppercase_hyphen_code("UTF-8"));
+        assert!(is_uppercase_hyphen_code("FIN-WAIT-1"));
+        assert!(!is_uppercase_hyphen_code("well-known"));
+        assert!(!is_uppercase_hyphen_code("Non-Stop"));
+        assert!(!is_uppercase_hyphen_code("----"));
+
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        for i in 0..40u64 {
+            let stmt = format!("Regional administrative division {i} overview and county notes.");
+            let words = extract_content_words(&stmt);
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                (i + 1) * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.95, 0.3122, 0.0, 0.0]),
+            );
+        }
+        let target = "County Clare has ISO 3166-2 code IE-CE in regional registry.";
+        let target_words = extract_content_words(target);
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: target.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &target_words,
+            Vec::new(),
+            None,
+            4000,
+            1,
+            40,
+            false,
+            Some(&[0.20, 0.0, 0.9798, 0.0]),
+        );
+
+        let q = [1.0_f32, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recalled_cap: 1024,
+            recall_max_records: 4,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            "Which county has ISO 3166-2 code IE-CE?",
+            None,
+            &[(&q, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.statement.contains("IE-CE")),
+            "expected rare ALL-CAPS hyphenated code IE-CE to be rescued: {:?}",
+            picked.iter().map(|j| &j.statement).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn rare_comma_tuple_label_lift_surfaces_multi_label_glossaries() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        for i in 0..48u64 {
+            let stmt = format!("General bilingual sentence pair number {i} discussing trade.");
+            let words = extract_content_words(&stmt);
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                (i + 1) * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.96, 0.28, 0.0, 0.0]),
+            );
+        }
+        for (idx, (tok, gloss, emb)) in [
+            ("kexlum", "diligent thrift", [0.25_f32, 0.0, 0.968, 0.0]),
+            ("zenmar", "banking institution", [0.25_f32, 0.0, 0.0, 0.968]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let stmt = format!("Glossary entry: {tok} translates to {gloss}.");
+            let words = extract_content_words(&stmt);
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                6000 + (idx as u64) * 100,
+                1,
+                60 + idx as i32,
+                false,
+                Some(emb),
+            );
+        }
+
+        let q = [1.0_f32, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recalled_cap: 2560,
+            recall_max_records: 8,
+            recall_mmr_lambda: 0.85,
+            recall_mmr_min_gain: 0.47,
+            ..NarmerConfig::default()
+        };
+        let query = "Translate the target terms:\nkexlum, zenmar\nkexlum, vorpal\ntorven, zenmar\ntorven, vorpal";
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            query,
+            None,
+            &[(&q, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.statement.contains("kexlum")),
+            "expected rare comma-tuple label kexlum to be surfaced: {:?}",
+            picked.iter().map(|j| &j.statement).collect::<Vec<_>>()
+        );
+        assert!(
+            picked.iter().any(|j| j.statement.contains("zenmar")),
+            "expected rare comma-tuple label zenmar to be surfaced: {:?}",
+            picked.iter().map(|j| &j.statement).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn conjunctive_opaque_code_join_ranks_dual_code_match_above_single_code_distractor() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        // 65 background chunks; 10 of them (~15%) mention moderate-df code Q145 (country).
+        for i in 0..65u64 {
+            let stmt = if i < 10 {
+                format!("General archive entry {i} originating in Q145.")
+            } else {
+                format!("General archive entry {i} with unrelated metadata.")
+            };
+            let words = extract_content_words(&stmt);
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt,
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &words,
+                Vec::new(),
+                None,
+                (i + 1) * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.5, 0.866, 0.0, 0.0]),
+            );
+        }
+        // Single-code distractor: matches rare Q2736 with slightly higher dense sim, but NOT Q145.
+        let single = "Sports documentary featuring Q2736 filmed in Canada.";
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: single.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(single),
+            Vec::new(),
+            None,
+            6000,
+            1,
+            60,
+            false,
+            Some(&[0.85, 0.5268, 0.0, 0.0]),
+        );
+        // Conjunctive target: matches BOTH rare Q2736 AND moderate-df Q145.
+        let conj = "Television drama depicting Q2736 produced in Q145.";
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: conj.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(conj),
+            Vec::new(),
+            None,
+            6100,
+            1,
+            61,
+            false,
+            Some(&[0.70, 0.0, 0.7141, 0.0]),
+        );
+
+        let q = [1.0_f32, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recalled_cap: 512,
+            recall_max_records: 2,
+            ..NarmerConfig::default()
+        };
+        let (ranked, _) = select_candidates_for_rerank(
+            &mut store,
+            "Which films depict Q2736 and originate in Q145?",
+            None,
+            &[(&q, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+            16,
+        )
+        .unwrap();
+        assert!(
+            ranked
+                .first()
+                .is_some_and(|j| j.statement.contains("Q2736") && j.statement.contains("Q145")),
+            "expected conjunctive Q2736+Q145 hit at Rank #1, got: {:?}",
+            ranked.iter().take(3).map(|j| (&j.statement, j.score)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn rare_opaque_code_survives_lexical_pool_cap_truncation_on_large_corpora() {
+        let mut store = OrbitalStore::new(4 * 1024 * 1024, 16 * 1024 * 1024, None).unwrap();
+        // 220 verbose distractors (> pool_cap=192) matching many prose query terms repeatedly,
+        // plus 200 neutral filler chunks so the prose query terms still have non-trivial IDF.
+        for i in 0..220u64 {
+            let stmt = format!(
+                "Regional county licence plate registry directory note {i} with licence plate county registry."
+            );
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&stmt),
+                Vec::new(),
+                None,
+                (i + 1) * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.95, 0.3122, 0.0, 0.0]),
+            );
+        }
+        for i in 220..420u64 {
+            let stmt = format!("Unrelated archive document number {i} discussing astronomy.");
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&stmt),
+                Vec::new(),
+                None,
+                (i + 1) * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.10, 0.995, 0.0, 0.0]),
+            );
+        }
+        // Terse JSON record matching ONLY the rare opaque code Q999888 (falls past rank 192 in raw BM25!).
+        let needle = "{\"id\":\"Q999888\",\"name\":\"Clare\"}";
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: needle.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(needle),
+            Vec::new(),
+            None,
+            50_000,
+            1,
+            500,
+            false,
+            Some(&[0.10, 0.0, 0.995, 0.0]),
+        );
+
+        let q = [1.0_f32, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recalled_cap: 1024,
+            recall_max_records: 4,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            "Which regional county licence plate registry directory matches Q999888?",
+            None,
+            &[(&q, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.statement.contains("Q999888")),
+            "expected terse rare-code record Q999888 to survive pool_cap=192 BM25 truncation: {:?}",
+            picked.iter().map(|j| &j.statement).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pack_reranked_jobs_deduplicates_verbatim_subsumed_chunks_and_reclaims_budget() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let part_a = "Step 3.2: Enter the audio folder path and run audio slicing with default parameters. ".repeat(4);
+        let full_ab = format!(
+            "{part_a}\nAfter slicing completes, check the output/slicer_opt directory for cut files."
+        );
+        let step_c = "Step 3.3: Run voice noise reduction on output/slicer_opt for low-clarity audio.";
+
+        let id_a = store.insert_with_embedding(
+            RecordPayload {
+                statement: part_a.clone(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(&part_a),
+            Vec::new(),
+            None,
+            100,
+            1,
+            1,
+            false,
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+        );
+        let id_ab = store.insert_with_embedding(
+            RecordPayload {
+                statement: full_ab.clone(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(&full_ab),
+            Vec::new(),
+            None,
+            200,
+            1,
+            2,
+            false,
+            Some(&[0.95, 0.3122, 0.0, 0.0]),
+        );
+        let id_c = store.insert_with_embedding(
+            RecordPayload {
+                statement: step_c.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(step_c),
+            Vec::new(),
+            None,
+            300,
+            1,
+            3,
+            false,
+            Some(&[0.0, 1.0, 0.0, 0.0]),
+        );
+
+        let jobs = vec![
+            RehydrateJob {
+                record_id: id_a,
+                prev_span: String::new(),
+                statement: part_a,
+                true_pos: 100,
+                timestamp_day: 1,
+                role: RecordRole::Document,
+                score: 15.0,
+                is_retired: false,
+            },
+            RehydrateJob {
+                record_id: id_ab,
+                prev_span: String::new(),
+                statement: full_ab,
+                true_pos: 200,
+                timestamp_day: 2,
+                role: RecordRole::Document,
+                score: 13.0,
+                is_retired: false,
+            },
+            RehydrateJob {
+                record_id: id_c,
+                prev_span: String::new(),
+                statement: step_c.to_string(),
+                true_pos: 300,
+                timestamp_day: 3,
+                role: RecordRole::Document,
+                score: 10.0,
+                is_retired: false,
+            },
+        ];
+
+        // Budget fits `full_ab` (~156t) + `step_c` (~43t) = ~199t, but would NOT fit `part_a` + `full_ab` + `step_c` (~324t).
+        let cfg = NarmerConfig {
+            recalled_cap: 230,
+            recall_max_records: 4,
+            recall_mmr_lambda: 0.85,
+            ..NarmerConfig::default()
+        };
+        let packed = pack_reranked_jobs(&store, jobs, true, &cfg);
+        assert_eq!(packed.len(), 2, "expected part_a upgraded to full_ab + step_c: {packed:?}");
+        assert!(packed.iter().any(|j| j.record_id == id_ab));
+        assert!(packed.iter().any(|j| j.record_id == id_c));
+        assert!(!packed.iter().any(|j| j.record_id == id_a));
+    }
+
+    #[test]
+    fn enumerated_checklist_clauses_lift_starved_items_even_when_primary_query_is_grounded() {
+        assert!(is_enumerated_clause_line("(1) First verification claim"));
+        assert!(is_enumerated_clause_line("2. Second verification claim"));
+        assert!(is_enumerated_clause_line("- Bullet verification claim"));
+        assert!(!is_enumerated_clause_line("Plain prose sentence line"));
+
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        for i in 0..28u64 {
+            let stmt = format!(
+                "Carbon trading pilot project {i} in Beijing and Shanghai launched in 2011."
+            );
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&stmt),
+                Vec::new(),
+                None,
+                (i + 1) * 100,
+                1,
+                i as i32,
+                false,
+                Some(&[0.95, 0.3122, 0.0, 0.0]),
+            );
+        }
+        // Starved item (3): matches clause (3) lexically with high precision, but has lower dense sim.
+        let target = "Ambient particulate mortality reached 852000 premature deaths in 2017.";
+        store.insert_with_embedding(
+            RecordPayload {
+                statement: target.to_string(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(target),
+            Vec::new(),
+            None,
+            4000,
+            1,
+            40,
+            false,
+            Some(&[0.25, 0.0, 0.968, 0.0]),
+        );
+
+        let q0 = [1.0_f32, 0.0, 0.0, 0.0];
+        let q1 = [0.98_f32, 0.199, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recalled_cap: 2560,
+            recall_max_records: 8,
+            recall_mmr_lambda: 0.85,
+            recall_mmr_min_gain: 0.47,
+            ..NarmerConfig::default()
+        };
+        let query = "Verify which statements are false:\n\
+            (1) Carbon trading pilot projects in Beijing and Shanghai launched in 2011.\n\
+            (2) Municipal subsidy grants expanded across coastal provinces in 2014.\n\
+            (3) Ambient particulate mortality reached 852000 premature deaths in 2017.";
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            query,
+            None,
+            &[(&q0, 1.0), (&q1, 0.5)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.statement.contains("852000")),
+            "expected enumerated checklist item (3) to be lifted despite grounded q0: {:?}",
+            picked.iter().map(|j| &j.statement).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn embedded_table_continuation_chunks_lift_alongside_top_table_hit() {
+        assert_eq!(
+            embedded_table_breadcrumb_key("[Table 1. Demographics | Cols: Group A Group B]\nRow 1")
+                .as_deref(),
+            Some("table 1")
+        );
+        assert_eq!(
+            embedded_table_key("Table 1. Demographic survey results\nAge\nSex").as_deref(),
+            Some("table 1")
+        );
+        assert_eq!(
+            embedded_table_breadcrumb_key("[Table Columns: ID, Name, Salary]\n1, Alice, 100"),
+            None
+        );
+
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let hdr = "[Table 1. Demographic survey results | Cols: Category Cohort A Cohort B]";
+        // Opening chunk carries raw `Table 1.` caption without synthetic `[Table ...]` wrapper.
+        let chunk_top = "Table 1. Demographic survey results\nAge\nSex\nResidence\n120 (45.0)\n140 (55.0)".to_string();
+        let chunk_cont = format!("{hdr}\nAnnual income\n<1000\n516 (32.2)\n>=3500\n373 (23.3)");
+        let id_top = store.insert_with_embedding(
+            RecordPayload {
+                statement: chunk_top.clone(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(&chunk_top),
+            Vec::new(),
+            None,
+            1000,
+            1,
+            10,
+            false,
+            Some(&[0.98, 0.199, 0.0, 0.0]),
+        );
+        let id_cont = store.insert_with_embedding(
+            RecordPayload {
+                statement: chunk_cont.clone(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(&chunk_cont),
+            Vec::new(),
+            None,
+            2000,
+            1,
+            11,
+            false,
+            Some(&[0.35, 0.9367, 0.0, 0.0]),
+        );
+        // Add prose distractors that score between top and numeric continuation chunk.
+        for i in 0..8u64 {
+            let prose = format!(
+                "Discussion section {i} analyzing demographic survey results and methodology."
+            );
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: prose.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&prose),
+                Vec::new(),
+                None,
+                5000 + i * 500,
+                1,
+                20 + i as i32,
+                false,
+                Some(&[0.80, 0.0, 0.60, 0.0]),
+            );
+        }
+
+        let q = [1.0_f32, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recalled_cap: 2560,
+            recall_max_records: 8,
+            recall_mmr_lambda: 0.85,
+            recall_mmr_min_gain: 0.47,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            "From Table 1 demographic survey results, what is the income distribution?",
+            None,
+            &[(&q, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(picked.iter().any(|j| j.record_id == id_top));
+        assert!(
+            picked.iter().any(|j| j.record_id == id_cont),
+            "expected immediate Table 1 continuation chunk to be lifted: {:?}",
+            picked.iter().map(|j| j.record_id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn starved_entity_coverage_lift_rescues_rare_comparative_entity_without_spiking_top() {
+        let mut store = OrbitalStore::new(2 * 1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let mut dominant_ids = Vec::new();
+        // 12 dominant-entity chunks that align closely with the query vector.
+        for i in 0..12 {
+            let s = format!("AlphaSuite evaluation sample {i} measures calibration drift.");
+            let mut emb = vec![0.0_f32; 8];
+            emb[0] = 0.95;
+            emb[1 + (i % 6)] = 0.25;
+            let id = store.insert_with_embedding(
+                RecordPayload {
+                    statement: s.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&s),
+                Vec::new(),
+                None,
+                (i * 100) as u64,
+                1,
+                1,
+                false,
+                Some(&emb),
+            );
+            dominant_ids.push(id);
+        }
+        // 32 unrelated background chunks so corpus size >= 40 and KESTREL is rare (df/N <= 0.08).
+        for i in 0..32 {
+            let s = format!("Background methodology paragraph {i} on statistical sampling.");
+            let mut emb = vec![0.0_f32; 8];
+            emb[7] = 1.0;
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: s.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&s),
+                Vec::new(),
+                None,
+                (2000 + i * 100) as u64,
+                1,
+                1,
+                false,
+                Some(&emb),
+            );
+        }
+        // 1 rare starved-entity chunk (`KESTREL`) with lower dense alignment than the 12 AlphaSuite chunks.
+        let rare_stmt = "KESTREL includes binary and multi-label anomaly annotations.";
+        let rare_emb = [0.25_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.96];
+        let rare_id = store.insert_with_embedding(
+            RecordPayload {
+                statement: rare_stmt.into(),
+                turn_text: String::new(),
+                prev_span: String::new(),
+                key_sig: Vec::new(),
+            },
+            &extract_content_words(rare_stmt),
+            Vec::new(),
+            None,
+            9000,
+            1,
+            1,
+            false,
+            Some(&rare_emb),
+        );
+
+        let q = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let cfg = NarmerConfig {
+            recall_max_records: 6,
+            recalled_cap: 1024,
+            recall_min_semantic_cosine: 0.1,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall_multi_query(
+            &mut store,
+            "Compare AlphaSuite and KESTREL: does KESTREL use anomaly labels while AlphaSuite tests calibration?",
+            None,
+            &[(&q, 1.0)],
+            100_000,
+            100,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.record_id == rare_id),
+            "expected starved comparative entity KESTREL to be surfaced: {:?}",
+            picked.iter().map(|j| j.record_id).collect::<Vec<_>>()
+        );
+        // Zero-spike invariant: top-ranked hit must remain a dominant AlphaSuite chunk, not KESTREL.
+        let top_score_job = picked.iter().max_by(|a, b| a.score.total_cmp(&b.score)).unwrap();
+        assert!(
+            dominant_ids.contains(&top_score_job.record_id),
+            "starved-entity lift must never spike above primary rank-1 hit"
+        );
     }
 }

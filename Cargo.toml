@@ -8,16 +8,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 authors = ["Signalistics"]
 repository = "https://github.com/Signalistics/narmer"
 
 [workspace.dependencies]
 narmer-core = { path = "crates/narmer-core" }
 narmer-gpu = { path = "crates/narmer-gpu" }
-narmer-ffi = { path = "crates/narmer-ffi" }
 
 [profile.release]
 opt-level = 3

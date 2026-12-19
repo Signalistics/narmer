@@ -5,6 +5,8 @@
 //! parallel planar batch ingestion). Workers spin briefly (~20 µs) for back-to-back calls
 //! and then park on a `Condvar` consuming 0% CPU while idle.
 
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
@@ -17,6 +19,8 @@ struct Job {
     total: usize,
     next_idx: AtomicUsize,
     remaining: AtomicUsize,
+    aborted: AtomicBool,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
 unsafe impl Send for Job {}
@@ -107,14 +111,20 @@ fn worker_loop(pool: &PoolInner) {
         seen_epoch = cur;
 
         // SeqCst enter/exit fence paired with caller's `active_job = 0` store + `active_refs == 0` wait.
+        struct RefGuard<'a>(&'a PoolInner);
+        impl Drop for RefGuard<'_> {
+            fn drop(&mut self) {
+                self.0.active_refs.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         pool.active_refs.fetch_add(1, Ordering::SeqCst);
+        let _ref_guard = RefGuard(pool);
         let job_ptr = pool.active_job.load(Ordering::SeqCst) as *const Job;
         if !job_ptr.is_null() {
             // SAFETY: `job_ptr` stays valid until `active_refs` returns to 0 after `active_job = 0`.
             let job = unsafe { &*job_ptr };
             run_job_slices(job);
         }
-        pool.active_refs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -125,7 +135,19 @@ fn run_job_slices(job: &Job) {
         if idx >= job.total {
             break;
         }
-        (job.func)(job.ctx, idx);
+        if !job.aborted.load(Ordering::Acquire) {
+            let res = catch_unwind(AssertUnwindSafe(|| (job.func)(job.ctx, idx)));
+            if let Err(payload) = res {
+                job.aborted.store(true, Ordering::Release);
+                let mut slot = match job.panic.lock() {
+                    Ok(g) => g,
+                    Err(poison) => poison.into_inner(),
+                };
+                if slot.is_none() {
+                    *slot = Some(payload);
+                }
+            }
+        }
         job.remaining.fetch_sub(1, Ordering::Release);
     }
 }
@@ -169,10 +191,32 @@ where
         total,
         next_idx: AtomicUsize::new(0),
         remaining: AtomicUsize::new(total),
+        aborted: AtomicBool::new(false),
+        panic: Mutex::new(None),
     };
+
+    // RAII guard ensures `active_job` is cleared and every worker exits before `job` is dropped,
+    // even if a panic unwinds through `parallel_for`.
+    struct JobGuard<'a> {
+        pool: &'a PoolInner,
+        job: &'a Job,
+    }
+    impl Drop for JobGuard<'_> {
+        fn drop(&mut self) {
+            while self.job.remaining.load(Ordering::Acquire) > 0 {
+                std::hint::spin_loop();
+            }
+            self.pool.active_job.store(0, Ordering::SeqCst);
+            while self.pool.active_refs.load(Ordering::SeqCst) > 0 {
+                std::hint::spin_loop();
+            }
+            self.pool.in_flight.store(false, Ordering::Release);
+        }
+    }
 
     pool.active_job
         .store((&job as *const Job) as usize, Ordering::Release);
+    let _job_guard = JobGuard { pool, job: &job };
     let next_epoch = pool.epoch.fetch_add(1, Ordering::AcqRel) + 1;
     {
         let mut guard = match pool.wake_mu.lock() {
@@ -185,17 +229,15 @@ where
 
     // Calling thread participates directly so we never waste a core.
     run_job_slices(&job);
+    drop(_job_guard);
 
-    // Wait until all slices have finished, then clear active_job and drain in-flight workers.
-    while job.remaining.load(Ordering::Acquire) > 0 {
-        std::hint::spin_loop();
+    let captured_panic = match job.panic.lock() {
+        Ok(mut g) => g.take(),
+        Err(poison) => poison.into_inner().take(),
+    };
+    if let Some(payload) = captured_panic {
+        resume_unwind(payload);
     }
-
-    pool.active_job.store(0, Ordering::SeqCst);
-    while pool.active_refs.load(Ordering::SeqCst) > 0 {
-        std::hint::spin_loop();
-    }
-    pool.in_flight.store(false, Ordering::Release);
 }
 
 /// Returns total participating threads (`1 + num_workers`).
@@ -215,4 +257,28 @@ pub fn physical_thread_count() -> usize {
         cpus.clamp(1, 12)
     };
     phys.min(thread_count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_for_panic_propagates_cleanly_without_deadlock_or_uaf() {
+        let res = catch_unwind(|| {
+            parallel_for(64, |i| {
+                if i == 17 {
+                    panic!("synthetic worker panic");
+                }
+            });
+        });
+        assert!(res.is_err(), "expected panic to propagate to caller");
+
+        // Pool must remain completely healthy after a worker/caller panic.
+        let sum = AtomicUsize::new(0);
+        parallel_for(64, |i| {
+            sum.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Acquire), 63 * 64 / 2);
+    }
 }

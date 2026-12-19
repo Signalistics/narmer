@@ -175,9 +175,53 @@ fn c_abi_nvme_gist_spill_and_reload() {
         assert!(stats.gist_spill_bytes > 0);
         assert_eq!(stats.orbital_disk_bytes, 0);
 
+        // Materializing while gist wells are spilled must fail cleanly rather than returning 0 gist wells.
+        let mut spilled_meta = std::mem::zeroed::<NmFrameMeta>();
+        assert_eq!(
+            nm_session_materialize_head(
+                session,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut spilled_meta,
+            ),
+            NmStatus::ErrIo
+        );
+
         assert_eq!(nm_session_ensure_gist_resident(session), NmStatus::Ok);
         assert_eq!(nm_session_stats(session, &mut stats), NmStatus::Ok);
         assert!(!stats.gist_spilled);
+
+        // Unstructured prose profiling must NUL-terminate `out_buf` and report len=0.
+        let prose = CString::new("Just a short unstructured prose sentence.").unwrap();
+        let mut prof_buf = [b'X' as c_char; 16];
+        let mut prof_len = 99usize;
+        assert_eq!(
+            nm_profile_structured_document(
+                prose.as_ptr(),
+                prof_buf.as_mut_ptr(),
+                prof_buf.len(),
+                &mut prof_len,
+            ),
+            NmStatus::Ok
+        );
+        assert_eq!(prof_len, 0);
+        assert_eq!(prof_buf[0], 0);
+
+        // Overflowing config dimensions must return ErrConfig cleanly rather than panicking.
+        let mut bad_cfg = cfg;
+        bad_cfg.num_global_layers = usize::MAX / 2;
+        bad_cfg.num_kv_heads = 4;
+        let mut bad_sess: *mut NmSession = ptr::null_mut();
+        assert_eq!(
+            nm_session_create(&bad_cfg, ptr::null(), &mut bad_sess),
+            NmStatus::ErrConfig
+        );
+        assert!(bad_sess.is_null());
 
         let mut bytes = 0u64;
         assert_eq!(nm_session_spill_gist(session, &mut bytes), NmStatus::Ok);
@@ -246,7 +290,7 @@ fn c_abi_planar_batch_hybrid_checkpoint_and_document_tools() {
         );
         assert_eq!(stored, 1);
 
-        let passage = CString::new("Engineer living in Calvinia named Mandy.").unwrap();
+        let passage = CString::new("Engineer living in Oaxaca named Clara.").unwrap();
         let emb = [0.0_f32, 1.0, 0.0, 0.0];
         let mut rec_id = 0u64;
         assert_eq!(
@@ -327,7 +371,7 @@ fn c_abi_planar_batch_hybrid_checkpoint_and_document_tools() {
         assert!(!restored.is_null());
 
         // Hybrid embedding recall on restored session.
-        let q = CString::new("Who visited South Africa?").unwrap();
+        let q = CString::new("Who visited Mexico?").unwrap();
         let mut prep = NmTurnPrep::default();
         assert_eq!(
             nm_session_begin_turn_with_embedding(

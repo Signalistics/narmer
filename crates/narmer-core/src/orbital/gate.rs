@@ -1,5 +1,6 @@
 //! Statement segmentation, surprisal write gates, entity/update extraction, and follow-up detection.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::config::NarmerConfig;
@@ -92,6 +93,17 @@ pub fn split_statements(text: &str, prev_span_max_chars: usize) -> Vec<Statement
         }
 
         let b = bytes[i];
+        // Handle unspaced CJK sentence terminators (`。`, `！`, `？`, each 3 UTF-8 bytes).
+        if b >= 0xE0
+            && let Some(ch) = text[i..].chars().next()
+            && matches!(ch, '。' | '！' | '？')
+        {
+            let next_i = i + ch.len_utf8();
+            push_trimmed_span(text, start, next_i, &mut spans);
+            start = next_i;
+            i = next_i;
+            continue;
+        }
         let is_break = b == b'\n'
             || ((b == b'.' || b == b'!' || b == b'?')
                 && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
@@ -204,15 +216,149 @@ fn slice_preceding_chars(text: &str, byte_pos: usize, max_chars: usize) -> Strin
     prefix[start_byte..].trim().to_string()
 }
 
-/// Extracts normalized content words (preserving identifiers, numbers, and hyphen/underscore tokens).
+#[inline]
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+    )
+}
+
+#[inline]
+fn needs_lexical_normalization(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{FEFF}'
+            | '\u{2010}'..='\u{2012}'
+            | '\u{2212}'
+            | '\u{FF0D}'
+            | '\u{FB00}'..='\u{FB06}'
+            | '\u{FF10}'..='\u{FF19}'
+            | '\u{FF21}'..='\u{FF3A}'
+            | '\u{FF41}'..='\u{FF5A}'
+    )
+}
+
+/// Normalizes PDF typographic ligatures, soft hyphens (including soft-hyphenated line wraps),
+/// zero-width characters, Unicode intra-word hyphens, and fullwidth ASCII alphanumerics for
+/// lexical tokenization without modifying stored document text or chunk boundaries.
+pub(crate) fn normalize_lexical_text(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() || !text.chars().any(needs_lexical_normalization) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{00AD}' => {
+                // Rejoin PDF soft-hyphen wraps like `capi\u{00AD} talist` or `acknowl\u{00AD}\nedged`.
+                let mut skipped_ws = false;
+                while let Some(&next) = chars.peek() {
+                    if matches!(next, ' ' | '\t' | '\r' | '\n') {
+                        chars.next();
+                        skipped_ws = true;
+                    } else {
+                        break;
+                    }
+                }
+                if skipped_ws
+                    && let Some(&next) = chars.peek()
+                    && !next.is_lowercase()
+                {
+                    out.push(' ');
+                }
+            }
+            '\u{200B}'..='\u{200D}' | '\u{FEFF}' => {}
+            '\u{2010}'..='\u{2012}' | '\u{2212}' | '\u{FF0D}' => out.push('-'),
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+            '\u{FF10}'..='\u{FF19}' => out.push((b'0' + (c as u32 - 0xFF10) as u8) as char),
+            '\u{FF21}'..='\u{FF3A}' => out.push((b'A' + (c as u32 - 0xFF21) as u8) as char),
+            '\u{FF41}'..='\u{FF5A}' => out.push((b'a' + (c as u32 - 0xFF41) as u8) as char),
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+#[inline]
+fn fold_token_lowercase(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
+    }
+}
+
+/// Extracts normalized content words (preserving identifiers, numbers, and hyphen/underscore tokens),
+/// folding PDF ligatures/soft hyphens/Unicode dashes and emitting overlapping character bigrams
+/// for unsegmented CJK (Chinese/Japanese/Korean) runs.
 pub fn extract_content_words(text: &str) -> Vec<String> {
+    let norm = normalize_lexical_text(text);
     let mut out = Vec::new();
-    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+    for raw in norm.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
         let trimmed = raw.trim_matches(|c: char| c == '_' || c == '-');
         if trimmed.len() < 2 {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
+        if !trimmed.is_ascii() && trimmed.chars().any(is_cjk_char) {
+            let mut non_cjk = String::new();
+            let mut cjk_run: Vec<char> = Vec::new();
+            let flush_non_cjk = |buf: &mut String, out: &mut Vec<String>| {
+                let t = buf.trim_matches(|c: char| c == '_' || c == '-');
+                if t.len() >= 2 {
+                    let lower = fold_token_lowercase(t);
+                    if STOPWORDS.binary_search(&lower.as_str()).is_err() {
+                        out.push(lower);
+                    }
+                }
+                buf.clear();
+            };
+            let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+                if run.len() == 1 {
+                    out.push(run[0].to_string());
+                } else if run.len() >= 2 {
+                    for w in run.windows(2) {
+                        let mut bg = String::with_capacity(6);
+                        bg.push(w[0]);
+                        bg.push(w[1]);
+                        out.push(bg);
+                    }
+                }
+                run.clear();
+            };
+            for ch in trimmed.chars() {
+                if is_cjk_char(ch) {
+                    if !non_cjk.is_empty() {
+                        flush_non_cjk(&mut non_cjk, &mut out);
+                    }
+                    cjk_run.push(ch);
+                } else {
+                    if !cjk_run.is_empty() {
+                        flush_cjk(&mut cjk_run, &mut out);
+                    }
+                    non_cjk.push(ch);
+                }
+            }
+            if !non_cjk.is_empty() {
+                flush_non_cjk(&mut non_cjk, &mut out);
+            }
+            if !cjk_run.is_empty() {
+                flush_cjk(&mut cjk_run, &mut out);
+            }
+            continue;
+        }
+        let lower = fold_token_lowercase(trimmed);
         if STOPWORDS.binary_search(&lower.as_str()).is_ok() {
             continue;
         }
@@ -265,22 +411,45 @@ pub(crate) fn extract_entities_and_cues(stmt: &str) -> (Vec<String>, Option<Stri
     }
 
     // Build a normalized subject key for update/supersede linking:
-    // 1. Fenced code blocks never auto-supersede conversational facts.
-    // 2. If there is a `:` or `=` delimiter (outside code), take the normalized left-hand words.
-    // 3. Otherwise require salient domain/entity words (skipping temporal/conversational lead-ins)
+    // 1. Strip any leading synthetic breadcrumb line (`[Table Columns: ...]`, `[Context: ...]`,
+    //    `[JSON ...]`) so shared chunk headers never collide on a single `subject_key` and falsely
+    //    mark earlier passages of a document as `SUPERSEDED`.
+    // 2. Fenced code blocks never auto-supersede conversational facts.
+    // 3. If there is a `:` or `=` delimiter (outside code), take the normalized left-hand words.
+    // 4. Otherwise require salient domain/entity words (skipping temporal/conversational lead-ins)
     //    so unrelated sentences sharing a casual prefix do not falsely retire one another.
-    let is_code_block = stmt.starts_with("```");
-    let subject_key = if is_code_block {
+    let body_for_key = if stmt.starts_with('[')
+        && let Some((first_line, rest)) = stmt.split_once('\n')
+        && first_line.trim_end().ends_with(']')
+    {
+        rest.trim_start()
+    } else {
+        stmt
+    };
+    let is_json_breadcrumb = stmt.starts_with("[JSON ");
+    let is_dialogue_breadcrumb = stmt.starts_with("[Dialogue ");
+    let is_file_breadcrumb = stmt.starts_with("[File: ");
+    let is_code_block = body_for_key.starts_with("```");
+    let subject_key = if is_code_block || is_dialogue_breadcrumb || is_file_breadcrumb {
         None
-    } else if let Some((lhs, _)) = stmt.split_once('=').or_else(|| stmt.split_once(':')) {
-        let lhs_words = extract_content_words(lhs);
-        if !lhs_words.is_empty() && lhs_words.len() <= 5 {
-            Some(lhs_words.join(" "))
-        } else {
+    } else if let Some((lhs, _)) = body_for_key
+        .split_once('=')
+        .or_else(|| body_for_key.split_once(':'))
+    {
+        // Ignore JSON syntax prefixes (`{"key":`, `"value":`, `{}, "relation":`) inside
+        // minified-JSON chunks so unrelated records never form false SUPERSEDED chains.
+        if is_json_breadcrumb && lhs.contains(['{', '}', '[', ']', '"']) {
             None
+        } else {
+            let lhs_words = extract_content_words(lhs);
+            if !lhs_words.is_empty() && lhs_words.len() <= 5 {
+                Some(lhs_words.join(" "))
+            } else {
+                None
+            }
         }
     } else if has_factual_cue {
-        let words = extract_content_words(stmt);
+        let words = extract_content_words(body_for_key);
         let mut key_words: Vec<&str> = Vec::with_capacity(3);
         for w in &words {
             if w.chars().all(|c| c.is_ascii_digit()) {
@@ -394,8 +563,11 @@ pub fn needs_context_enrichment(query: &str) -> bool {
 /// Splits a long single-message document into `(body, tail_question)` (§3.5).
 /// Returns `None` if the message is short enough to process as an ordinary turn.
 pub fn split_long_document(text: &str, min_tokens: usize) -> Option<(&str, &str)> {
-    // Fast word-count approximation (~1.3 tokens/word).
-    let approx_tokens = text.split_whitespace().count() * 4 / 3;
+    // Byte/word upper-bound estimate so unspaced CJK text and minified JSON trigger cleanly.
+    let approx_tokens = text
+        .len()
+        .div_ceil(3)
+        .max(text.split_whitespace().count() * 4 / 3);
     if approx_tokens < min_tokens {
         return None;
     }
@@ -420,4 +592,82 @@ pub fn split_long_document(text: &str, min_tokens: usize) -> Option<(&str, &str)
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_breadcrumb_prefix_does_not_collide_subject_key() {
+        let (_, k_tbl_1, _) = extract_entities_and_cues(
+            "[Table Columns: EEID Full Name Department Salary]\nE001 Alice Engineering 150000",
+        );
+        let (_, k_tbl_2, _) = extract_entities_and_cues(
+            "[Table Columns: EEID Full Name Department Salary]\nE002 Bob Finance 120000",
+        );
+        assert_ne!(k_tbl_1.as_deref(), Some("table columns"));
+        assert_ne!(k_tbl_1, k_tbl_2);
+
+        let (_, k_ctx_1, _) = extract_entities_and_cues(
+            "[Context: class Scheduler > def allocate]\nfn allocate_block(node) returns primary",
+        );
+        let (_, k_ctx_2, _) = extract_entities_and_cues(
+            "[Context: class Scheduler > def rebalance]\nfn rebalance_ring(cluster) migrates shards",
+        );
+        assert_ne!(k_ctx_1.as_deref(), Some("context"));
+        assert_ne!(k_ctx_2.as_deref(), Some("context"));
+
+        let (_, k_json, _) = extract_entities_and_cues(
+            "[JSON run_id=sim_v1, node_count=10 | section: node_0]\n\"reading\": [10, 0, 9]",
+        );
+        assert_ne!(k_json.as_deref(), Some("json run_id"));
+        assert!(k_json.is_none());
+
+        let (_, k_json_attr, _) = extract_entities_and_cues(
+            "[JSON entities > SKU40921 (Horizon)]\n[{\"key\": \"duration\", \"value\": 85}]",
+        );
+        assert!(k_json_attr.is_none());
+    }
+
+    #[test]
+    fn cjk_character_bigrams_enable_lexical_matching_without_affecting_ascii() {
+        let zh = extract_content_words("大力推进商业银行金融服务");
+        assert!(zh.contains(&"银行".to_string()), "expected 银行 bigram: {zh:?}");
+        assert!(zh.contains(&"金融".to_string()), "expected 金融 bigram: {zh:?}");
+
+        let mixed = extract_content_words("TCP关闭连接状态v2");
+        assert!(mixed.contains(&"tcp".to_string()));
+        assert!(mixed.contains(&"关闭".to_string()));
+        assert!(mixed.contains(&"连接".to_string()));
+        assert!(mixed.contains(&"v2".to_string()));
+
+        // Plain ASCII/Latin tokens are untouched.
+        let ascii = extract_content_words("COBALT-3928 user_id 2025");
+        assert_eq!(ascii, vec!["cobalt-3928", "user_id", "2025"]);
+    }
+
+    #[test]
+    fn pdf_ligatures_soft_hyphens_unicode_case_and_cjk_sentence_splits() {
+        // PDF ligatures, soft-hyphenated wraps, non-breaking hyphens, fullwidth ASCII, Unicode case.
+        let words = extract_content_words(
+            "Conﬁdence in workﬂow oﬃce capi\u{00AD} talist COBALT\u{2011}3928 ＡＢＣ１２ Über Москва",
+        );
+        assert!(words.contains(&"confidence".to_string()), "{words:?}");
+        assert!(words.contains(&"workflow".to_string()), "{words:?}");
+        assert!(words.contains(&"office".to_string()), "{words:?}");
+        assert!(words.contains(&"capitalist".to_string()), "{words:?}");
+        assert!(words.contains(&"cobalt-3928".to_string()), "{words:?}");
+        assert!(words.contains(&"abc12".to_string()), "{words:?}");
+        assert!(words.contains(&"über".to_string()), "{words:?}");
+        assert!(words.contains(&"москва".to_string()), "{words:?}");
+
+        // Unspaced CJK sentence terminators split statements cleanly.
+        let units = split_statements("第一句关于数据库配置。第二句关于缓存策略！第三句是否生效？", 32);
+        assert_eq!(units.len(), 3, "expected 3 CJK statements: {units:?}");
+
+        // Unspaced CJK / minified JSON triggers split_long_document cleanly.
+        let cjk_doc = format!("{}\n\n关键问题是什么？", "这是一段很长的中文文档内容".repeat(40));
+        assert!(split_long_document(&cjk_doc, 200).is_some());
+    }
 }

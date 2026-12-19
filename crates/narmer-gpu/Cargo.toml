@@ -2,8 +2,9 @@
 name = "narmer-gpu"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "HIP (ROCm) and CUDA kernels for fixed-frame KV field absorption, merging, and RoPE remapping"
 
 [features]

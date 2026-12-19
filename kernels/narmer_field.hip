@@ -1,7 +1,7 @@
 // ROCm/HIP entry translation unit for narmer GPU kernels (gfx11 / gfx12 RDNA4).
 // Compile with: hipcc --offload-arch=gfx1201 -O3 -shared -fPIC narmer_field.hip -o libnarmer_hip.so
 // Or JIT via hiprtc using NARMER_COMMON_H + NARMER_HIP_SRC.
-// Copyright (c) 2026 Signalistics (MIT License).
+// Copyright (c) 2026 Signalistics (MITNC-1.0 / LicenseRef-MITNC-1.0; see LICENSE).
 
 #ifndef __HIP_PLATFORM_AMD__
 #define __HIP_PLATFORM_AMD__ 1

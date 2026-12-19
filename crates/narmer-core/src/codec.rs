@@ -10,6 +10,17 @@ pub(crate) const MAX_DECODE_VEC_ELEMS: usize = 64 * 1024 * 1024;
 /// Hard safety ceiling on decoded collection counts (4M items).
 pub(crate) const MAX_DECODE_COUNT: usize = 4 * 1024 * 1024;
 
+/// Narrowing conversion from `usize` to `u32` that fails cleanly instead of silently truncating.
+#[inline]
+pub(crate) fn checked_u32(val: usize, label: &str) -> io::Result<u32> {
+    u32::try_from(val).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} count {val} exceeds u32::MAX"),
+        )
+    })
+}
+
 /// Converts an `f32` to IEEE-style BF16 (`u16`) with round-to-nearest-even.
 #[inline]
 pub(crate) fn f32_to_bf16(v: f32) -> u16 {

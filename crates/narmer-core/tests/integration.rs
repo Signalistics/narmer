@@ -457,7 +457,7 @@ fn sysmem_orbital_zero_disk_and_dense_scorer_parity() {
         emb[i % 8] = 1.0;
         emb[(i + 1) % 8] = 0.25;
         let text = if i == 3 {
-            "Engineer living in Calvinia named Mandy keeps the cobalt ledger."
+            "Engineer living in Oaxaca named Clara keeps the cobalt ledger."
         } else {
             "Routine operations checklist item recorded without incident."
         };
@@ -486,10 +486,10 @@ fn sysmem_orbital_zero_disk_and_dense_scorer_parity() {
     q_emb[3] = 1.0;
     q_emb[4] = 0.25;
     let p_cpu = s_cpu
-        .begin_user_turn_with_embedding("Who visited South Africa?", Some(&q_emb), None)
+        .begin_user_turn_with_embedding("Who visited Mexico?", Some(&q_emb), None)
         .unwrap();
     let p_gpu = s_gpu
-        .begin_user_turn_with_embedding("Who visited South Africa?", Some(&q_emb), None)
+        .begin_user_turn_with_embedding("Who visited Mexico?", Some(&q_emb), None)
         .unwrap();
 
     assert_eq!(
@@ -502,7 +502,7 @@ fn sysmem_orbital_zero_disk_and_dense_scorer_parity() {
         p_gpu
             .recalled_jobs
             .iter()
-            .any(|j| j.statement.contains("Mandy"))
+            .any(|j| j.statement.contains("Clara"))
     );
     for (a, b) in p_cpu.recalled_jobs.iter().zip(&p_gpu.recalled_jobs) {
         assert_eq!(a.record_id, b.record_id);
@@ -839,7 +839,7 @@ fn session_checkpoint_save_and_cold_restore_exact_parity() {
     .unwrap();
     let needle_emb = [0.0_f32, 0.95, 0.31, 0.0];
     orig.commit_passage(
-        "Engineer living in Calvinia named Mandy keeps the vault keys.",
+        "Engineer living in Oaxaca named Clara keeps the vault keys.",
         "",
         150,
         6,
@@ -916,13 +916,13 @@ fn session_checkpoint_save_and_cold_restore_exact_parity() {
             .any(|j| j.statement.contains("18 panels") && j.role == RecordRole::Assistant)
     );
     let p_sem = restored
-        .begin_user_turn_with_embedding("Who visited South Africa?", Some(&needle_emb), None)
+        .begin_user_turn_with_embedding("Who visited Mexico?", Some(&needle_emb), None)
         .unwrap();
     assert!(
         p_sem
             .recalled_jobs
             .iter()
-            .any(|j| j.statement.contains("Mandy"))
+            .any(|j| j.statement.contains("Clara"))
     );
 
     let _ = std::fs::remove_file(&spill_rest);
@@ -980,5 +980,51 @@ fn streaming_and_orbital_disables_gist_merging_while_preserving_recall() {
             .iter()
             .any(|j| j.statement.contains("AMBER-FALCON-7491")),
         "orbital recall must remain active under StreamingAndOrbital"
+    );
+}
+
+#[test]
+fn tool_schema_subtoken_recall_survives_checkpoint_roundtrip() {
+    let mut cfg = small_config(OperatingMode::FieldAndOrbital);
+    cfg.orbital_residency = narmer_core::ResidencyTier::Sysmem;
+    cfg.recalled_cap = 256;
+    cfg.frame_span = 512;
+    let kv_len = cfg.num_global_layers * cfg.num_kv_heads * cfg.head_dim;
+
+    let mut session = NarmerSession::new(cfg.clone(), None).unwrap();
+    let k = vec![0.1_f32; kv_len];
+    let v = vec![0.2_f32; kv_len];
+    for pos in 0..4usize {
+        session.push_anchor_token(&k, &v, pos as f32);
+    }
+
+    let overflow = r#"<tool_definitions>
+{"function_declarations": [
+  {"name": "deployContainerImage", "description": "Push build artifact.", "parametersJsonSchema": {"type": "object", "properties": {"targetClusterName": {"type": "string"}}}}
+]}
+</tool_definitions>"#;
+    let n_records = session.commit_system_overflow(overflow, 4).unwrap();
+    assert_eq!(n_records, 1);
+
+    let ckpt = std::env::temp_dir().join(format!(
+        "narmer_tool_ckpt_{}.nms1",
+        std::process::id()
+    ));
+    session.save_checkpoint(&ckpt).unwrap();
+
+    let mut restored = NarmerSession::load_checkpoint(&ckpt, cfg, None).unwrap();
+    let _ = std::fs::remove_file(&ckpt);
+
+    // Query using split camelCase sub-tokens ("cluster", "container") that only exist in the
+    // inverted index if `restore_checkpoint_record` uses `extract_tool_content_words`.
+    let prep = restored
+        .begin_user_turn("Which tool accepts a cluster parameter for container builds?", None)
+        .unwrap();
+    assert!(
+        prep.recalled_jobs
+            .iter()
+            .any(|j| j.statement.contains("deployContainerImage")),
+        "expected ToolSchema sub-token recall after checkpoint restore, got: {:?}",
+        prep.recalled_jobs
     );
 }

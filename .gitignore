@@ -5,3 +5,6 @@
 .DS_Store
 orbital.bin
 *.nmlog
+.worktrees/
+.auto/
+.ruff_cache/

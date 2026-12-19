@@ -1,5 +1,5 @@
 /* narmer C99 ABI header — compatible with Zig (@cImport), C99, and C++.
- * Copyright (c) 2026 Signalistics (MIT License).
+ * Copyright (c) 2026 Signalistics (MITNC-1.0 / LicenseRef-MITNC-1.0; see LICENSE).
  */
 
 #ifndef NARMER_H

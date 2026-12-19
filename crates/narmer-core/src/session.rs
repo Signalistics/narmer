@@ -1133,7 +1133,7 @@ mod tests {
         let mut session = NarmerSession::new(cfg.clone(), None).expect("session init");
 
         let overflow = r#"# Workspace Rules
-Never emit localhost links when serving LAN users. Use https://autarch.local.
+Never emit localhost links when serving LAN users. Use https://example.internal.
 
 <tools>
 {"type":"function","function":{"name":"bash","description":"Execute a shell command in the workspace.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}}}
