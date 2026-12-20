@@ -541,6 +541,7 @@ fn score_stage1a_lexical(
     query_words: &[String],
     context_terms: &[String],
     window_floor: u64,
+    exact_code_floor: u64,
     asks_aggregation: bool,
 ) -> LexicalStageResult {
     let n_docs = store.len().max(1) as f32;
@@ -680,11 +681,16 @@ fn score_stage1a_lexical(
         let mut stem_proper_recs: Vec<u64> = Vec::new();
         let mut rare_stem_recs: Vec<u64> = Vec::new();
         query_term_idfs.push(idf);
+        let eff_floor = if is_rare_code || is_mod_code {
+            exact_code_floor
+        } else {
+            window_floor
+        };
         for &(rec_id, tf) in postings {
             let Some(meta) = store.meta(rec_id) else {
                 continue;
             };
-            if !is_recall_eligible(meta, window_floor) {
+            if !is_recall_eligible(meta, eff_floor) {
                 continue;
             }
             let tf_f = f32::from(tf);
@@ -1921,6 +1927,32 @@ fn select_candidates_inner(
         || lower_q.contains("summary");
 
     let window_floor = true_len.saturating_sub(live_recent_span);
+    // When callers estimate chunk `true_pos` from overlapping/breadcrumbed byte lengths,
+    // `max_stored_pos` can overshoot `true_len`, blacking out exact opaque identifiers
+    // (entity IDs, ticket/error codes, commit hashes) in the final ~20% of long documents.
+    // Rescale `live_recent_span` into the store's position span for exact opaque-code matches
+    // so only records genuinely inside the live window are excluded.
+    let exact_code_floor = if window_floor > 0 && store.len() >= 16 {
+        let mut min_pos = u64::MAX;
+        let mut max_pos = 0u64;
+        for m in store.metas() {
+            if !m.is_summary {
+                min_pos = min_pos.min(m.true_pos);
+                max_pos = max_pos.max(m.true_pos);
+            }
+        }
+        if max_pos > true_len && min_pos < window_floor {
+            let true_span = true_len.saturating_sub(min_pos).max(1);
+            let stored_span = max_pos.saturating_sub(min_pos);
+            let live_in_stored = ((u128::from(live_recent_span) * u128::from(stored_span))
+                / u128::from(true_span)) as u64;
+            max_pos.saturating_sub(live_in_stored).max(window_floor)
+        } else {
+            window_floor
+        }
+    } else {
+        window_floor
+    };
     let pool_cap = (cfg.recall_max_records * 12).max(192);
 
     let lex = score_stage1a_lexical(
@@ -1929,6 +1961,7 @@ fn select_candidates_inner(
         &query_words,
         context_terms,
         window_floor,
+        exact_code_floor,
         asks_aggregation,
     );
     let has_uppercase_hyphen_code = lex.has_uppercase_hyphen_code;
@@ -4092,5 +4125,68 @@ mod tests {
         let dlg = "[Dialogue #4]\nOptions: (A) aan\n(B) abb\nAssistant: B (abb)";
         assert!(has_assistant_answer_label(dlg, "abb"));
         assert!(!has_assistant_answer_label(dlg, "aan"));
+    }
+
+    #[test]
+    fn exact_opaque_code_survives_overlapping_chunk_pos_overshoot() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        let mut target_id = 0u64;
+        let mut live_tail_id = 0u64;
+        for i in 0..40u64 {
+            // 1.25x overlap inflation over a 10,000-token document: positions span [100 .. 12500].
+            let pos = 100 + i * 318;
+            let stmt = if i == 35 {
+                "Entity record Q1161659 links to Q2736 and originates in Q145."
+            } else if i == 39 {
+                "Trailing live-window entry referencing Q1161659 inside recent window."
+            } else {
+                "Ordinary background entry describing unrelated historical archives."
+            };
+            let id = store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.into(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(stmt),
+                Vec::new(),
+                None,
+                pos,
+                1,
+                1,
+                false,
+                None,
+            );
+            if i == 35 {
+                target_id = id;
+            }
+            if i == 39 {
+                live_tail_id = id;
+            }
+        }
+        let cfg = NarmerConfig {
+            recall_max_records: 4,
+            recalled_cap: 512,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall(
+            &mut store,
+            "Which entry links Q1161659 to Q2736 and Q145?",
+            None,
+            10_000,
+            512,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.record_id == target_id),
+            "rare opaque code at 88% of document must not be blacked out by overlap overshoot"
+        );
+        assert!(
+            !picked.iter().any(|j| j.record_id == live_tail_id),
+            "trailing chunk genuinely inside live_recent_span must remain excluded"
+        );
     }
 }
