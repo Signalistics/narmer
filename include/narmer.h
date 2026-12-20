@@ -177,6 +177,10 @@ typedef int32_t (*NmRehydrateCallback)(
 
 NmStatus nm_config_default(NmConfig* out);
 
+NmStatus nm_config_min_frame_slots(const NmConfig* cfg, size_t* out_slots);
+
+NmStatus nm_config_validate_frame_ctx(const NmConfig* cfg, size_t frame_ctx);
+
 NmStatus nm_session_create(
     const NmConfig* cfg,
     const char* spill_path_utf8,

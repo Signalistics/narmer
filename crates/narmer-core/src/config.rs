@@ -91,6 +91,10 @@ pub enum ConfigError {
         frame_span: usize,
         min_required: usize,
     },
+    HostFrameTooSmall {
+        frame_ctx: usize,
+        min_required: usize,
+    },
     InvalidInvFreqLen {
         got: usize,
         expected: usize,
@@ -116,7 +120,14 @@ impl fmt::Display for ConfigError {
                 min_required,
             } => write!(
                 f,
-                "frame_span ({frame_span}) must be >= window + bridge + recalled + 1 ({min_required})"
+                "frame_span ({frame_span}) must be >= active sub-caps + 1 (gist + recalled + bridge + window + 1 = {min_required})"
+            ),
+            Self::HostFrameTooSmall {
+                frame_ctx,
+                min_required,
+            } => write!(
+                f,
+                "host frame_ctx ({frame_ctx}) must be >= anchor + active sub-caps + 1 ({min_required})"
             ),
             Self::InvalidInvFreqLen { got, expected } => write!(
                 f,
@@ -350,9 +361,49 @@ impl NarmerConfig {
         }
     }
 
+    /// Minimum non-anchor frame span required to hold all active sub-caps plus the active query slot
+    /// (`active_gist_cap + active_recalled_cap + bridge_cap + window_cap + 1`).
+    pub fn min_frame_span(&self) -> usize {
+        let gist = if self.mode.uses_gist_field() {
+            self.gist_cap
+        } else {
+            0
+        };
+        let recalled = if self.mode.uses_orbital() {
+            self.recalled_cap
+        } else {
+            0
+        };
+        gist.saturating_add(recalled)
+            .saturating_add(self.bridge_cap)
+            .saturating_add(self.window_cap)
+            .saturating_add(1)
+    }
+
+    /// Minimum physical KV slots a host engine must allocate to hold `anchor_cap` plus every
+    /// active sub-budget (`anchor_cap + active_gist_cap + active_recalled_cap + bridge_cap + window_cap + 1`).
+    pub fn min_frame_slots(&self) -> usize {
+        self.anchor_cap.saturating_add(self.min_frame_span())
+    }
+
     /// Maximum total positions in the fixed read frame (`anchor_cap + frame_span + 1`).
     pub fn max_frame_slots(&self) -> usize {
         self.anchor_cap + self.frame_span + 1
+    }
+
+    /// Validates all configuration invariants and verifies that a host engine's allocated KV
+    /// capacity (`frame_ctx`) is large enough to hold `anchor_cap` plus all active sub-caps
+    /// without silent buffer/graph truncation.
+    pub fn validate_host_frame_ctx(&self, frame_ctx: usize) -> Result<(), ConfigError> {
+        self.validate()?;
+        let min_required = self.min_frame_slots();
+        if frame_ctx < min_required {
+            return Err(ConfigError::HostFrameTooSmall {
+                frame_ctx,
+                min_required,
+            });
+        }
+        Ok(())
     }
 
     /// Validates all dimensions and invariants. Fails fast at boundaries.
@@ -404,15 +455,37 @@ impl NarmerConfig {
                 min_required: usize::MAX,
             });
         }
-        let min_required = self
-            .window_cap
-            .saturating_add(self.bridge_cap)
-            .saturating_add(self.recalled_cap)
-            .saturating_add(1);
+        let active_gist = if self.mode.uses_gist_field() {
+            self.gist_cap
+        } else {
+            0
+        };
+        let active_recalled = if self.mode.uses_orbital() {
+            self.recalled_cap
+        } else {
+            0
+        };
+        let Some(min_required) = active_gist
+            .checked_add(active_recalled)
+            .and_then(|n| n.checked_add(self.bridge_cap))
+            .and_then(|n| n.checked_add(self.window_cap))
+            .and_then(|n| n.checked_add(1))
+        else {
+            return Err(ConfigError::InvalidFrameBudget {
+                frame_span: self.frame_span,
+                min_required: usize::MAX,
+            });
+        };
         if self.frame_span < min_required {
             return Err(ConfigError::InvalidFrameBudget {
                 frame_span: self.frame_span,
                 min_required,
+            });
+        }
+        if self.anchor_cap.checked_add(min_required).is_none() {
+            return Err(ConfigError::InvalidFrameBudget {
+                frame_span: self.frame_span,
+                min_required: usize::MAX,
             });
         }
         let Some(max_slots) = self
@@ -499,5 +572,58 @@ impl NarmerConfig {
             return Err(ConfigError::InvalidWeight("rope_scale"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_enforces_gist_cap_in_frame_span_budget() {
+        let mut cfg = NarmerConfig {
+            mode: OperatingMode::FieldAndOrbital,
+            anchor_cap: 64,
+            frame_span: 1024,
+            gist_cap: 768,
+            recalled_cap: 512,
+            bridge_cap: 64,
+            window_cap: 256,
+            ..NarmerConfig::default()
+        };
+        assert_eq!(cfg.min_frame_span(), 768 + 512 + 64 + 256 + 1);
+        assert_eq!(cfg.min_frame_slots(), 64 + 768 + 512 + 64 + 256 + 1);
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::InvalidFrameBudget {
+                frame_span: 1024,
+                min_required: 1601,
+            })
+        );
+
+        // In StreamingAndOrbital, gist_cap is unused so 512 + 64 + 256 + 1 = 833 <= 1024 succeeds.
+        cfg.mode = OperatingMode::StreamingAndOrbital;
+        assert_eq!(cfg.min_frame_span(), 512 + 64 + 256 + 1);
+        assert_eq!(cfg.min_frame_slots(), 64 + 512 + 64 + 256 + 1);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_host_frame_ctx_rejects_undersized_host_kv_buffer() {
+        let cfg = NarmerConfig::default();
+        let min_slots = cfg.min_frame_slots();
+        assert_eq!(
+            min_slots,
+            cfg.anchor_cap + cfg.gist_cap + cfg.recalled_cap + cfg.bridge_cap + cfg.window_cap + 1
+        );
+        assert_eq!(
+            cfg.validate_host_frame_ctx(min_slots - 1),
+            Err(ConfigError::HostFrameTooSmall {
+                frame_ctx: min_slots - 1,
+                min_required: min_slots,
+            })
+        );
+        assert!(cfg.validate_host_frame_ctx(min_slots).is_ok());
+        assert!(cfg.validate_host_frame_ctx(cfg.max_frame_slots()).is_ok());
     }
 }

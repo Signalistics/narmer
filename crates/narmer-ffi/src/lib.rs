@@ -379,6 +379,59 @@ pub unsafe extern "C" fn nm_config_default(out: *mut NmConfig) -> NmStatus {
     NmStatus::Ok
 }
 
+/// Validates `cfg` and writes the minimum host KV slot capacity required for `anchor_cap` plus
+/// all active sub-caps (`anchor + active_gist + active_recalled + bridge + window + 1`) to `out_slots`.
+///
+/// # Safety
+/// `cfg` and `out_slots` must be valid, aligned, non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_config_min_frame_slots(
+    cfg: *const NmConfig,
+    out_slots: *mut usize,
+) -> NmStatus {
+    ffi_guard(|| {
+        if cfg.is_null() || out_slots.is_null() {
+            return NmStatus::ErrNull;
+        }
+        let rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        if rust_cfg.validate().is_err() {
+            return NmStatus::ErrConfig;
+        }
+        unsafe {
+            *out_slots = rust_cfg.min_frame_slots();
+        }
+        NmStatus::Ok
+    })
+}
+
+/// Validates `cfg` and asserts that a host engine's allocated KV buffer (`frame_ctx` slots)
+/// is large enough to hold `anchor_cap` plus all active sub-caps without silent truncation.
+///
+/// # Safety
+/// `cfg` must be a valid, aligned, non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_config_validate_frame_ctx(
+    cfg: *const NmConfig,
+    frame_ctx: usize,
+) -> NmStatus {
+    ffi_guard(|| {
+        if cfg.is_null() {
+            return NmStatus::ErrNull;
+        }
+        let rust_cfg = match NarmerConfig::try_from(unsafe { &*cfg }) {
+            Ok(c) => c,
+            Err(status) => return status,
+        };
+        if rust_cfg.validate_host_frame_ctx(frame_ctx).is_err() {
+            return NmStatus::ErrConfig;
+        }
+        NmStatus::Ok
+    })
+}
+
 /// Creates a new `NmSession`. `spill_path_utf8` may be null for in-RAM-only orbital storage.
 ///
 /// # Safety
@@ -1427,4 +1480,37 @@ pub unsafe extern "C" fn nm_session_stats(
         };
     }
     NmStatus::Ok
+}
+
+#[cfg(test)]
+mod frame_guard_tests {
+    use super::*;
+
+    #[test]
+    fn c_api_frame_budget_helpers_validate_and_guard_host_frame_ctx() {
+        let mut cfg = NmConfig::from(&NarmerConfig::default());
+        assert_eq!(unsafe { nm_config_default(&mut cfg) }, NmStatus::Ok);
+
+        let mut min_slots = 0usize;
+        assert_eq!(
+            unsafe { nm_config_min_frame_slots(&cfg, &mut min_slots) },
+            NmStatus::Ok
+        );
+        assert_eq!(
+            min_slots,
+            cfg.anchor_cap + cfg.gist_cap + cfg.recalled_cap + cfg.bridge_cap + cfg.window_cap + 1
+        );
+        assert_eq!(
+            unsafe { nm_config_validate_frame_ctx(&cfg, min_slots - 1) },
+            NmStatus::ErrConfig
+        );
+        assert_eq!(
+            unsafe { nm_config_validate_frame_ctx(&cfg, min_slots) },
+            NmStatus::Ok
+        );
+        assert_eq!(
+            unsafe { nm_config_min_frame_slots(std::ptr::null(), &mut min_slots) },
+            NmStatus::ErrNull
+        );
+    }
 }
