@@ -2351,7 +2351,58 @@ pub fn pack_reranked_jobs(
 
     // Present recalled blocks in chronological true_pos order so superseded -> current reads naturally.
     selected.sort_by_key(|j| j.true_pos);
+    for job in &mut selected {
+        sanitize_rehydrate_unicode(&mut job.statement);
+    }
     selected
+}
+
+/// Normalizes invisible PDF/HTML Unicode artifacts in recalled passages (`U+00A0`, `U+202F`,
+/// `U+2007` non-breaking/figure spaces -> ASCII `' '`), strips zero-width marks (`U+200B`,
+/// `U+FEFF`), and removes Unicode soft hyphens (`U+00AD`, rejoining soft-hyphen wraps like
+/// `"capi\u{00AD} talist"` -> `"capitalist"`). Prevents BPE token bloat and silent KV cap
+/// truncation on NBSP-heavy documents without disturbing chunking or embedding caches.
+fn sanitize_rehydrate_unicode(stmt: &mut String) {
+    if !stmt.contains(['\u{00A0}', '\u{00AD}', '\u{2007}', '\u{200B}', '\u{202F}', '\u{FEFF}']) {
+        return;
+    }
+    let mut out = String::with_capacity(stmt.len());
+    let mut chars = stmt.chars().peekable();
+    let mut prev_alpha = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{00A0}' | '\u{202F}' | '\u{2007}' => {
+                out.push(' ');
+                prev_alpha = false;
+            }
+            '\u{200B}' | '\u{FEFF}' => {}
+            '\u{00AD}' => {
+                if prev_alpha {
+                    let mut probe = chars.clone();
+                    match probe.next() {
+                        Some(' ') | Some('\n') => {
+                            if probe.peek().is_some_and(|n| n.is_alphabetic()) {
+                                chars.next();
+                            }
+                        }
+                        Some('\r') if probe.peek() == Some(&'\n') => {
+                            probe.next();
+                            if probe.peek().is_some_and(|n| n.is_alphabetic()) {
+                                chars.next();
+                                chars.next();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                prev_alpha = c.is_alphabetic();
+            }
+        }
+    }
+    *stmt = out;
 }
 
 #[cfg(test)]
@@ -4223,6 +4274,27 @@ mod tests {
             picked.iter().any(|j| j.record_id == 9),
             "expected high-relevance Rank-1 neighbor chunk 9 to survive MMR: {:?}",
             picked.iter().map(|j| j.record_id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pack_reranked_jobs_sanitizes_nbsp_zero_width_and_soft_hyphen_wraps() {
+        let store = OrbitalStore::new(1024 * 1024, 0, None).unwrap();
+        let jobs = vec![RehydrateJob {
+            record_id: 0,
+            prev_span: String::new(),
+            statement: "The\u{00A0}scope\u{00A0}of\u{200B} capi\u{00AD} talist acknowl\u{00AD}\nedged +12.5\u{202F}%\u{FEFF}".into(),
+            true_pos: 100,
+            timestamp_day: 1,
+            role: RecordRole::User,
+            score: 10.0,
+            is_retired: false,
+        }];
+        let picked = pack_reranked_jobs(&store, jobs, false, &NarmerConfig::default());
+        assert_eq!(picked.len(), 1);
+        assert_eq!(
+            picked[0].statement,
+            "The scope of capitalist acknowledged +12.5 %"
         );
     }
 
