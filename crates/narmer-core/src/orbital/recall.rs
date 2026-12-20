@@ -1810,6 +1810,43 @@ fn rerank_stage4(
         }
     }
 
+    // High-relevance Rank-1 boundary continuity: when the #1 passage straddles a chunk boundary
+    // and an immediate non-summary neighbor (`abs_diff == 1`, same role) is already a top-10
+    // contender (`ranked[1..10]`, `>= 0.78 * top_score`), lift it strictly below Rank #1
+    // (`0.90 * top_score`, zero spike) so MMR redundancy against topical peers cannot drop the
+    // other half of the primary answer without promoting deep flat-score tail candidates.
+    if hybrid_active
+        && store.len() >= 24
+        && let Some(r1) = ranked.first()
+        && r1.score > 0.0
+        && !store.meta(r1.record_id).is_some_and(|m| m.is_summary)
+    {
+        let r1_id = r1.record_id;
+        let r1_role = r1.role;
+        let r1_score = r1.score;
+        let min_rel_score = r1_score * 0.78;
+        let floor = r1_score * 0.90;
+        let mut lifted = false;
+        for job in ranked.iter_mut().skip(1).take(9) {
+            if job.record_id.abs_diff(r1_id) == 1
+                && job.role == r1_role
+                && job.score >= min_rel_score
+                && job.score < floor
+                && !store.meta(job.record_id).is_some_and(|m| m.is_summary)
+            {
+                job.score = floor;
+                lifted = true;
+            }
+        }
+        if lifted {
+            ranked.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.true_pos.cmp(&a.true_pos))
+            });
+        }
+    }
+
     ranked
 }
 
@@ -4116,6 +4153,76 @@ mod tests {
         assert!(
             dominant_ids.contains(&top_score_job.record_id),
             "starved-entity lift must never spike above primary rank-1 hit"
+        );
+    }
+
+    #[test]
+    fn high_relevance_rank1_adjacent_neighbor_survives_topical_mmr_competition() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        // 30 chunks: chunk 10 is Rank #1, chunk 9 is its direct boundary neighbor defining the
+        // problem setup (high topical similarity with Rank #1 & chunk 15), and chunks 15..19
+        // are topical competitors. Lifting chunk 9 to 0.90 * r1_score keeps it in top-3.
+        for i in 0..30u64 {
+            let (stmt, emb) = match i {
+                9 => (
+                    "Problem formulation: three dataset partitions aligned labeled, aligned unlabeled, and unaligned unlabeled.",
+                    [0.86_f32, 0.5103, 0.0, 0.0],
+                ),
+                10 => (
+                    "Method pretraining leverages all aligned unlabeled and unaligned unlabeled partitions jointly.",
+                    [0.99_f32, 0.1411, 0.0, 0.0],
+                ),
+                15 => (
+                    "Baseline uses aligned unlabeled samples across parties during training.",
+                    [0.75_f32, 0.6614, 0.0, 0.0],
+                ),
+                20 => (
+                    "Evaluation benchmarks latency and throughput across four public datasets.",
+                    [0.72_f32, 0.0, 0.6940, 0.0],
+                ),
+                _ => (
+                    "General background discussion on distributed optimization schedules.",
+                    [0.10_f32, 0.0, 0.0, 0.9950],
+                ),
+            };
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.into(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(stmt),
+                Vec::new(),
+                None,
+                (i + 1) * 100,
+                i + 1,
+                (i + 1) as i32,
+                false,
+                Some(&emb),
+            );
+        }
+        let cfg = NarmerConfig {
+            recall_max_records: 3,
+            recalled_cap: 1024,
+            recall_mmr_lambda: 0.85,
+            ..NarmerConfig::default()
+        };
+        let picked = select_for_recall_hybrid(
+            &mut store,
+            "Which dataset partitions are introduced and used during pretraining?",
+            None,
+            Some(&[0.98, 0.199, 0.0, 0.0]),
+            10_000,
+            512,
+            50,
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            picked.iter().any(|j| j.record_id == 9),
+            "expected high-relevance Rank-1 neighbor chunk 9 to survive MMR: {:?}",
+            picked.iter().map(|j| j.record_id).collect::<Vec<_>>()
         );
     }
 
