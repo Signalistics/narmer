@@ -1638,6 +1638,33 @@ fn update_heading_marker(line: &str, active_section: &mut Option<String>) -> boo
     false
 }
 
+/// Extracts the trailing standalone 2-letter uppercase ASCII code (e.g. ISO-3166 country/region
+/// or currency/status code) from a structured multi-word string cell without heap allocation.
+#[inline]
+fn extract_trailing_two_letter_code(cell: &str) -> Option<&str> {
+    let bytes = cell.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        while i > 0
+            && (bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b',' | b';' | b'|' | b'(' | b')' | b'"' | b'\''))
+        {
+            i -= 1;
+        }
+        let end = i;
+        while i > 0
+            && !(bytes[i - 1].is_ascii_whitespace()
+                || matches!(bytes[i - 1], b',' | b';' | b'|' | b'(' | b')' | b'"' | b'\''))
+        {
+            i -= 1;
+        }
+        if end - i == 2 && bytes[i].is_ascii_uppercase() && bytes[i + 1].is_ascii_uppercase() {
+            return cell.get(i..end);
+        }
+    }
+    None
+}
+
 // ============================================================================
 // Zero-dependency structured-data auto-profiler (tables + JSON logs)
 // ============================================================================
@@ -1974,8 +2001,14 @@ fn profile_tabular_document(text: &str) -> Option<String> {
     let n_rows = rows.len();
     let mut num_cols: Vec<(usize, f64, f64, f64, usize)> = Vec::new();
     let mut date_cols: Vec<(usize, f64, f64, f64, usize)> = Vec::new();
+    struct HighCardCol {
+        col: usize,
+        nonempty: usize,
+        unique: usize,
+        top_codes: Vec<(String, usize)>,
+    }
     let mut cat_cols: Vec<(usize, Vec<(String, usize)>)> = Vec::new();
-    let mut high_card_cols: Vec<(usize, usize, usize)> = Vec::new();
+    let mut high_card_cols: Vec<HighCardCol> = Vec::new();
 
     for c in 0..ncols {
         let mut n_num = 0usize;
@@ -1989,6 +2022,8 @@ fn profile_tabular_document(text: &str) -> Option<String> {
         let mut d_sum = 0.0_f64;
         let mut freq: HashMap<&str, usize> = HashMap::new();
         let mut uniq_vals: HashSet<&str> = HashSet::new();
+        let mut code_freq: HashMap<&str, usize> = HashMap::new();
+        let mut n_with_code = 0usize;
 
         for row in &rows {
             let cell = row[c].as_str();
@@ -2011,6 +2046,14 @@ fn profile_tabular_document(text: &str) -> Option<String> {
                 if freq.len() <= 64 {
                     *freq.entry(cell).or_insert(0) += 1;
                 }
+                if cell.len() >= 12
+                    && let Some(code) = extract_trailing_two_letter_code(cell)
+                {
+                    n_with_code += 1;
+                    if code_freq.len() <= 300 || code_freq.contains_key(code) {
+                        *code_freq.entry(code).or_insert(0) += 1;
+                    }
+                }
             }
         }
 
@@ -2027,7 +2070,25 @@ fn profile_tabular_document(text: &str) -> Option<String> {
             pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             cat_cols.push((c, pairs));
         } else if uniq_vals.len() > 32 {
-            high_card_cols.push((c, n_nonempty, uniq_vals.len()));
+            let mut top_codes: Vec<(String, usize)> = Vec::new();
+            if n_nonempty >= 40
+                && n_with_code * 10 >= n_nonempty * 6
+                && (3..=250).contains(&code_freq.len())
+            {
+                let mut cp: Vec<(String, usize)> =
+                    code_freq.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+                cp.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                if cp.first().is_some_and(|&(_, top_cnt)| top_cnt >= (n_with_code / 30).max(3)) {
+                    cp.truncate(10);
+                    top_codes = cp;
+                }
+            }
+            high_card_cols.push(HighCardCol {
+                col: c,
+                nonempty: n_nonempty,
+                unique: uniq_vals.len(),
+                top_codes,
+            });
         }
     }
 
@@ -2065,11 +2126,32 @@ fn profile_tabular_document(text: &str) -> Option<String> {
             ));
         }
     }
-    if cat_cols.is_empty() && !high_card_cols.is_empty() {
+    let has_code_summaries = high_card_cols.iter().any(|hc| !hc.top_codes.is_empty());
+    if (cat_cols.is_empty() || has_code_summaries) && !high_card_cols.is_empty() {
         out.push_str("Text/ID columns (unique counts):\n");
-        for &(c, cnt, uniq) in high_card_cols.iter().take(6) {
-            let name = if headers[c].is_empty() { "index" } else { headers[c].as_str() };
-            out.push_str(&format!("- {name}: n={cnt}, unique={uniq}\n"));
+        for hc in high_card_cols.iter().take(6) {
+            let name = if headers[hc.col].is_empty() {
+                "index"
+            } else {
+                headers[hc.col].as_str()
+            };
+            if hc.top_codes.is_empty() {
+                if cat_cols.is_empty() {
+                    out.push_str(&format!("- {name}: n={}, unique={}\n", hc.nonempty, hc.unique));
+                }
+            } else {
+                let code_str: Vec<String> = hc
+                    .top_codes
+                    .iter()
+                    .map(|(code, n)| format!("{code}={n}"))
+                    .collect();
+                out.push_str(&format!(
+                    "- {name}: n={}, unique={} | top codes: {}\n",
+                    hc.nonempty,
+                    hc.unique,
+                    code_str.join(", ")
+                ));
+            }
         }
     }
 
