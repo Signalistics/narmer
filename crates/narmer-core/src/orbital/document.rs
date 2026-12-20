@@ -784,7 +784,11 @@ fn try_chunk_json_conversation_array(
         turn_num += 1;
         let u = raw_user.trim();
         let a = raw_asst.trim();
-        let formatted = format!("[Dialogue #{turn_num}]\n{u}\nAssistant: {a}");
+        let formatted = if let Some(lbl) = resolve_dialogue_choice_label(u, a) {
+            format!("[Dialogue #{turn_num}]\n{u}\nAssistant: {a} ({lbl})")
+        } else {
+            format!("[Dialogue #{turn_num}]\n{u}\nAssistant: {a}")
+        };
         if formatted.len() <= max_chars {
             let add_len = formatted.len() + if cur_buf.is_empty() { 0 } else { 2 };
             if !cur_buf.is_empty() && cur_buf.len() + add_len > max_chars {
@@ -875,6 +879,32 @@ fn try_chunk_json_conversation_array(
     }
 
     if out.is_empty() { None } else { Some(out) }
+}
+
+/// Resolves a single-letter multiple-choice reply (e.g. `A` or `(A)`) against an explicit
+/// `(A) <label>` option line in the paired user turn so recalled few-shot demonstrations preserve
+/// the chosen label alongside the option letter.
+fn resolve_dialogue_choice_label<'a>(user_turn: &'a str, asst_reply: &str) -> Option<&'a str> {
+    let trimmed = asst_reply.trim();
+    let b = trimmed.as_bytes();
+    let letter = if b.len() == 1 && b[0].is_ascii_uppercase() {
+        b[0]
+    } else if b.len() == 3 && b[0] == b'(' && b[1].is_ascii_uppercase() && b[2] == b')' {
+        b[1]
+    } else {
+        return None;
+    };
+    let needle = [b'(', letter, b')'];
+    let needle_str = std::str::from_utf8(&needle).ok()?;
+    for line in user_turn.lines() {
+        if let Some(pos) = line.find(needle_str) {
+            let after = line[pos + 3..].trim();
+            if !after.is_empty() && after.len() <= 48 {
+                return Some(after);
+            }
+        }
+    }
+    None
 }
 
 /// Chunks an object-wrapped multi-session or single-session JSON chat export

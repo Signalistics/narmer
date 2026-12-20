@@ -279,6 +279,7 @@ struct LexicalStageResult {
     matched_idf: HashMap<u64, f32>,
     rare_code_idf: HashMap<u64, f32>,
     rare_label_postings: Vec<Vec<u64>>,
+    answer_label_postings: Vec<Vec<u64>>,
     starved_entity_postings: Vec<Vec<u64>>,
     clause_idf_cov: HashMap<u64, f32>,
     clause_top_bonus: HashMap<u64, f32>,
@@ -430,6 +431,27 @@ fn extract_distinctive_query_entities(query_text: &str) -> HashMap<String, usize
     counts
 }
 
+/// Returns `true` if `stmt` contains a dialogue line `Assistant: ... (<label>)` whose resolved
+/// chosen answer matches `label` (case-insensitive ASCII). Zero allocations.
+#[inline]
+fn has_assistant_answer_label(stmt: &str, label: &str) -> bool {
+    if !stmt.contains("Assistant:") {
+        return false;
+    }
+    for line in stmt.lines() {
+        if let Some(rest) = line.strip_prefix("Assistant:") {
+            let t = rest.trim();
+            if let Some(inner) = t.strip_suffix(')')
+                && let Some(open) = inner.rfind('(')
+                && inner[open + 1..].trim().eq_ignore_ascii_case(label)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Stage 1A: Okapi BM25 lexical scoring + query-IDF coverage + damped cross-turn context terms.
 #[allow(clippy::too_many_arguments)]
 fn score_stage1a_lexical(
@@ -500,6 +522,7 @@ fn score_stage1a_lexical(
     };
     let mut matched_distinctive_count = 0usize;
     let mut rare_label_postings: Vec<(f32, Vec<u64>)> = Vec::new();
+    let mut answer_label_postings: Vec<Vec<u64>> = Vec::new();
     let mut starved_entity_candidates: Vec<(f32, Vec<u64>)> = Vec::new();
 
     for word in query_words {
@@ -517,11 +540,11 @@ fn score_stage1a_lexical(
         let is_rare_code = n_docs >= 24.0 && is_any_code && df / n_docs <= 0.04 && idf >= 3.2;
         let is_mod_code =
             n_docs >= 24.0 && is_any_code && !is_rare_code && df / n_docs <= 0.25 && idf >= 1.2;
-        let is_rare_short_label = n_docs >= 40.0
+        let is_short_label = n_docs >= 40.0
             && !is_rare_code
-            && short_label_tokens.contains(word.as_str())
-            && df / n_docs <= 0.06
-            && idf >= 2.8;
+            && short_label_tokens.contains(word.as_str());
+        let is_rare_short_label = is_short_label && df / n_docs <= 0.06 && idf >= 2.8;
+        let check_answer_label = is_short_label && short_label_tokens.len() <= 6;
         let ent_q_tf = distinctive_entities.get(word.as_str()).copied().unwrap_or(0);
         if ent_q_tf > 0 {
             matched_distinctive_count += 1;
@@ -533,6 +556,7 @@ fn score_stage1a_lexical(
             && df / n_docs <= 0.08
             && idf >= 2.6;
         let mut label_recs: Vec<u64> = Vec::new();
+        let mut ans_label_recs: Vec<u64> = Vec::new();
         let mut ent_recs: Vec<u64> = Vec::new();
         query_term_idfs.push(idf);
         for &(rec_id, tf) in postings {
@@ -569,12 +593,21 @@ fn score_stage1a_lexical(
             if is_rare_short_label {
                 label_recs.push(rec_id);
             }
+            if check_answer_label
+                && let Some(rec) = store.get_loaded(rec_id)
+                && has_assistant_answer_label(&rec.payload.statement, word)
+            {
+                ans_label_recs.push(rec_id);
+            }
             if is_rare_distinctive_ent {
                 ent_recs.push(rec_id);
             }
         }
         if !label_recs.is_empty() {
             rare_label_postings.push((idf, label_recs));
+        }
+        if !ans_label_recs.is_empty() {
+            answer_label_postings.push(ans_label_recs);
         }
         if !ent_recs.is_empty() {
             starved_entity_candidates.push((idf, ent_recs));
@@ -824,6 +857,7 @@ fn score_stage1a_lexical(
         matched_idf,
         rare_code_idf,
         rare_label_postings,
+        answer_label_postings,
         starved_entity_postings,
         clause_idf_cov,
         clause_top_bonus,
@@ -1228,6 +1262,39 @@ fn fuse_stage1c_rrf(
                     if cur < top_fused * 0.62 {
                         let target = top_fused * 0.78;
                         fused.insert(rec_id, cur + 0.85 * (target - cur));
+                    }
+                }
+            }
+        }
+    }
+
+    // Zero-spike few-shot answer-label coverage: on short-label classification queries over
+    // labeled dialogue demonstrations, ensure each queried candidate label gets up to 2 highest-
+    // scoring demonstrations where that label was the chosen `Assistant:` answer (strictly below
+    // `0.86 * top_fused`, zero spike).
+    if !lex.answer_label_postings.is_empty() {
+        let top_fused = fused.values().copied().fold(0.0_f32, f32::max);
+        if top_fused > 0.0 {
+            let target = top_fused * 0.86;
+            let mut picked_ans: HashSet<u64> = HashSet::new();
+            for postings in &lex.answer_label_postings {
+                let mut scored: Vec<(u64, f32)> = postings
+                    .iter()
+                    .copied()
+                    .map(|id| (id, fused.get(&id).copied().unwrap_or(0.0)))
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let mut added = 0usize;
+                for &(rec_id, _) in &scored {
+                    if picked_ans.insert(rec_id) {
+                        let entry = fused.entry(rec_id).or_insert(0.0);
+                        if *entry < target {
+                            *entry = target;
+                        }
+                        added += 1;
+                        if added >= 2 {
+                            break;
+                        }
                     }
                 }
             }
