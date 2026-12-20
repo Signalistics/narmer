@@ -36,7 +36,7 @@ Built-in helper constructors: `NarmerConfig::gemma4_e2b()` and `NarmerConfig::qw
 
 ## Fixed Frame Budgets
 
-Total physical frame slots equal `anchor_cap + frame_span + 1` (validated to be `>= anchor_cap + window_cap + bridge_cap + recalled_cap + 2`).
+Total physical frame slots equal `anchor_cap + frame_span + 1`. `NarmerConfig::validate()` enforces `frame_span >= active_gist_cap + active_recalled_cap + bridge_cap + window_cap + 1` (checked arithmetic, with inactive tier caps excluded in `StreamingAndOrbital`, `FieldOnly`, and `StreamingBaseline`). Host integrators allocating their own KV cache buffer should call `cfg.validate_host_frame_ctx(frame_ctx)` (C ABI: `nm_config_validate_frame_ctx` / `nm_config_min_frame_slots`) before allocation so `frame_ctx >= cfg.min_frame_slots()` is guaranteed upfront.
 
 | Field | Default | Production `10K` Recipe | Description |
 | --- | ---: | ---: | --- |

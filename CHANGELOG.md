@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.6.2] - 2026-12-20
+
+### Added
+- `narmer-core`, `narmer-ffi`, `include/narmer.h`: Added `NarmerConfig::min_frame_span()`, `NarmerConfig::min_frame_slots()`, `NarmerConfig::validate_host_frame_ctx(frame_ctx)`, and `ConfigError::HostFrameTooSmall` (plus C99 FFI `nm_config_min_frame_slots` and `nm_config_validate_frame_ctx`) so host engines can verify their allocated KV buffer capacity against `anchor_cap` plus all active sub-caps before allocating buffers.
+- `narmer-core` (`orbital/recall.rs`): Added ultra-rare natural-language stem concept protection under opaque-code score spikes (`df/N <= 0.04`, `idf >= 3.2`) and extended zero-spike starved-entity coverage lift to mid-sentence TitleCase proper nouns and 3+ char ALL-CAPS acronyms in the primary query stem.
+
+### Changed
+- `narmer-gpu` (`kernels/narmer_common.h`): Moved the zero-copy 4-bit orthogonal Walsh sign-hash in `nm_ingest_kv_cache_batched` from pre-RoPE Keys (`k_pre`) onto Value vectors (`v`), protecting Value-divergent wells even when their Key cosine (`sim_mat`) is high — fewer instructions, zero extra VRAM or global memory loads, and slightly faster rehydration.
+
+### Fixed
+- `narmer-core` (`config.rs`): Fixed `NarmerConfig::validate()` to include active `gist_cap` (when `mode.uses_gist_field()`) and active `recalled_cap` (when `mode.uses_orbital()`) in the minimum `frame_span` budget check (`active_gist + active_recalled + bridge + window + 1`, checked arithmetic), preventing configurations whose sub-cap sum exceeds `frame_span` from passing validation silently.
+- `narmer-core` (`orbital/recall.rs`): Prevented overlapping/breadcrumbed chunk `true_pos` overshoot (`max_stored_pos > true_len`) from blacking out exact opaque-code matches in the final ~20% of long documents during Stage-1A lexical recall while preserving genuine live-window exclusion.
+
+### Benchmarks (`v0.6.2` Stratified `dev96` 4-Band Qualification)
+- **Stratified 96-item 4-band LongBench v2 (`dev96`, unmodified base `Qwen4-35B-A3B-exlr8-k4`, `<=64K` through `256K–512K`, `0` skipped, local Autarch 2× AMD R9700):** **`62.5%` (`60/96`)** — up **`+3.13 pp` (`+3` items)** over `v0.6.1` (`59.4%`, `57/96`) and **`+9.38 pp` (`+9` items, `+17.6%` relative)** over `v0.6.0` (`53.1%`, `51/96`), with **`128K–256K` at `75.0%` (`15/20`)**, **`256K–512K` at `75.0%` (`9/12`, `+16.7 pp` vs `v0.6.1`)**, and **`Structured Data` at `80.0%` (`8/10`)**.
+- **Latency & Parity:** CPU recall **`1.103 ms`**, avg KV rehydration **`997.7 ms`**, decode **`75.4 tok/s`** (R9700), VRAM **`20.19 GiB`**, **`72/72` workspace tests + `9/9` ROCm `gfx1201` GPU parity tests PASS**, `clippy -D warnings` clean, C99 `-Wall -Wextra -Werror` header check clean.
+
 ## [0.6.1] - 2026-12-20
 
 ### Added

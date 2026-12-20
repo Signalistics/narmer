@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="390" viewBox="0 0 960 390" role="img">
+  <defs>
+    <style>
+      .t-sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+      .t-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="389" rx="12" fill="#0d1117" stroke="#30363d" />
+  <text x="28" y="34" class="t-sans" fill="#f0f6fc" font-size="16" font-weight="700">Narmer v0.6.0 → v0.6.2 — LongBench v2 (dev96, ≤512K)</text>
+  <text x="28" y="53" class="t-sans" fill="#8b949e" font-size="12">Unmodified base Qwen4-35B-A3B-exlr8-k4 · Fixed 10K KV frame (20.2 GiB VRAM) · 0 skipped items</text>
+  <rect x="640" y="24" width="10" height="10" rx="2" fill="#818cf8" />
+  <text x="655" y="33" class="t-sans" fill="#8b949e" font-size="11.5">v0.6.0 Base</text>
+  <rect x="742" y="24" width="10" height="10" rx="2" fill="#38bdf8" />
+  <text x="757" y="33" class="t-sans" fill="#8b949e" font-size="11.5">Tier-2 Recall</text>
+  <rect x="852" y="24" width="10" height="10" rx="2" fill="#34d399" />
+  <text x="867" y="33" class="t-sans" fill="#8b949e" font-size="11.5">Tier-1 GPU</text>
+  <rect x="24" y="70" width="560" height="296" rx="8" fill="#161b22" stroke="#30363d" />
+  <text x="40" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">Kept Accuracy Milestones (53.1% → 62.5%, +9.4 pp)</text>
+  <line x1="72" y1="294.0" x2="566" y2="294.0" stroke="#21262d" stroke-dasharray="0" />
+  <text x="64" y="298.0" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10.5">50%</text>
+  <line x1="72" y1="239.0" x2="566" y2="239.0" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="64" y="243.0" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10.5">55%</text>
+  <line x1="72" y1="184.0" x2="566" y2="184.0" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="64" y="188.0" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10.5">60%</text>
+  <line x1="72" y1="129.0" x2="566" y2="129.0" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="64" y="133.0" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10.5">65%</text>
+  <line x1="72" y1="259.6" x2="566" y2="259.6" stroke="#818cf8" stroke-width="1.2" stroke-dasharray="5 4" opacity="0.65" />
+  <rect x="83.9" y="259.6" width="38" height="56.4" rx="4" fill="#818cf8" />
+  <text x="102.9" y="244.6" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">53.1%</text>
+  <text x="102.9" y="255.6" text-anchor="middle" class="t-mono" fill="#8b949e" font-size="9.5">51/96</text>
+  <text x="102.9" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">v0.6.0</text>
+  <text x="102.9" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9.5">Base</text>
+  <rect x="145.6" y="248.1" width="38" height="67.9" rx="4" fill="#38bdf8" />
+  <text x="164.6" y="233.1" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">54.2%</text>
+  <text x="164.6" y="244.1" text-anchor="middle" class="t-mono" fill="#38bdf8" font-size="9.5">52/96</text>
+  <text x="164.6" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">#73</text>
+  <text x="164.6" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9.5">Clauses</text>
+  <rect x="207.4" y="236.7" width="38" height="79.3" rx="4" fill="#38bdf8" />
+  <text x="226.4" y="221.7" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">55.2%</text>
+  <text x="226.4" y="232.7" text-anchor="middle" class="t-mono" fill="#38bdf8" font-size="9.5">53/96</text>
+  <text x="226.4" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">#78</text>
+  <text x="226.4" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9.5">Tables</text>
+  <rect x="269.1" y="213.8" width="38" height="102.2" rx="4" fill="#38bdf8" />
+  <text x="288.1" y="198.8" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">57.3%</text>
+  <text x="288.1" y="209.8" text-anchor="middle" class="t-mono" fill="#38bdf8" font-size="9.5">55/96</text>
+  <text x="288.1" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">#79</text>
+  <text x="288.1" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9.5">Dialog</text>
+  <rect x="330.9" y="190.8" width="38" height="125.2" rx="4" fill="#34d399" />
+  <text x="349.9" y="175.8" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">59.4%</text>
+  <text x="349.9" y="186.8" text-anchor="middle" class="t-mono" fill="#34d399" font-size="9.5">57/96</text>
+  <text x="349.9" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">v0.6.1</text>
+  <text x="349.9" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9.5">K-Walsh</text>
+  <rect x="392.6" y="179.4" width="38" height="136.6" rx="4" fill="#38bdf8" />
+  <text x="411.6" y="164.4" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">60.4%</text>
+  <text x="411.6" y="175.4" text-anchor="middle" class="t-mono" fill="#38bdf8" font-size="9.5">58/96</text>
+  <text x="411.6" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">#86</text>
+  <text x="411.6" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9.5">Stem/Ent</text>
+  <rect x="454.4" y="167.9" width="38" height="148.1" rx="4" fill="#34d399" />
+  <text x="473.4" y="152.9" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">61.5%</text>
+  <text x="473.4" y="163.9" text-anchor="middle" class="t-mono" fill="#34d399" font-size="9.5">59/96</text>
+  <text x="473.4" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">#89</text>
+  <text x="473.4" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9.5">V-Walsh</text>
+  <rect x="516.1" y="156.5" width="38" height="159.5" rx="4" fill="#38bdf8" />
+  <text x="535.1" y="141.5" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">62.5%</text>
+  <text x="535.1" y="152.5" text-anchor="middle" class="t-mono" fill="#38bdf8" font-size="9.5">60/96</text>
+  <text x="535.1" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">v0.6.2</text>
+  <text x="535.1" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9.5">Tail Fix</text>
+  <rect x="600" y="70" width="336" height="296" rx="8" fill="#161b22" stroke="#30363d" />
+  <text x="616" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">By Context Band: v0.6.0 vs v0.6.2</text>
+  <text x="616" y="122" class="t-sans" fill="#f0f6fc" font-size="12" font-weight="650">≤64K</text>
+  <text x="698" y="122" class="t-sans" fill="#8b949e" font-size="10.5">(32 items)</text>
+  <text x="920" y="122" text-anchor="end" class="t-mono" fill="#34d399" font-size="11" font-weight="700">+3.1 pp</text>
+  <rect x="616" y="130" width="224" height="10" rx="3" fill="#21262d" />
+  <rect x="616" y="130" width="118.9" height="10" rx="3" fill="#6e7681" />
+  <text x="848" y="139" class="t-mono" fill="#8b949e" font-size="10">v0.6.0 53.1%</text>
+  <rect x="616" y="145" width="224" height="11" rx="3" fill="#21262d" />
+  <rect x="616" y="145" width="126.1" height="11" rx="3" fill="#38bdf8" />
+  <text x="848" y="154.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.6.2 56.3%</text>
+  <text x="616" y="182" class="t-sans" fill="#f0f6fc" font-size="12" font-weight="650">64K–128K</text>
+  <text x="698" y="182" class="t-sans" fill="#8b949e" font-size="10.5">(32 items)</text>
+  <text x="920" y="182" text-anchor="end" class="t-mono" fill="#34d399" font-size="11" font-weight="700">+12.5 pp</text>
+  <rect x="616" y="190" width="224" height="10" rx="3" fill="#21262d" />
+  <rect x="616" y="190" width="98.1" height="10" rx="3" fill="#6e7681" />
+  <text x="848" y="199" class="t-mono" fill="#8b949e" font-size="10">v0.6.0 43.8%</text>
+  <rect x="616" y="205" width="224" height="11" rx="3" fill="#21262d" />
+  <rect x="616" y="205" width="126.1" height="11" rx="3" fill="#38bdf8" />
+  <text x="848" y="214.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.6.2 56.3%</text>
+  <text x="616" y="242" class="t-sans" fill="#f0f6fc" font-size="12" font-weight="650">128K–256K</text>
+  <text x="698" y="242" class="t-sans" fill="#8b949e" font-size="10.5">(20 items)</text>
+  <text x="920" y="242" text-anchor="end" class="t-mono" fill="#34d399" font-size="11" font-weight="700">+10.0 pp</text>
+  <rect x="616" y="250" width="224" height="10" rx="3" fill="#21262d" />
+  <rect x="616" y="250" width="145.6" height="10" rx="3" fill="#6e7681" />
+  <text x="848" y="259" class="t-mono" fill="#8b949e" font-size="10">v0.6.0 65.0%</text>
+  <rect x="616" y="265" width="224" height="11" rx="3" fill="#21262d" />
+  <rect x="616" y="265" width="168.0" height="11" rx="3" fill="#38bdf8" />
+  <text x="848" y="274.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.6.2 75.0%</text>
+  <text x="616" y="302" class="t-sans" fill="#f0f6fc" font-size="12" font-weight="650">256K–512K</text>
+  <text x="698" y="302" class="t-sans" fill="#8b949e" font-size="10.5">(12 items)</text>
+  <text x="920" y="302" text-anchor="end" class="t-mono" fill="#34d399" font-size="11" font-weight="700">+16.7 pp</text>
+  <rect x="616" y="310" width="224" height="10" rx="3" fill="#21262d" />
+  <rect x="616" y="310" width="130.6" height="10" rx="3" fill="#6e7681" />
+  <text x="848" y="319" class="t-mono" fill="#8b949e" font-size="10">v0.6.0 58.3%</text>
+  <rect x="616" y="325" width="224" height="11" rx="3" fill="#21262d" />
+  <rect x="616" y="325" width="168.0" height="11" rx="3" fill="#38bdf8" />
+  <text x="848" y="334.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.6.2 75.0%</text>
+</svg>

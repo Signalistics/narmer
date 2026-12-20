@@ -1,6 +1,6 @@
 # Narmer Benchmarks
 
-Comprehensive benchmark ledger across `narmer` releases (`v0.1.0` through `v0.6.0`), covering full `503/503` LongBench v2 evaluation, head-to-head Full-KV parent parity, implicit long-context reasoning (`NoLiMa`), multi-GPU hardware verification (AMD ROCm/HIP and NVIDIA CUDA Blackwell), speculative multi-slot scaling, and core/GPU kernel microbenchmarks.
+Comprehensive benchmark ledger across `narmer` releases (`v0.1.0` through `v0.6.2`), covering stratified 4-band LongBench v2 (`dev96`, `v0.6.0 → v0.6.2`), full `503/503` LongBench v2 evaluation, head-to-head Full-KV parent parity, implicit long-context reasoning (`NoLiMa`), multi-GPU hardware verification (AMD ROCm/HIP and NVIDIA CUDA Blackwell), speculative multi-slot scaling, and core/GPU kernel microbenchmarks.
 
 ---
 
@@ -21,7 +21,7 @@ Unless noted otherwise, real-world long-context benchmarks use:
 
 ---
 
-## Release Progression (`v0.1.0` → `v0.6.0`)
+## Release Progression (`v0.1.0` → `v0.6.2`)
 
 | Version | Date | Key Milestones | Measured Highlights |
 | --- | --- | --- | --- |
@@ -33,6 +33,24 @@ Unless noted otherwise, real-world long-context benchmarks use:
 | **`v0.5.0`** | 2026-12-16 | `StreamingAndOrbital` mode, budget-gated MMR stopping, `sharpness_mass_ratio = 1e6` fix | NoLiMa 64K `FieldAndOrbital` jumped **`66.2% → 89.7%`** (`+23.5 pp`); Tier-1 gist became **`+10.4 pp`** (`64K–128K`) and **`+12.5 pp`** (`128K–256K`) over zero-gist |
 | **`v0.5.1`** | 2026-12-17 | System/`<tools>` overflow store (`RecordRole::{System, ToolSchema}`), cold Turn-1 recall | Tool-schema overflow recall **`1/6 → 6/6` (`100%`)**; Full `503/503` LongBench v2 **`52.7%` raw (`265/503`) / `54.7%` profiler-patched (`275/503`)**, `0` skipped up to `4.52M` |
 | **`v0.6.0`** | 2026-12-19 | Structure-aware chunking/profiling (CSV/JSON/JSONL/Markdown/chat/multi-file code), CJK/Unicode/PDF normalization, starved-entity & opaque-code recall lifts, XML/Gemini/MCP tool schemas, core/FFI safety hardening, `sm_120` Blackwell parity | Full `503/503` LongBench v2 **`56.5%` (`284/503`, `+3.8 pp` raw / `+1.8 pp` patched, zero domain regressions)**; `64K–128K` matched slice **`60.4%` (`29/48`, `+6.2 pp` over Full-KV)**; `256K–512K` **`58.3%` (`+10.4 pp`)**; `NoLiMa 64K` **`61.8%` (`2.33×` Full-KV)**; `9/9` CUDA `sm_120` parity + `139 tok/s` on RTX PRO 6000 |
+| **`v0.6.1`** | 2026-12-20 | Zero-copy 4-bit K-Walsh topic hash in GPU ingest, `1.93×` faster zero-alloc CPU recall, dialogue answer-label resolution, trailing 2-letter table codes, inline `(1)/(2)/(3)` clause splitting | Stratified 4-band `dev96` (`<=512K`, unmodified base `Qwen4-35B-A3B`) **`59.4%` (`57/96`, `+6.25 pp` vs `v0.6.0`)**; CPU recall **`1.073 ms`** (`1.93×` faster); zero regressions across all 4 bands and 6 domains |
+| **`v0.6.2`** | 2026-12-20 | Zero-copy 4-bit **Value-vector (`v`)** orthogonal Walsh hash in GPU ingest, rare stem concept & proper-noun lift, exact opaque-code `window_floor` overshoot fix, `NarmerConfig::validate()` active `gist_cap` + host `frame_ctx` guard | Stratified 4-band `dev96` **`62.5%` (`60/96`, `+9.38 pp` vs `v0.6.0`, `+3.13 pp` vs `v0.6.1`)**; `128K–256K` **`75.0%`**, `256K–512K` **`75.0%`** (`+16.7 pp`), `Structured Data` **`80.0%`**; `72/72` workspace tests + `9/9` ROCm parity |
+
+---
+
+## Stratified 4-Band LongBench v2 Progression (`v0.6.0` → `v0.6.2`)
+
+Evaluated across a fixed 96-item stratified 4-band slice (`dev96`: `32 <=64K`, `32 64K–128K`, `20 128K–256K`, `12 256K–512K`, 20 sub-domains, `0` skipped) on unmodified base `Qwen4-35B-A3B-exlr8-k4` (`10K` fixed KV frame, `20.19 GiB` VRAM, `1.103 ms` CPU recall, `997.7 ms` avg rehydration):
+
+![Narmer v0.6.0 to v0.6.2 stratified LongBench v2 dev96 progression](../assets/bench-dev96-progression.svg)
+
+| Band | Items | `v0.6.0` | `v0.6.1` | **`v0.6.2`** | Delta (`v0.6.2` vs `v0.6.0`) |
+| --- | ---: | :---: | :---: | :---: | :---: |
+| **`<= 64K`** | 32 | `53.1%` (`17/32`) | `56.3%` (`18/32`) | **`56.3%` (`18/32`)** | `+3.1 pp` |
+| **`64K–128K`** | 32 | `43.8%` (`14/32`) | `53.1%` (`17/32`) | **`56.3%` (`18/32`)** | **`+12.5 pp`** |
+| **`128K–256K`** | 20 | `65.0%` (`13/20`) | `75.0%` (`15/20`) | **`75.0%` (`15/20`)** | **`+10.0 pp`** |
+| **`256K–512K`** | 12 | `58.3%` (`7/12`) | `58.3%` (`7/12`) | **`75.0%` (`9/12`)** | **`+16.7 pp`** |
+| **Total (`dev96`)** | **96** | **`53.1%` (`51/96`)** | **`59.4%` (`57/96`)** | **`62.5%` (`60/96`)** | **`+9.4 pp` (`+17.6%` rel)** |
 
 ---
 
@@ -64,6 +82,8 @@ Evaluated across **all 503 LongBench v2 items** (`135.05M` total context tokens,
 
 ### By Domain (All 503 Items — Zero Regressions Across All 6 Domains)
 
+![LongBench v2 accuracy by domain across full 503 and stratified dev96](../assets/bench-longbench-domains.svg)
+
 | Domain | Items | `v0.5.1` Raw | `v0.5.1` + Profiler | **`v0.6.0`** | Delta vs Raw `v0.5.1` |
 | --- | ---: | :---: | :---: | :---: | :---: |
 | **Code Repository Understanding** | 50 | `68.0%` (`34`) | `68.0%` (`34`) | **`70.0%` (`35/50`)** | `+2.0 pp` (`+1`) |
@@ -85,6 +105,8 @@ Evaluated across **all 503 LongBench v2 items** (`135.05M` total context tokens,
 ## Head-to-Head vs. Unmodified Full-KV Parent
 
 Exact matched-item comparisons against uncompressed Full-KV `Swift-Qwen4-35B-A3B` measured on NVIDIA RTX PRO 6000 Blackwell (`96 GiB`):
+
+![Head-to-head comparison of narmer fixed KV vs unmodified Full-KV parent](../assets/bench-fullkv-comparison.svg)
 
 | Matched Slice / Benchmark | Unmodified Full-KV Parent | `narmer v0.5.1` | **`narmer v0.6.0`** | `v0.6.0` vs Full-KV | VRAM (`narmer` vs Full-KV) |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -183,7 +205,7 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 ## Reproducing Local Benchmarks & Parity Tests
 
 ```bash
-# Workspace unit, integration, and C99 FFI smoke tests (65 tests, zero external deps)
+# Workspace unit, integration, and C99 FFI smoke tests (72 tests, zero external deps)
 cargo test --workspace --release
 
 # Synthetic long-context CPU throughput benchmark

@@ -4,25 +4,25 @@ version = 4
 
 [[package]]
 name = "narmer-cli"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "narmer-core",
 ]
 
 [[package]]
 name = "narmer-core"
-version = "0.6.1"
+version = "0.6.2"
 
 [[package]]
 name = "narmer-ffi"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "narmer-core",
 ]
 
 [[package]]
 name = "narmer-gpu"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "narmer-core",
 ]
