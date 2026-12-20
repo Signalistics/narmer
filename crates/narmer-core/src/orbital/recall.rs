@@ -2275,12 +2275,19 @@ pub fn pack_reranked_jobs(
                 break;
             }
             // On large recall budgets, stop adding low-marginal-utility tail distractors once
-            // at least 6 passages and 1,536 tokens are packed; short budgets (e.g. NoLiMa) are untouched.
+            // at least 6 passages and 1,536 tokens are packed; use a slightly gentler floor for
+            // slots 7-8 so rank-1 spikes don't starve high-relevance hits while keeping strict
+            // tail pruning from slot 9 onward.
+            let eff_min_gain = if selected.len() < 8 {
+                cfg.recall_mmr_min_gain.min(0.38)
+            } else {
+                cfg.recall_mmr_min_gain
+            };
             if cfg.recall_mmr_min_gain > 0.0
                 && cfg.recalled_cap >= 2048
                 && selected.len() >= 6
                 && est_tokens >= 1536
-                && best_mmr < cfg.recall_mmr_min_gain
+                && best_mmr < eff_min_gain
             {
                 break;
             }
