@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.0-blue.svg" alt="Version 0.6.0" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.1-blue.svg" alt="Version 0.6.1" /></a>
 </p>
 
 ---
@@ -54,7 +54,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete version-by-version
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full `v0.1.0` → `v0.6.0` release progression, `503/503` LongBench v2 tables, Full-KV parity, `NoLiMa`, multi-GPU & kernel microbenchmarks |
 | [docs/INTEGRATION.md](docs/INTEGRATION.md) | Four-hook engine integration contract for Rust, C, C++, and Zig (`AnyZeroCopyField`, `include/narmer.h`, 1-line `attn_bias` hook) |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Complete `NarmerConfig` reference, `OperatingMode` guide, and starting recipes by GPU and workload |
-| [CHANGELOG.md](CHANGELOG.md) | Full release history (`v0.1.0` → `v0.6.0`) with behavioral changes and measured benchmark deltas |
+| [CHANGELOG.md](CHANGELOG.md) | Full release history (`v0.1.0` → `v0.6.1`) with behavioral changes and measured benchmark deltas |
 
 ## Quickstart
 

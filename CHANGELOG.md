@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.6.1] - 2026-12-20
+
+### Added
+- `narmer-gpu` (`kernels/narmer_common.h`): Added a zero-copy 4-bit orthogonal Walsh sign-hash over pre-RoPE keys inside `nm_ingest_kv_cache_batched`, populating `topic_wells` with 16 content-derived topic buckets at zero extra VRAM, zero extra global memory reads, and zero extra kernel launches, activating the existing `lambda_topic = 0.60` cross-topic merge barrier in `nm_merge_loop_fused` across both ROCm/HIP (`gfx11`/`gfx12`) and CUDA (`sm_80`–`sm_121`).
+- `narmer-core` (`orbital/document.rs`): Added zero-extra-pass trailing 2-letter uppercase code frequency profiling (e.g. ISO-3166 country/region or currency/status codes) for high-cardinality string columns in `profile_structured_document`.
+- `narmer-core` (`orbital/document.rs`, `orbital/recall.rs`): Added single-letter multiple-choice answer label resolution (`Assistant: A` → `Assistant: A (<label>)`) during dialogue array chunking plus zero-spike few-shot answer-label exemplar coverage (up to 2 highest-scoring chosen-answer demonstrations per queried candidate label).
+- `narmer-core` (`orbital/recall.rs`): Added inline parenthesized enumeration splitting (`(1) ... (2) ... (3) ...`) and a zero-spike grounded starved-clause lift (`cl_conf >= 0.72`).
+- `README.md`: Added the `Why Narmer?` section with a public-domain Wikimedia Commons photograph of both sides of the Narmer Palette (`assets/narmer-palette.jpg`).
+
+### Performance
+- `narmer-core` (`orbital/gate.rs`, `orbital/recall.rs`, `orbital/store.rs`): Cut CPU Tier-2 orbital recall latency by **`1.93×`** (`2.068 ms → 1.073 ms` avg across 96 LongBench v2 contexts, bit-exact `0/96` recall diffs) via a zero-allocation ASCII byte scanner (`for_each_content_word`), length-gated `is_stopword` match, flat `rec_id`-indexed `Vec<LexAcc>` accumulators replacing 3 SipHash `HashMap`s in Stage 1A BM25, a zero-allocation streaming bigram matcher in Stage 4, and L1-tile-resident multi-query SIMD dot products (`score_slab_batch_parallel`) in Stage 1B.
+
+### Benchmarks (`v0.6.1` Stratified `dev96` 4-Band Qualification)
+- **Stratified 96-item 4-band LongBench v2 (`dev96`, unmodified base `Qwen4-35B-A3B-exlr8-k4`, `<=64K` through `256K–512K`, `0` skipped, Autarch 2× R9700 + NVIDIA RTX PRO 6000 Blackwell):** **`59.4%` (`57/96`)** — up **`+6.25 pp` (`+6` items, `+11.8%` relative)** over `v0.6.0` (`53.1%`, `51/96`) with **zero regressions across all 4 length bands and all 6 domains** (`<=64K` `56.2%` `+3.1 pp`, `64K–128K` `53.1%` `+9.4 pp`, `128K–256K` `75.0%` `+10.0 pp`, `256K–512K` `58.3%`; `Long In-context Learning` doubled `33.3% → 66.7%`, `Structured Data` `40.0% → 50.0%`, `Multi-Document QA` `50.0% → 53.6%`).
+- **Latency & Parity:** CPU recall **`1.073 ms`** (`1.93×` faster than `v0.6.0`'s `2.068 ms`), avg KV rehydration **`824.8 ms`** (`-13.6%` vs `955.0 ms`), decode **`100.7 tok/s`**, VRAM unchanged (`20.45 GiB` R9700 / `18.44 GiB` Blackwell), **`9/9` ROCm `gfx1201`** and **`9/9` CUDA `sm_120`** GPU parity tests green.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added

@@ -3940,4 +3940,19 @@ mod tests {
             "starved-entity lift must never spike above primary rank-1 hit"
         );
     }
+
+    #[test]
+    fn inline_enumerated_clause_splitter_and_assistant_label_matcher() {
+        let line = "Verify: (1) Alpha paper reports 25bps effect (2) Beta paper studies housing (3) Gamma paper tests spreads";
+        let segs = split_inline_enumerated_clauses(line).expect("should split 3 inline clauses");
+        assert_eq!(segs.len(), 3);
+        assert!(segs[0].starts_with("(1) Alpha"));
+        assert!(segs[1].starts_with("(2) Beta"));
+        assert!(segs[2].starts_with("(3) Gamma"));
+        assert!(split_inline_enumerated_clauses("Only (1) one and (2) two items").is_none());
+
+        let dlg = "[Dialogue #4]\nOptions: (A) aan\n(B) abb\nAssistant: B (abb)";
+        assert!(has_assistant_answer_label(dlg, "abb"));
+        assert!(!has_assistant_answer_label(dlg, "aan"));
+    }
 }

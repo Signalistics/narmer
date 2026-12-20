@@ -2977,4 +2977,41 @@ mod tests {
         assert_eq!(unescape_json_str(r"\u中a\é"), "\\u中aé");
         assert!(profile_structured_document("ab中\n1,2,3\n").is_none());
     }
+
+    #[test]
+    fn high_cardinality_column_emits_trailing_two_letter_code_frequencies() {
+        let mut csv = String::from("Registry,Org,Address\n");
+        let codes = [("US", 24), ("DE", 12), ("IT", 8), ("JP", 6)];
+        let mut idx = 0usize;
+        for (code, count) in codes {
+            for _ in 0..count {
+                idx += 1;
+                csv.push_str(&format!(
+                    "MA-S,Company {idx},\"{idx} Main Street City {code} {idx:05}\"\n"
+                ));
+            }
+        }
+        let prof = profile_structured_document(&csv).expect("address CSV should profile");
+        assert!(
+            prof.contains("top codes: US=24, DE=12, IT=8, JP=6"),
+            "expected trailing 2-letter code summary, got:\n{prof}"
+        );
+    }
+
+    #[test]
+    fn dialogue_chunker_resolves_single_letter_choice_labels() {
+        let mut items = Vec::new();
+        for i in 0..5 {
+            items.push(format!(
+                "[{{\"role\":\"user\",\"content\":\"Document: sample {i}\\nOptions: (A) alpha\\n(B) beta\\n(C) gamma\"}},{{\"role\":\"assistant\",\"content\":\"B\"}}]"
+            ));
+        }
+        let json = format!("[{}]", items.join(","));
+        let chunks = chunk_document_with_breadcrumbs(&json, 1200, 120);
+        assert!(!chunks.is_empty());
+        assert!(
+            chunks.iter().any(|c| c.contains("Assistant: B (beta)")),
+            "expected resolved choice label on Assistant line: {chunks:?}"
+        );
+    }
 }
