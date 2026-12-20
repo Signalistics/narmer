@@ -1,6 +1,6 @@
 # Narmer Benchmarks
 
-Comprehensive benchmark ledger across `narmer` releases (`v0.1.0` through `v0.6.2`), covering stratified 4-band LongBench v2 (`dev96`, `v0.6.0 → v0.6.2`), full `503/503` LongBench v2 evaluation, head-to-head Full-KV parent parity, implicit long-context reasoning (`NoLiMa`), multi-GPU hardware verification (AMD ROCm/HIP and NVIDIA CUDA Blackwell), speculative multi-slot scaling, and core/GPU kernel microbenchmarks.
+Comprehensive benchmark ledger across `narmer` releases (`v0.1.0` through `v0.6.3`), covering stratified 4-band LongBench v2 (`dev96`, `v0.6.0 → v0.6.3`), cross-model MoE + dense verification (`Qwen4-35B-A3B` and `Qwen3.8-27B`), full `503/503` LongBench v2 evaluation, head-to-head Full-KV parent parity, implicit long-context reasoning (`NoLiMa`), multi-GPU hardware verification (AMD ROCm/HIP and NVIDIA CUDA Blackwell), speculative multi-slot scaling, and core/GPU kernel microbenchmarks.
 
 ---
 
@@ -8,7 +8,7 @@ Comprehensive benchmark ledger across `narmer` releases (`v0.1.0` through `v0.6.
 
 Unless noted otherwise, real-world long-context benchmarks use:
 - **Primary model:** Unmodified `Swift-Qwen4-35B-A3B` (`EXLR8 K4`, `10` global GQA layers × `2` KV heads × `256` head dim + `30` Gated DeltaNet recurrent layers, `BF16` KV cache, QSA dense-frame override, greedy decoding, `--thinking`, `--max-new-tokens 2048`).
-- **Secondary base-model verification (`v0.6.0`):** Unmodified base `Qwen4-35B-A3B-exlr8-k4` (`kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4`, `--manifest k4`, `BF16` PLE) on NVIDIA RTX PRO 6000 Blackwell (`sm_120`).
+- **Cross-model verification (`v0.6.0`–`v0.6.3`):** Unmodified base `Qwen4-35B-A3B-exlr8-k4` (`kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4`, `--manifest k4`, `BF16` PLE) on AMD R9700 & NVIDIA RTX PRO 6000 Blackwell (`sm_120`), plus unmodified dense `Qwen3.8-27B` (`qwen3.8-27b-exlr8-bit235`, `16` global causal layers × `4` KV heads × `256` head dim + `192` recurrent ops, `BF16` KV) on AMD R9700.
 - **Fixed `narmer` frame:** `frame_ctx = 10,240`, `gist_cap = 512`, `recalled_cap = 3,584`, `bridge_cap = 96`, `window_cap = 512` (`~31.2 MiB` global KV per slot, fixed from `8K` to `4.52M` tokens).
 - **Tier-2 hybrid retrieval:** `Qwen/Qwen3-Embedding-0.6B` (1024-d L2-normalized) + `narmer-core` Okapi BM25 + entity/supersession graph + document-centered incremental MMR (`recall_max_records = 14`, `1,200`-char chunks / `240`-char overlap).
 - **Modes:** `StreamingAndOrbital` on `<= 64K`; `FieldAndOrbital` (Tier-1 zero-copy GPU gist + Tier-2 orbital recall) on all `> 64K` bands through `4.52M` tokens.
@@ -21,7 +21,7 @@ Unless noted otherwise, real-world long-context benchmarks use:
 
 ---
 
-## Release Progression (`v0.1.0` → `v0.6.2`)
+## Release Progression (`v0.1.0` → `v0.6.3`)
 
 | Version | Date | Key Milestones | Measured Highlights |
 | --- | --- | --- | --- |
@@ -35,22 +35,47 @@ Unless noted otherwise, real-world long-context benchmarks use:
 | **`v0.6.0`** | 2026-12-19 | Structure-aware chunking/profiling (CSV/JSON/JSONL/Markdown/chat/multi-file code), CJK/Unicode/PDF normalization, starved-entity & opaque-code recall lifts, XML/Gemini/MCP tool schemas, core/FFI safety hardening, `sm_120` Blackwell parity | Full `503/503` LongBench v2 **`56.5%` (`284/503`, `+3.8 pp` raw / `+1.8 pp` patched, zero domain regressions)**; `64K–128K` matched slice **`60.4%` (`29/48`, `+6.2 pp` over Full-KV)**; `256K–512K` **`58.3%` (`+10.4 pp`)**; `NoLiMa 64K` **`61.8%` (`2.33×` Full-KV)**; `9/9` CUDA `sm_120` parity + `139 tok/s` on RTX PRO 6000 |
 | **`v0.6.1`** | 2026-12-20 | Zero-copy 4-bit K-Walsh topic hash in GPU ingest, `1.93×` faster zero-alloc CPU recall, dialogue answer-label resolution, trailing 2-letter table codes, inline `(1)/(2)/(3)` clause splitting | Stratified 4-band `dev96` (`<=512K`, unmodified base `Qwen4-35B-A3B`) **`59.4%` (`57/96`, `+6.25 pp` vs `v0.6.0`)**; CPU recall **`1.073 ms`** (`1.93×` faster); zero regressions across all 4 bands and 6 domains |
 | **`v0.6.2`** | 2026-12-20 | Zero-copy 4-bit **Value-vector (`v`)** orthogonal Walsh hash in GPU ingest, rare stem concept & proper-noun lift, exact opaque-code `window_floor` overshoot fix, `NarmerConfig::validate()` active `gist_cap` + host `frame_ctx` guard | Stratified 4-band `dev96` **`62.5%` (`60/96`, `+9.38 pp` vs `v0.6.0`, `+3.13 pp` vs `v0.6.1`)**; `128K–256K` **`75.0%`**, `256K–512K` **`75.0%`** (`+16.7 pp`), `Structured Data` **`80.0%`**; `72/72` workspace tests + `9/9` ROCm parity |
+| **`v0.6.3`** | 2026-12-20 | Gentler `0.38` MMR `min_gain` floor for slots `7–8` before `0.47` slot-9+ pruning, top-10 Rank-1 boundary continuity lift, zero-alloc PDF/HTML Unicode artifact sanitization on packed recalled text | Stratified 4-band `dev96` **`65.6%` (`63/96`, `+12.50 pp` / `+23.5%` rel vs `v0.6.0`)**; `<=64K` **`62.5%` (`+6.3 pp` vs `v0.6.2`)**, `64K–128K` **`59.4%`**, `128K–512K` **`75.0%`**; `NoLiMa 64K` **`61.8%`** (`Qwen4-35B-A3B`) / **`60.3%`** (`Qwen3.8-27B` @ `10.03 GiB`); dense `Qwen3.8-27B` `dev96` **`55.2%`** (`Code 87.5%`, `10.78 GiB`); `74/74` workspace + `9/9` ROCm parity |
 
 ---
 
-## Stratified 4-Band LongBench v2 Progression (`v0.6.0` → `v0.6.2`)
+## Stratified 4-Band LongBench v2 Progression (`v0.6.0` → `v0.6.3`)
 
-Evaluated across a fixed 96-item stratified 4-band slice (`dev96`: `32 <=64K`, `32 64K–128K`, `20 128K–256K`, `12 256K–512K`, 20 sub-domains, `0` skipped) on unmodified base `Qwen4-35B-A3B-exlr8-k4` (`10K` fixed KV frame, `20.19 GiB` VRAM, `1.103 ms` CPU recall, `997.7 ms` avg rehydration):
+Evaluated across a fixed 96-item stratified 4-band slice (`dev96`: `32 <=64K`, `32 64K–128K`, `20 128K–256K`, `12 256K–512K`, 20 sub-domains, `0` skipped) on unmodified base `Qwen4-35B-A3B-exlr8-k4` (`10K` fixed KV frame, `20.45 GiB` VRAM, `1.119 ms` CPU recall, `1,011.6 ms` avg rehydration, `75.3 tok/s`):
 
-![Narmer v0.6.0 to v0.6.2 stratified LongBench v2 dev96 progression](../assets/bench-dev96-progression.svg)
+![Narmer v0.6.0 to v0.6.3 stratified LongBench v2 dev96 progression](../assets/bench-dev96-progression.svg)
 
-| Band | Items | `v0.6.0` | `v0.6.1` | **`v0.6.2`** | Delta (`v0.6.2` vs `v0.6.0`) |
-| --- | ---: | :---: | :---: | :---: | :---: |
-| **`<= 64K`** | 32 | `53.1%` (`17/32`) | `56.3%` (`18/32`) | **`56.3%` (`18/32`)** | `+3.1 pp` |
-| **`64K–128K`** | 32 | `43.8%` (`14/32`) | `53.1%` (`17/32`) | **`56.3%` (`18/32`)** | **`+12.5 pp`** |
-| **`128K–256K`** | 20 | `65.0%` (`13/20`) | `75.0%` (`15/20`) | **`75.0%` (`15/20`)** | **`+10.0 pp`** |
-| **`256K–512K`** | 12 | `58.3%` (`7/12`) | `58.3%` (`7/12`) | **`75.0%` (`9/12`)** | **`+16.7 pp`** |
-| **Total (`dev96`)** | **96** | **`53.1%` (`51/96`)** | **`59.4%` (`57/96`)** | **`62.5%` (`60/96`)** | **`+9.4 pp` (`+17.6%` rel)** |
+| Band | Items | `v0.6.0` | `v0.6.1` | `v0.6.2` | **`v0.6.3`** | Delta (`v0.6.3` vs `v0.6.0`) |
+| --- | ---: | :---: | :---: | :---: | :---: | :---: |
+| **`<= 64K`** | 32 | `53.1%` (`17/32`) | `56.3%` (`18/32`) | `56.3%` (`18/32`) | **`62.5%` (`20/32`)** | **`+9.4 pp`** |
+| **`64K–128K`** | 32 | `43.8%` (`14/32`) | `53.1%` (`17/32`) | `56.3%` (`18/32`) | **`59.4%` (`19/32`)** | **`+15.6 pp`** |
+| **`128K–256K`** | 20 | `65.0%` (`13/20`) | `75.0%` (`15/20`) | `75.0%` (`15/20`) | **`75.0%` (`15/20`)** | **`+10.0 pp`** |
+| **`256K–512K`** | 12 | `58.3%` (`7/12`) | `58.3%` (`7/12`) | `75.0%` (`9/12`) | **`75.0%` (`9/12`)** | **`+16.7 pp`** |
+| **Total (`dev96`)** | **96** | **`53.1%` (`51/96`)** | **`59.4%` (`57/96`)** | **`62.5%` (`60/96`)** | **`65.6%` (`63/96`)** | **`+12.5 pp` (`+23.5%` rel)** |
+
+---
+
+## Cross-Model Verification (`v0.6.3`: MoE `Qwen4-35B-A3B` vs. Dense `Qwen3.8-27B`)
+
+Same `narmer v0.6.3` binary, fixed KV frame (`10,240` on `dev96`, `4,096` on `NoLiMa 64K`), and zero-copy HIP Tier-1 backend on AMD Radeon AI PRO R9700 (`gfx1201`), across two distinct unmodified model architectures — sparse MoE `Qwen4-35B-A3B-exlr8-k4` (`10` global GQA layers × `2` KV heads × `256`d) and dense `Qwen3.8-27B` (`qwen3.8-27b-exlr8-bit235`, 2.35 bpw, `16` global GQA layers × `4` KV heads × `256`d):
+
+![Narmer v0.6.3 cross-model comparison of Qwen4-35B-A3B and dense Qwen3.8-27B](../assets/bench-cross-model-v063.svg)
+
+| Metric / Slice | `Qwen4-35B-A3B-exlr8-k4` (MoE) | **`Qwen3.8-27B` (`exlr8-bit235`, Dense)** |
+| --- | :---: | :---: |
+| **Synthetic 6-task suite** | `6/6` (`100%`) | **`6/6` (`100%`)** (`9.72 GiB`, `195.9 ms` reh) |
+| **`dev96` Total (`<= 512K`, `0` skip)** | **`65.6%` (`63/96`)** | **`55.2%` (`53/96`)** |
+| — `<= 64K` (`32` items, `StreamingAndOrbital`) | **`62.5%` (`20/32`)** | `46.9%` (`15/32`) |
+| — `64K–128K` (`32` items, `FieldAndOrbital`) | **`59.4%` (`19/32`)** | `53.1%` (`17/32`) |
+| — `128K–256K` (`20` items, `FieldAndOrbital`) | **`75.0%` (`15/20`)** | **`70.0%` (`14/20`)** |
+| — `256K–512K` (`12` items, `FieldAndOrbital`) | **`75.0%` (`9/12`)** | `58.3%` (`7/12`) |
+| — `dev96` Domains (`Code` / `Struct` / `Dialog`) | `75.0%` / `80.0%` / `75.0%` | **`87.5%` (`7/8`)** / **`80.0%` (`8/10`)** / **`75.0%` (`3/4`)** |
+| — `dev96` Domains (`Single` / `Multi` / `ICL`) | `67.6%` / `57.1%` / `58.3%` | `50.0%` (`17/34`) / `46.4%` (`13/28`) / `41.7%` (`5/12`) |
+| — `dev96` VRAM / Avg Rehydrate / Decode | `20.45 GiB` · `1,011.6 ms` · `75.3 tok/s` | **`10.78 GiB`** · `2,851.4 ms` · `24.3 tok/s` |
+| **`NoLiMa 64K` (`68` cases, implicit recall)** | **`61.8%` (`42/68`)** (`2.33×` Full-KV) | **`60.3%` (`41/68`)** (`2.28×` Full-KV) |
+| — `NoLiMa 64K` Recall Hit / Accuracy When Recalled | `44/68` (`64.7%`) · **`42/44` (`95.5%`)** | `44/68` (`64.7%`) · **`41/44` (`93.2%`)** |
+| — `NoLiMa 64K` Combined One-Hop (`34` cases) | `82.4%` (`28/34`) | **`88.2%` (`30/34`)** (`hard:onehop 2/2`, `std:onehop 28/32`) |
+| — `NoLiMa 64K` VRAM / Avg Rehydrate / Decode | `20.18 GiB` · `307.9 ms` · `76.6 tok/s` | **`10.03 GiB`** · `1,094.4 ms` · `24.3 tok/s` |
 
 ---
 
@@ -205,7 +230,7 @@ Measured on Qwen4 global-attention geometry (`10` global layers × `2` KV heads 
 ## Reproducing Local Benchmarks & Parity Tests
 
 ```bash
-# Workspace unit, integration, and C99 FFI smoke tests (72 tests, zero external deps)
+# Workspace unit, integration, and C99 FFI smoke tests (74 tests, zero external deps)
 cargo test --workspace --release
 
 # Synthetic long-context CPU throughput benchmark

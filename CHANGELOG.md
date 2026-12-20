@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.3] - 2026-12-20
+
+### Added
+- `narmer-core` (`orbital/recall.rs`): Added top-10 Rank-1 boundary continuity lift in `rerank_stage4` (`ranked[1..10]`, `abs_diff == 1`, same role, non-summary, `rel >= 0.78` lifted to `0.90 * r1_score`), keeping boundary-straddling primary answers intact under topical MMR competition without promoting deep flat-score tail candidates.
+- `narmer-core` (`orbital/recall.rs`): Added zero-allocation fast-path Unicode artifact sanitization on packed recalled statements in `pack_reranked_jobs` (`U+00A0`/`U+202F`/`U+2007` spaces → ASCII `' '`, stripping `U+200B`/`U+FEFF`, removing `U+00AD` soft hyphens and rejoining soft-hyphen wraps), eliminating PDF/HTML BPE token bloat and prompt truncation while borrowing clean strings without allocation.
+
+### Changed
+- `narmer-core` (`orbital/recall.rs`): Relaxed MMR marginal-utility stopping in `pack_reranked_jobs` to a gentler `0.38` `min_gain` floor for slots `7–8` (`selected.len() < 8`) before applying strict `0.47` tail pruning at slot `9+`, recovering secondary supporting evidence on large recall budgets without letting late-tail distractors back in.
+
+### Benchmarks (`v0.6.3` Stratified `dev96` & Cross-Model Qualification)
+- **Unmodified base `Qwen4-35B-A3B-exlr8-k4` (MoE, `10` global GQA layers, AMD R9700 `gfx1201`):**
+  - **Stratified 4-band LongBench v2 (`dev96`, `0` skipped):** **`65.6%` (`63/96`)** — up **`+3.1 pp` (`+3` items)** over `v0.6.2` (`62.5%`, `60/96`) and **`+12.5 pp` (`+12` items, `+23.5%` relative)** over `v0.6.0` (`53.1%`, `51/96`), with **`<= 64K` `62.5%` (`20/32`, `+6.3 pp` vs `v0.6.2`)**, **`64K–128K` `59.4%` (`19/32`, `+3.1 pp`)**, **`128K–256K` `75.0%` (`15/20`)**, **`256K–512K` `75.0%` (`9/12`)**, and zero band/domain regressions (`Structured Data 80.0%`, `Code 75.0%`, `Long Dialogue 75.0%`, `Single-Doc QA 67.6%`, `Long ICL 58.3%`, `Multi-Doc QA 57.1%`; `20.45 GiB` VRAM, `1.119 ms` CPU recall, `1,011.6 ms` avg rehydrate, `75.3 tok/s`).
+  - **`NoLiMa 64K` (all `68` cases):** **`61.8%` (`42/68`, `2.33×` Full-KV `26.5%`)**, `recall_hit 44/68 (64.7%)` (`42/44 = 95.5%` when recalled), combined one-hop `82.4%` (`28/34`), `20.18 GiB` VRAM, `307.9 ms` avg rehydrate, `76.6 tok/s`.
+- **Unmodified dense `Qwen3.8-27B` (`qwen3.8-27b-exlr8-bit235`, 2.35 bpw, `16` global GQA layers × `4` KV heads × `256`d, AMD R9700 `gfx1201`):**
+  - **Synthetic 6-task smoke suite:** **`6/6` (`100%`)**, `9.72 GiB` VRAM, `195.9 ms` avg rehydrate, `22.4 tok/s`.
+  - **Stratified 4-band LongBench v2 (`dev96`, `0` skipped):** **`55.2%` (`53/96`)** at **`10.78 GiB` VRAM** (`<= 64K` `46.9%`, `64K–128K` `53.1%`, `128K–256K` `70.0%`, `256K–512K` `58.3%`; **`Code Repo 87.5% (7/8)`**, `Structured Data 80.0% (8/10)`, `Long Dialogue 75.0% (3/4)`; `2,851.4 ms` avg rehydrate, `24.3 tok/s`).
+  - **`NoLiMa 64K` (all `68` cases):** **`60.3%` (`41/68`, `2.28×` Full-KV)** at **`10.03 GiB` VRAM**, `recall_hit 44/68 (64.7%)` (`41/44 = 93.2%` when recalled), combined one-hop **`88.2%` (`30/34`)**, `1,094.4 ms` avg rehydrate, `24.3 tok/s`.
+- **Verification:** **`74/74` `--release` workspace tests + `9/9` ROCm `gfx1201` `--release` GPU parity tests PASS**, `clippy --all-targets -- -D warnings` clean, C99 `-std=c99 -Wall -Wextra -Werror` header check clean.
+
 ## [0.6.2] - 2026-12-20
 
 ### Added

@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.2-blue.svg" alt="Version 0.6.2" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.3-blue.svg" alt="Version 0.6.3" /></a>
 </p>
 
 ---
@@ -31,30 +31,31 @@ Standard LLM KV caches grow linearly with conversation or document length until 
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, how `narmer` compares to sparse attention and KV paging, and how it behaves over PCIe, Tensor Parallelism, and Expert Parallelism.
 
-## Headline Results (`v0.6.0`)
+## Headline Results (`v0.6.0` – `v0.6.3`)
 
-End-to-end benchmarks with unmodified `Swift-Qwen4-35B-A3B` (`EXLR8 K4`, `10,240` fixed frame, `31.2 MiB` global KV, `0` skipped items) across AMD R9700 (`gfx1201`), NVIDIA GB10 (`sm_121`), and NVIDIA RTX PRO 6000 Blackwell (`sm_120`):
+End-to-end benchmarks with unmodified `Qwen4-35B-A3B` (`EXLR8 K4`, `10,240` fixed frame, `31.2 MiB` global KV, `0` skipped items) and dense `Qwen3.8-27B` (`EXLR8 2.35 bpw`, `10.78 GiB` VRAM) across AMD R9700 (`gfx1201`), NVIDIA GB10 (`sm_121`), and NVIDIA RTX PRO 6000 Blackwell (`sm_120`):
 
-| Benchmark | Unmodified Full-KV Parent | **`narmer v0.6.0`** | Delta / Parity | VRAM (`narmer`) |
+| Benchmark | Unmodified Full-KV Parent | **`narmer` (`v0.6.0`–`v0.6.3`)** | Delta / Parity | VRAM (`narmer`) |
 | --- | :---: | :---: | :---: | ---: |
-| **LongBench v2 Full `503/503`** (`135.1M` tokens, up to `4.52M`) | *OOM / hard cap past `262K`* | **`56.5%` (`284/503`, `0` skip)** | `+3.8 pp` vs raw `v0.5.1` (`265/503`), `0` domain regressions | `20.45 GiB` |
-| **LongBench v2 `64K–128K`** (matched `48`-item slice) | `54.2%` (`26/48`, `27.01 GiB` RTX PRO 6000) | **`60.4%` (`29/48`, `0` skip)** | **`+6.2 pp` ahead of Full-KV** (`+8.3 pp` vs `v0.5.1`) | `20.45 GiB` |
-| **LongBench v2 `> 256K` to `4.52M`** (`103` items) | `0%` *(hard `262K` wall / OOM)* | **`58.3%` (`60/103`; `62.5%` past `3M`)** | Full-KV cannot run (`75.8 tok/s` R9700) | `20.45 GiB` |
-| **NoLiMa `64K`** (all `68` cases, implicit recall) | `26.5%` (`18/68`, attention diluted) | **`61.8%` (`42/68`, `onehop 84.4%`)** | **`2.33×` Full-KV** (`+35.3 pp`) | `20.32 GiB` |
+| **LongBench v2 `dev96` (`<=512K`, base `Qwen4-35B-A3B`, `v0.6.3`)** | *OOM / hard cap past `262K`* | **`65.6%` (`63/96`, `0` skip)** | **`+12.5 pp` (`+23.5%` rel)** vs `v0.6.0` (`53.1%`); `128–512K` `75.0%` | `20.45 GiB` |
+| **LongBench v2 `dev96` (`<=512K`, dense `Qwen3.8-27B`, `v0.6.3`)** | *OOM / hard cap past `262K`* | **`55.2%` (`53/96`, `0` skip)** | `Code 87.5%`, `Struct 80.0%`, `128–256K 70.0%` on half VRAM | `10.78 GiB` |
+| **LongBench v2 Full `503/503`** (`135.1M` tokens, up to `4.52M`, `v0.6.0`) | *OOM / hard cap past `262K`* | **`56.5%` (`284/503`, `0` skip)** | `+3.8 pp` vs raw `v0.5.1` (`265/503`), `0` domain regressions | `20.45 GiB` |
+| **LongBench v2 `64K–128K`** (matched `48`-item slice, `v0.6.0`) | `54.2%` (`26/48`, `27.01 GiB` RTX PRO 6000) | **`60.4%` (`29/48`, `0` skip)** | **`+6.2 pp` ahead of Full-KV** (`+8.3 pp` vs `v0.5.1`) | `20.45 GiB` |
+| **NoLiMa `64K`** (`68` cases, implicit recall, `v0.6.3`) | `26.5%` (`18/68`, attention diluted) | **`61.8%` (`42/68`)** / **`60.3%` (`41/68`, 27B)** | **`2.33×` / `2.28×` Full-KV** (`27B` one-hop `88.2%`) | `20.18` / `10.03 GiB` |
 | **1M Context (`12`-task suite, Hipfire + DFlash2)** | *OOM (`~20 GB` KV alone)* | **`12/12` (`277.1 tok/s`, `57.9 ms` recall)** | `991.8×` KV compression (`20.2 MB` KV) | `24.29 GiB` |
-| **Zero-Copy GPU Compaction (`narmer-gpu`, `0` PCIe K/V)** | — | **`560 µs`** compact / **`746 µs`** cycle (R9700) | **`128.7K tok/s`**, `0` VGPR spills; `9/9` CUDA `sm_120` & `sm_121` parity | Fixed |
+| **Zero-Copy GPU Compaction (`narmer-gpu`, `0` PCIe K/V)** | — | **`560 µs`** compact / **`746 µs`** cycle (R9700) | **`128.7K tok/s`**, `0` VGPR spills; `9/9` ROCm & CUDA parity | Fixed |
 
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete version-by-version ledger (`v0.1.0` → `v0.6.0`), per-band and per-domain breakdowns, NVIDIA RTX PRO 6000 Blackwell (`139 tok/s`, `590–761 ms` rehydration, `8×` multi-slot DFlash2), RTX 5070 Ti `Gemma-4-E4B` (`1M` in `3.29 GiB`), and core/GPU microbenchmarks.
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete version-by-version ledger (`v0.1.0` → `v0.6.3`), cross-model charts, per-band and per-domain breakdowns, NVIDIA RTX PRO 6000 Blackwell (`139 tok/s`, `590–761 ms` rehydration, `8×` multi-slot DFlash2), RTX 5070 Ti `Gemma-4-E4B` (`1M` in `3.29 GiB`), and core/GPU microbenchmarks.
 
 ## Documentation
 
 | Document | Contents |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Tier-1 KV field, Tier-2 orbital memory, comparison with sparse attention & KV paging, PCIe & TP/EP behavior, `NMS1`/`NMG2` formats |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full `v0.1.0` → `v0.6.2` release progression, charts, `503/503` LongBench v2 tables, Full-KV parity, `NoLiMa`, multi-GPU & kernel microbenchmarks |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full `v0.1.0` → `v0.6.3` release progression, cross-model charts, `503/503` LongBench v2 tables, Full-KV parity, `NoLiMa`, multi-GPU & kernel microbenchmarks |
 | [docs/INTEGRATION.md](docs/INTEGRATION.md) | Four-hook engine integration contract for Rust, C, C++, and Zig (`AnyZeroCopyField`, `include/narmer.h`, 1-line `attn_bias` hook) |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Complete `NarmerConfig` reference, `OperatingMode` guide, and starting recipes by GPU and workload |
-| [CHANGELOG.md](CHANGELOG.md) | Full release history (`v0.1.0` → `v0.6.2`) with behavioral changes and measured benchmark deltas |
+| [CHANGELOG.md](CHANGELOG.md) | Full release history (`v0.1.0` → `v0.6.3`) with behavioral changes and measured benchmark deltas |
 
 ## Quickstart
 
