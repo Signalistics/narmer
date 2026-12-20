@@ -2120,15 +2120,6 @@ NM_GLOBAL void nm_ingest_kv_cache_batched(
 
     float local_sq = 0.0f;
     float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
-#define NM_ACC_WALSH(idx, val)               \
-    do {                                     \
-        uint32_t _i = (idx);                 \
-        float _v = (val);                    \
-        w0 += (_i & 1u) ? -_v : _v;          \
-        w1 += (_i & 2u) ? -_v : _v;          \
-        w2 += (_i & 4u) ? -_v : _v;          \
-        w3 += (_i & 8u) ? -_v : _v;          \
-    } while (0)
 
     for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
         float angle = neg_pos * inv_freq[k];
@@ -2143,8 +2134,6 @@ NM_GLOBAL void nm_ingest_kv_cache_batched(
             k_dst[k] = r0;
             k_dst[k + stride] = r1;
             local_sq += r0 * r0 + r1 * r1;
-            NM_ACC_WALSH(k, r0);
-            NM_ACC_WALSH(k + stride, r1);
         } else {
             uint32_t i0 = 2u * k;
             float x0 = nm_kv_load(lk, kv_base + i0, kv_dtype);
@@ -2154,20 +2143,23 @@ NM_GLOBAL void nm_ingest_kv_cache_batched(
             k_dst[i0] = r0;
             k_dst[i0 + 1u] = r1;
             local_sq += r0 * r0 + r1 * r1;
-            NM_ACC_WALSH(i0, r0);
-            NM_ACC_WALSH(i0 + 1u, r1);
         }
     }
+    // 4-bit orthogonal Walsh sign-hash over Value vector `v` so `lambda_topic` protects
+    // Value-divergent wells even when their Key cosine (`sim_mat`) is high.
     for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
         if (nm_is_nope_dim(d, head_dim, rotary_dim, rope_layout)) {
             float x = nm_kv_load(lk, kv_base + d, kv_dtype);
             k_dst[d] = x;
             local_sq += x * x;
-            NM_ACC_WALSH(d, x);
         }
-        v_dst[d] = nm_kv_load(lv, kv_base + d, kv_dtype);
+        float v_val = nm_kv_load(lv, kv_base + d, kv_dtype);
+        v_dst[d] = v_val;
+        w0 += (d & 1u) ? -v_val : v_val;
+        w1 += (d & 2u) ? -v_val : v_val;
+        w2 += (d & 4u) ? -v_val : v_val;
+        w3 += (d & 8u) ? -v_val : v_val;
     }
-#undef NM_ACC_WALSH
 
     local_sq = nm_wave_reduce_sum(local_sq);
     w0 = nm_wave_reduce_sum(w0);
