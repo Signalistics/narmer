@@ -86,6 +86,14 @@ On Windows with MSVC, run CUDA builds from a Visual Studio Developer shell with 
 - `crates/narmer-ffi` & `include/narmer.h`: Panic-safe C99 ABI (`libnarmer_ffi.a` / `libnarmer_ffi.so`) verified with `-std=c99 -Wall -Wextra -Werror`.
 - `crates/narmer-cli`: Synthetic long-context verifier and throughput benchmark (`narmer-bench`).
 
+## Why Narmer?
+
+<img src="assets/narmer-palette.jpg" alt="Both sides of the Narmer Palette" width="260" align="right" />
+
+Narmer was a king of ancient Egypt around the 31st century BC. In the late 1800s, the [Narmer Palette](https://en.wikipedia.org/wiki/Narmer_Palette) was discovered in the Temple of Horus at Nekhen, engraved with some of the earliest hieroglyphics known. The Narmer Palette speaks to us across millennia, encoding knowledge of the deep history of Egypt, though we can only theorize about its origin and original purpose. As we look at the ancient past encapsulated in this relic, so too do we find new ways to encode and retrieve our data in the modern day.
+
+<br clear="right" />
+
 ## References and Attribution
 
 `narmer` is an independent clean-room implementation written from scratch in Rust, C99, HIP, and CUDA, drawing on published fixed-budget KV merging, pre-RoPE remapping, episodic memory, and KV rehydration literature:
