@@ -2119,6 +2119,17 @@ NM_GLOBAL void nm_ingest_kv_cache_batched(
     float neg_pos = -(stored_pos_arr ? stored_pos_arr[b] : (stored_pos_start + (float)b));
 
     float local_sq = 0.0f;
+    float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+#define NM_ACC_WALSH(idx, val)               \
+    do {                                     \
+        uint32_t _i = (idx);                 \
+        float _v = (val);                    \
+        w0 += (_i & 1u) ? -_v : _v;          \
+        w1 += (_i & 2u) ? -_v : _v;          \
+        w2 += (_i & 4u) ? -_v : _v;          \
+        w3 += (_i & 8u) ? -_v : _v;          \
+    } while (0)
+
     for (uint32_t k = tid; k < half_rot; k += blockDim.x) {
         float angle = neg_pos * inv_freq[k];
         float s, c;
@@ -2132,6 +2143,8 @@ NM_GLOBAL void nm_ingest_kv_cache_batched(
             k_dst[k] = r0;
             k_dst[k + stride] = r1;
             local_sq += r0 * r0 + r1 * r1;
+            NM_ACC_WALSH(k, r0);
+            NM_ACC_WALSH(k + stride, r1);
         } else {
             uint32_t i0 = 2u * k;
             float x0 = nm_kv_load(lk, kv_base + i0, kv_dtype);
@@ -2141,6 +2154,8 @@ NM_GLOBAL void nm_ingest_kv_cache_batched(
             k_dst[i0] = r0;
             k_dst[i0 + 1u] = r1;
             local_sq += r0 * r0 + r1 * r1;
+            NM_ACC_WALSH(i0, r0);
+            NM_ACC_WALSH(i0 + 1u, r1);
         }
     }
     for (uint32_t d = tid; d < head_dim; d += blockDim.x) {
@@ -2148,29 +2163,52 @@ NM_GLOBAL void nm_ingest_kv_cache_batched(
             float x = nm_kv_load(lk, kv_base + d, kv_dtype);
             k_dst[d] = x;
             local_sq += x * x;
+            NM_ACC_WALSH(d, x);
         }
         v_dst[d] = nm_kv_load(lv, kv_base + d, kv_dtype);
     }
+#undef NM_ACC_WALSH
 
     local_sq = nm_wave_reduce_sum(local_sq);
-    __shared__ float s_wave[32];
+    w0 = nm_wave_reduce_sum(w0);
+    w1 = nm_wave_reduce_sum(w1);
+    w2 = nm_wave_reduce_sum(w2);
+    w3 = nm_wave_reduce_sum(w3);
+    __shared__ float s_wave[5][32];
     uint32_t lane = tid % NM_WAVE_SIZE;
     uint32_t wid = tid / NM_WAVE_SIZE;
     if (lane == 0u) {
-        s_wave[wid] = local_sq;
+        s_wave[0][wid] = local_sq;
+        s_wave[1][wid] = w0;
+        s_wave[2][wid] = w1;
+        s_wave[3][wid] = w2;
+        s_wave[4][wid] = w3;
     }
     __syncthreads();
 
     if (wid == 0u) {
         uint32_t nwaves = (blockDim.x + NM_WAVE_SIZE - 1u) / NM_WAVE_SIZE;
-        float v = (lane < nwaves) ? s_wave[lane] : 0.0f;
+        float v = (lane < nwaves) ? s_wave[0][lane] : 0.0f;
+        float rw0 = (lane < nwaves) ? s_wave[1][lane] : 0.0f;
+        float rw1 = (lane < nwaves) ? s_wave[2][lane] : 0.0f;
+        float rw2 = (lane < nwaves) ? s_wave[3][lane] : 0.0f;
+        float rw3 = (lane < nwaves) ? s_wave[4][lane] : 0.0f;
         v = nm_wave_reduce_sum(v);
+        rw0 = nm_wave_reduce_sum(rw0);
+        rw1 = nm_wave_reduce_sum(rw1);
+        rw2 = nm_wave_reduce_sum(rw2);
+        rw3 = nm_wave_reduce_sum(rw3);
         if (lane == 0u) {
+            uint16_t tid4 = (uint16_t)(
+                ((rw0 >= 0.0f) ? 1u : 0u) |
+                ((rw1 >= 0.0f) ? 2u : 0u) |
+                ((rw2 >= 0.0f) ? 4u : 0u) |
+                ((rw3 >= 0.0f) ? 8u : 0u));
             k_norm_wells[dst_slot] = sqrtf(v);
             mass_wells[dst_slot] = 1.0f;
             true_pos_wells[dst_slot] = (double)(true_pos_start + (uint64_t)b);
             read_ema_wells[dst_slot] = 0.0f;
-            topic_wells[dst_slot] = 0u;
+            topic_wells[dst_slot] = tid4;
         }
     }
 }
