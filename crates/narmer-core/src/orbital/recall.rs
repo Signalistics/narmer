@@ -431,6 +431,87 @@ fn extract_distinctive_query_entities(query_text: &str) -> HashMap<String, usize
     counts
 }
 
+/// Extracts distinctive named entities (3+ char ALL-CAPS acronyms, MixedCase identifiers, and
+/// mid-sentence TitleCase proper nouns) from the primary query stem (first non-empty line).
+fn extract_stem_proper_entities(query_text: &str) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    let Some(stem) = query_text.lines().find(|l| !l.trim().is_empty()) else {
+        return out;
+    };
+    let tokens: Vec<&str> = stem.split_whitespace().collect();
+    for (idx, raw) in tokens.iter().enumerate() {
+        let clean = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+        let bytes = clean.as_bytes();
+        if bytes.len() < 3 || bytes.len() > 32 {
+            continue;
+        }
+        let is_all_caps = (3..=24).contains(&bytes.len())
+            && bytes.iter().filter(|b| b.is_ascii_uppercase()).count() >= 3
+            && !bytes.iter().any(|b| b.is_ascii_lowercase())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let is_mixed_case = (4..=32).contains(&bytes.len())
+            && bytes.iter().skip(1).any(|b| b.is_ascii_uppercase())
+            && bytes.iter().any(|b| b.is_ascii_lowercase())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let prev_breaks_sentence = idx == 0
+            || tokens[idx - 1].ends_with(['.', '!', '?', ':', ';'])
+            || raw.starts_with(['"', '\'', '(', '[', '\u{201C}', '\u{2018}']);
+        let is_mid_proper = !prev_breaks_sentence
+            && bytes.len() >= 4
+            && bytes[0].is_ascii_uppercase()
+            && bytes[1..].iter().any(|b| b.is_ascii_lowercase())
+            && bytes.iter().all(|b| b.is_ascii_alphabetic() || *b == b'-');
+        if is_all_caps || is_mixed_case || is_mid_proper {
+            let words = extract_content_words(clean);
+            if words.len() == 1 && words[0].len() >= 3 {
+                let w = &words[0];
+                if !matches!(
+                    w.as_str(),
+                    "january"
+                        | "february"
+                        | "march"
+                        | "april"
+                        | "june"
+                        | "july"
+                        | "august"
+                        | "september"
+                        | "october"
+                        | "november"
+                        | "december"
+                        | "monday"
+                        | "tuesday"
+                        | "wednesday"
+                        | "thursday"
+                        | "friday"
+                        | "saturday"
+                        | "sunday"
+                        | "table"
+                        | "figure"
+                        | "section"
+                        | "chapter"
+                        | "document"
+                        | "documents"
+                        | "paper"
+                        | "papers"
+                        | "report"
+                        | "reports"
+                        | "article"
+                        | "articles"
+                        | "true"
+                        | "false"
+                ) {
+                    out.insert(words[0].clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Returns `true` if `stmt` contains a dialogue line `Assistant: ... (<label>)` whose resolved
 /// chosen answer matches `label` (case-insensitive ASCII). Zero allocations.
 #[inline]
@@ -520,10 +601,29 @@ fn score_stage1a_lexical(
     } else {
         HashMap::new()
     };
+    let stem_proper_entities = if n_docs >= 40.0 {
+        extract_stem_proper_entities(query_text)
+    } else {
+        HashSet::new()
+    };
+    let stem_words: HashSet<String> = if n_docs >= 40.0 {
+        query_text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(extract_content_words)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut matched_distinctive_count = 0usize;
+    let mut matched_stem_proper_count = 0usize;
     let mut rare_label_postings: Vec<(f32, Vec<u64>)> = Vec::new();
     let mut answer_label_postings: Vec<Vec<u64>> = Vec::new();
     let mut starved_entity_candidates: Vec<(f32, Vec<u64>)> = Vec::new();
+    let mut stem_proper_candidates: Vec<(f32, Vec<u64>)> = Vec::new();
+    let mut rare_stem_candidates: Vec<(f32, Vec<u64>)> = Vec::new();
 
     for word in query_words {
         if !seen_q_words.insert(word.as_str()) {
@@ -549,15 +649,36 @@ fn score_stage1a_lexical(
         if ent_q_tf > 0 {
             matched_distinctive_count += 1;
         }
+        let is_stem_proper = stem_proper_entities.contains(word.as_str());
+        if is_stem_proper {
+            matched_stem_proper_count += 1;
+        }
         let is_rare_distinctive_ent = n_docs >= 40.0
             && ent_q_tf >= 2
             && !is_rare_code
             && !is_rare_short_label
             && df / n_docs <= 0.08
             && idf >= 2.6;
+        let is_rare_stem_proper = n_docs >= 40.0
+            && is_stem_proper
+            && !is_rare_distinctive_ent
+            && !is_rare_code
+            && !is_rare_short_label
+            && df / n_docs <= 0.10
+            && idf >= 2.3;
+        let is_rare_stem_term = n_docs >= 40.0
+            && !is_any_code
+            && !is_rare_short_label
+            && word.len() >= 4
+            && word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+            && stem_words.contains(word.as_str())
+            && df / n_docs <= 0.04
+            && idf >= 3.2;
         let mut label_recs: Vec<u64> = Vec::new();
         let mut ans_label_recs: Vec<u64> = Vec::new();
         let mut ent_recs: Vec<u64> = Vec::new();
+        let mut stem_proper_recs: Vec<u64> = Vec::new();
+        let mut rare_stem_recs: Vec<u64> = Vec::new();
         query_term_idfs.push(idf);
         for &(rec_id, tf) in postings {
             let Some(meta) = store.meta(rec_id) else {
@@ -602,6 +723,12 @@ fn score_stage1a_lexical(
             if is_rare_distinctive_ent {
                 ent_recs.push(rec_id);
             }
+            if is_rare_stem_proper {
+                stem_proper_recs.push(rec_id);
+            }
+            if is_rare_stem_term {
+                rare_stem_recs.push(rec_id);
+            }
         }
         if !label_recs.is_empty() {
             rare_label_postings.push((idf, label_recs));
@@ -612,20 +739,31 @@ fn score_stage1a_lexical(
         if !ent_recs.is_empty() {
             starved_entity_candidates.push((idf, ent_recs));
         }
+        if !stem_proper_recs.is_empty() {
+            stem_proper_candidates.push((idf, stem_proper_recs));
+        }
+        if !rare_stem_recs.is_empty() {
+            rare_stem_candidates.push((idf, rare_stem_recs));
+        }
     }
 
     // Only guard against entity starvation on comparative/multi-entity queries (`>= 2` matched
-    // distinctive entities), capping at the 2 rarest entities.
-    let starved_entity_postings: Vec<Vec<u64>> = if matched_distinctive_count >= 2 {
-        starved_entity_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        starved_entity_candidates.truncate(2);
-        starved_entity_candidates
-            .into_iter()
-            .map(|(_, recs)| recs)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // distinctive entities), plus protect ultra-rare natural-language stem concepts when opaque
+    // rare-code bonuses inflate `top_score` and would otherwise crush them below MMR `min_gain`.
+    let mut starved_pool: Vec<(f32, Vec<u64>)> = Vec::new();
+    if matched_distinctive_count >= 2 {
+        starved_pool.extend(starved_entity_candidates);
+    }
+    if matched_stem_proper_count >= 2 {
+        starved_pool.extend(stem_proper_candidates);
+    }
+    if !rare_code_idf.is_empty() {
+        starved_pool.extend(rare_stem_candidates);
+    }
+    starved_pool.sort_by(|a, b| b.0.total_cmp(&a.0));
+    starved_pool.truncate(3);
+    let starved_entity_postings: Vec<Vec<u64>> =
+        starved_pool.into_iter().map(|(_, recs)| recs).collect();
 
     // Keep at most the 6 rarest candidate labels so multi-token label lists never flood the pool.
     if rare_label_postings.len() > 6 {
