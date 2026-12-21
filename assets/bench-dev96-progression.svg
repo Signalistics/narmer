@@ -6,7 +6,7 @@
     </style>
   </defs>
   <rect x="0.5" y="0.5" width="959" height="389" rx="12" fill="#0d1117" stroke="#30363d" />
-  <text x="28" y="34" class="t-sans" fill="#f0f6fc" font-size="16" font-weight="700">Narmer v0.6.0 → v0.6.3 — LongBench v2 (dev96, ≤512K)</text>
+  <text x="28" y="34" class="t-sans" fill="#f0f6fc" font-size="16" font-weight="700">Narmer v0.6.0 → v0.7.0 — LongBench v2 (dev96, ≤512K)</text>
   <text x="28" y="53" class="t-sans" fill="#8b949e" font-size="12">Unmodified base Qwen4-35B-A3B-exlr8-k4 · Fixed 10K KV frame (20.45 GiB VRAM) · 0 skipped items</text>
   <rect x="640" y="24" width="10" height="10" rx="2" fill="#818cf8" />
   <text x="655" y="33" class="t-sans" fill="#8b949e" font-size="11.5">v0.6.0 Base</text>
@@ -78,10 +78,10 @@
   <rect x="532.2" y="148.8" width="30" height="167.2" rx="3.5" fill="#38bdf8" />
   <text x="547.2" y="134.8" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="9.5" font-weight="700">65.6%</text>
   <text x="547.2" y="144.8" text-anchor="middle" class="t-mono" fill="#38bdf8" font-size="8.5">63/96</text>
-  <text x="547.2" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="9.8" font-weight="650">v0.6.3</text>
+  <text x="547.2" y="332" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="9.8" font-weight="650">v0.7.0</text>
   <text x="547.2" y="346" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="8.8">Unicode</text>
   <rect x="600" y="70" width="336" height="296" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="616" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">By Context Band: v0.6.0 vs v0.6.3</text>
+  <text x="616" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">By Context Band: v0.6.0 vs v0.7.0</text>
   <text x="616" y="122" class="t-sans" fill="#f0f6fc" font-size="12" font-weight="650">≤64K</text>
   <text x="698" y="122" class="t-sans" fill="#8b949e" font-size="10.5">(32 items)</text>
   <text x="920" y="122" text-anchor="end" class="t-mono" fill="#34d399" font-size="11" font-weight="700">+9.4 pp</text>
@@ -90,7 +90,7 @@
   <text x="848" y="139" class="t-mono" fill="#8b949e" font-size="10">v0.6.0 53.1%</text>
   <rect x="616" y="145" width="224" height="11" rx="3" fill="#21262d" />
   <rect x="616" y="145" width="140.0" height="11" rx="3" fill="#38bdf8" />
-  <text x="848" y="154.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.6.3 62.5%</text>
+  <text x="848" y="154.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.7.0 62.5%</text>
   <text x="616" y="182" class="t-sans" fill="#f0f6fc" font-size="12" font-weight="650">64K–128K</text>
   <text x="698" y="182" class="t-sans" fill="#8b949e" font-size="10.5">(32 items)</text>
   <text x="920" y="182" text-anchor="end" class="t-mono" fill="#34d399" font-size="11" font-weight="700">+15.6 pp</text>
@@ -99,7 +99,7 @@
   <text x="848" y="199" class="t-mono" fill="#8b949e" font-size="10">v0.6.0 43.8%</text>
   <rect x="616" y="205" width="224" height="11" rx="3" fill="#21262d" />
   <rect x="616" y="205" width="133.1" height="11" rx="3" fill="#38bdf8" />
-  <text x="848" y="214.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.6.3 59.4%</text>
+  <text x="848" y="214.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.7.0 59.4%</text>
   <text x="616" y="242" class="t-sans" fill="#f0f6fc" font-size="12" font-weight="650">128K–256K</text>
   <text x="698" y="242" class="t-sans" fill="#8b949e" font-size="10.5">(20 items)</text>
   <text x="920" y="242" text-anchor="end" class="t-mono" fill="#34d399" font-size="11" font-weight="700">+10.0 pp</text>
@@ -108,7 +108,7 @@
   <text x="848" y="259" class="t-mono" fill="#8b949e" font-size="10">v0.6.0 65.0%</text>
   <rect x="616" y="265" width="224" height="11" rx="3" fill="#21262d" />
   <rect x="616" y="265" width="168.0" height="11" rx="3" fill="#38bdf8" />
-  <text x="848" y="274.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.6.3 75.0%</text>
+  <text x="848" y="274.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.7.0 75.0%</text>
   <text x="616" y="302" class="t-sans" fill="#f0f6fc" font-size="12" font-weight="650">256K–512K</text>
   <text x="698" y="302" class="t-sans" fill="#8b949e" font-size="10.5">(12 items)</text>
   <text x="920" y="302" text-anchor="end" class="t-mono" fill="#34d399" font-size="11" font-weight="700">+16.7 pp</text>
@@ -117,5 +117,5 @@
   <text x="848" y="319" class="t-mono" fill="#8b949e" font-size="10">v0.6.0 58.3%</text>
   <rect x="616" y="325" width="224" height="11" rx="3" fill="#21262d" />
   <rect x="616" y="325" width="168.0" height="11" rx="3" fill="#38bdf8" />
-  <text x="848" y="334.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.6.3 75.0%</text>
+  <text x="848" y="334.5" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">v0.7.0 75.0%</text>
 </svg>

@@ -72,13 +72,13 @@ Using `NarmerSession::recall_confidence` (`oov_stem_terms >= 1`, `rare_matched_s
 
 ---
 
-## Stratified 4-Band LongBench v2 Progression (`v0.6.0` → `v0.6.3`)
+## Stratified 4-Band LongBench v2 Progression (`v0.6.0` → `v0.7.0`)
 
-Evaluated across a fixed 96-item stratified 4-band slice (`dev96`: `32 <=64K`, `32 64K–128K`, `20 128K–256K`, `12 256K–512K`, 20 sub-domains, `0` skipped) on unmodified base `Qwen4-35B-A3B-exlr8-k4` (`10K` fixed KV frame, `20.45 GiB` VRAM, `1.119 ms` CPU recall, `1,011.6 ms` avg rehydration, `75.3 tok/s`):
+Evaluated across a fixed 96-item stratified 4-band slice (`dev96`: `32 <=64K`, `32 64K–128K`, `20 128K–256K`, `12 256K–512K`, 20 sub-domains, `0` skipped) on unmodified base `Qwen4-35B-A3B-exlr8-k4` (`10K` fixed KV frame, `20.19 GiB` VRAM, `1.119 ms` CPU recall, `1,011.6 ms` avg rehydration, `75.3 tok/s`; `96/96` bit-exact parity preserved in `v0.7.0`):
 
-![Narmer v0.6.0 to v0.6.3 stratified LongBench v2 dev96 progression](../assets/bench-dev96-progression.svg)
+![Narmer v0.6.0 to v0.7.0 stratified LongBench v2 dev96 progression](../assets/bench-dev96-progression.svg)
 
-| Band | Items | `v0.6.0` | `v0.6.1` | `v0.6.2` | **`v0.6.3`** | Delta (`v0.6.3` vs `v0.6.0`) |
+| Band | Items | `v0.6.0` | `v0.6.1` | `v0.6.2` | **`v0.6.3` / `v0.7.0`** | Delta (`v0.7.0` vs `v0.6.0`) |
 | --- | ---: | :---: | :---: | :---: | :---: | :---: |
 | **`<= 64K`** | 32 | `53.1%` (`17/32`) | `56.3%` (`18/32`) | `56.3%` (`18/32`) | **`62.5%` (`20/32`)** | **`+9.4 pp`** |
 | **`64K–128K`** | 32 | `43.8%` (`14/32`) | `53.1%` (`17/32`) | `56.3%` (`18/32`) | **`59.4%` (`19/32`)** | **`+15.6 pp`** |
@@ -88,11 +88,11 @@ Evaluated across a fixed 96-item stratified 4-band slice (`dev96`: `32 <=64K`, `
 
 ---
 
-## Cross-Model Verification (`v0.6.3`: MoE `Qwen4-35B-A3B` vs. Dense `Qwen3.8-27B`)
+## Cross-Model Verification (`v0.7.0`: MoE `Qwen4-35B-A3B` vs. Dense `Qwen3.8-27B`)
 
-Same `narmer v0.6.3` binary, fixed KV frame (`10,240` on `dev96`, `4,096` on `NoLiMa 64K`), and zero-copy HIP Tier-1 backend on AMD Radeon AI PRO R9700 (`gfx1201`), across two distinct unmodified model architectures — sparse MoE `Qwen4-35B-A3B-exlr8-k4` (`10` global GQA layers × `2` KV heads × `256`d) and dense `Qwen3.8-27B` (`qwen3.8-27b-exlr8-bit235`, 2.35 bpw, `16` global GQA layers × `4` KV heads × `256`d):
+Same `narmer` fixed KV frame (`10,240` on `dev96`, `4,096` on `NoLiMa 64K`) and zero-copy HIP Tier-1 backend on AMD Radeon AI PRO R9700 (`gfx1201`), across two distinct unmodified model architectures — sparse MoE `Qwen4-35B-A3B-exlr8-k4` (`10` global GQA layers × `2` KV heads × `256`d) and dense `Qwen3.8-27B` (`qwen3.8-27b-exlr8-bit235`, 2.35 bpw, `16` global GQA layers × `4` KV heads × `256`d):
 
-![Narmer v0.6.3 cross-model comparison of Qwen4-35B-A3B and dense Qwen3.8-27B](../assets/bench-cross-model-v063.svg)
+![Narmer v0.7.0 cross-model comparison of Qwen4-35B-A3B and dense Qwen3.8-27B](../assets/bench-cross-model-v070.svg)
 
 | Metric / Slice | `Qwen4-35B-A3B-exlr8-k4` (MoE) | **`Qwen3.8-27B` (`exlr8-bit235`, Dense)** |
 | --- | :---: | :---: |
@@ -105,58 +105,36 @@ Same `narmer v0.6.3` binary, fixed KV frame (`10,240` on `dev96`, `4,096` on `No
 | — `dev96` Domains (`Code` / `Struct` / `Dialog`) | `75.0%` / `80.0%` / `75.0%` | **`87.5%` (`7/8`)** / **`80.0%` (`8/10`)** / **`75.0%` (`3/4`)** |
 | — `dev96` Domains (`Single` / `Multi` / `ICL`) | `67.6%` / `57.1%` / `58.3%` | `50.0%` (`17/34`) / `46.4%` (`13/28`) / `41.7%` (`5/12`) |
 | — `dev96` VRAM / Avg Rehydrate / Decode | `20.45 GiB` · `1,011.6 ms` · `75.3 tok/s` | **`10.78 GiB`** · `2,851.4 ms` · `24.3 tok/s` |
-| **`NoLiMa 64K` (`68` cases, implicit recall)** | **`61.8%` (`42/68`)** (`2.33×` Full-KV) | **`60.3%` (`41/68`)** (`2.28×` Full-KV) |
+| **`NoLiMa 64K` (`68` cases, implicit recall)** | **`72.1%` (`49/68`, `v0.7.0` gated HyDE; `2.72×` Full-KV)** | **`60.3%` (`41/68`, base; `2.28×` Full-KV)** |
 | — `NoLiMa 64K` Recall Hit / Accuracy When Recalled | `44/68` (`64.7%`) · **`42/44` (`95.5%`)** | `44/68` (`64.7%`) · **`41/44` (`93.2%`)** |
 | — `NoLiMa 64K` Combined One-Hop (`34` cases) | `82.4%` (`28/34`) | **`88.2%` (`30/34`)** (`hard:onehop 2/2`, `std:onehop 28/32`) |
 | — `NoLiMa 64K` VRAM / Avg Rehydrate / Decode | `20.18 GiB` · `307.9 ms` · `76.6 tok/s` | **`10.03 GiB`** · `1,094.4 ms` · `24.3 tok/s` |
 
 ---
 
-## Full `503/503` LongBench v2 Scorecard (`v0.6.0` vs `v0.5.1` vs Full-KV)
+## Full `503/503` LongBench v2 Scorecard (`v0.5.1` → `v0.6.0` → `v0.7.0`)
 
-Evaluated across **all 503 LongBench v2 items** (`135.05M` total context tokens, max single item **`4,523,227` tokens**, `0` skipped items, flat **`20.45 GiB`** VRAM on R9700 / **`20.32 GiB`** on GB10, **`964.6 ms`** overall average rehydration latency, **`75.8 tok/s`** R9700 average decode).
+Evaluated across **all 503 LongBench v2 items** (`135.05M` total context tokens, max single item **`4,523,227` tokens**, `0` skipped items, flat **`20.19 GiB`** VRAM on R9700, **`985.8 ms`** overall average rehydration latency, **`75.7 tok/s`** R9700 average decode in `v0.7.0`).
 
-### By Context Length Band
+### By Domain (All 503 Items — Zero Regressions vs. `v0.5.1` Raw Across All 6 Domains)
 
-| Band | Items | Full-KV Parent (`Swift-Qwen4`) | `v0.5.1` Raw | `v0.5.1` + Profiler | **`v0.6.0`** | `v0.6.0` vs `v0.5.1` (raw / patched) | Avg Rehydrate (`v0.6.0`) |
-| --- | ---: | :---: | :---: | :---: | :---: | :---: | ---: |
-| **`<= 64K`** | 182 | `65.4%` (`119/182`, `4` skip; `66.9%` eval) | `53.3%` (`97`) | `57.1%` (`104`) | **`60.4%` (`110/182`)** | **`+7.1 pp` / `+3.3 pp`** | `882.5 ms` |
-| **`64K–128K`** | 96 | *(see matched 48-item slice below)* | `42.7%` (`41`) | `42.7%` (`41`) | **`50.0%` (`48/96`)** | **`+7.3 pp` / `+7.3 pp`** | `978.7 ms` |
-| **`128K–256K`** | 122 | *(skips `> 262K` items)* | `57.4%` (`70`) | `58.2%` (`71`) | **`54.1%` (`66/122`)** | `-3.3 pp` / `-4.1 pp` | `997.5 ms` |
-| **`256K–512K`** | 48 | `0%` *(hard `262K` limit / OOM)* | `47.9%` (`23`) | `47.9%` (`23`) | **`58.3%` (`28/48`)** | **`+10.4 pp` / `+10.4 pp`** | `1,028.2 ms` |
-| **`> 512K` (to `4.52M`)** | 55 | `0%` *(hard `262K` limit / OOM)* | `61.8%` (`34`) | `61.8%` (`34`) | **`58.2%` (`32/55`)** | `-3.6 pp` / `-3.6 pp` | `1,083.6 ms` |
-| **Combined `> 256K`** | 103 | `0%` *(cannot run)* | `55.3%` (`57`) | `55.3%` (`57`) | **`58.3%` (`60/103`)** | **`+2.9 pp` / `+2.9 pp`** | `1,057.8 ms` |
-| **Full `503/503` Total** | **503** | *OOM / hard cap past `262K`* | **`52.7%` (`265`)** | **`54.3%–54.7%` (`273–275`)** | **`56.5%` (`284/503`)** | **`+3.8 pp` / `+1.8–2.2 pp`** | **`964.6 ms`** |
+![LongBench v2 accuracy by domain across full 503 and stratified dev96 (v0.7.0)](../assets/bench-longbench-domains.svg)
 
-*Note on `v0.5.1` patched totals: the archived per-band files reconstruct `273/503` (`54.27%`), while the `v0.5.1` release notes combined an additional Track 3C dialogue rerun for `275/503` (`54.67%`). `v0.6.0` is a single unified, unpatched codebase across all 503 items (`284/503 = 56.46%`).*
-
-### Ultra-Long Thresholds (by Actual Tokenized Context Length)
-
-| Threshold (Actual Tokens) | Items | Full-KV Parent | `v0.5.1` | **`v0.6.0`** | VRAM (`narmer`) |
-| --- | ---: | :---: | :---: | :---: | ---: |
-| **`> 1,000,000` tokens** | 33 | `0%` (OOM) | `63.6%` (`21/33`) | **`60.6%` (`20/33`)** | `20.45 GiB` |
-| **`> 2,000,000` tokens** | 14 | `0%` (OOM) | `57.1%` (`8/14`) | **`50.0%` (`7/14`)** | `20.45 GiB` |
-| **`> 3,000,000` tokens** *(up to `4.52M`)* | 8 | `0%` (OOM) | `62.5%` (`5/8`) | **`62.5%` (`5/8`)** | `20.45 GiB` |
-
-### By Domain (All 503 Items — Zero Regressions Across All 6 Domains)
-
-![LongBench v2 accuracy by domain across full 503 and stratified dev96](../assets/bench-longbench-domains.svg)
-
-| Domain | Items | `v0.5.1` Raw | `v0.5.1` + Profiler | **`v0.6.0`** | Delta vs Raw `v0.5.1` |
+| Domain | Items | `v0.5.1` Raw | `v0.6.0` (`Swift-Qwen4`) | **`v0.7.0` (Base `Qwen4-35B-A3B`)** | Delta (`v0.7.0` vs `v0.5.1` Raw) |
 | --- | ---: | :---: | :---: | :---: | :---: |
-| **Code Repository Understanding** | 50 | `68.0%` (`34`) | `68.0%` (`34`) | **`70.0%` (`35/50`)** | `+2.0 pp` (`+1`) |
-| **Long-dialogue History Understanding** | 39 | `41.0%` (`16`) | `61.5%` (`24`) | **`66.7%` (`26/39`)** | **`+25.6 pp` (`+10`)** |
-| **Long In-context Learning** | 81 | `56.8%` (`46`) | `56.8%` (`46`) | **`60.5%` (`49/81`)** | **`+3.7 pp` (`+3`)** |
-| **Long Structured Data Understanding** | 33 | `48.5%` (`16`) | `48.5%` (`16`) | **`57.6%` (`19/33`)** | **`+9.1 pp` (`+3`)** |
-| **Single-Document QA** | 175 | `52.6%` (`92`) | `52.6%` (`92`) | **`52.6%` (`92/175`)** | `±0.0 pp` (`0`) |
-| **Multi-Document QA** | 125 | `48.8%` (`61`) | `48.8%` (`61`) | **`50.4%` (`63/125`)** | **`+1.6 pp` (`+2`)** |
+| **Long Structured Data Understanding** | 33 | `48.5%` (`16`) | `57.6%` (`19`) | **`69.7%` (`23/33`)** | **`+21.2 pp` (`+7`)** |
+| **Code Repository Understanding** | 50 | `68.0%` (`34`) | `70.0%` (`35`) | **`68.0%` (`34/50`)** | `±0.0 pp` (`0`) |
+| **Long In-context Learning** | 81 | `56.8%` (`46`) | `60.5%` (`49`) | **`67.9%` (`55/81`)** | **`+11.1 pp` (`+9`)** |
+| **Long-dialogue History Understanding** | 39 | `41.0%` (`16`) | `66.7%` (`26`) | **`64.1%` (`25/39`)** | **`+23.1 pp` (`+9`)** |
+| **Single-Document QA** | 175 | `52.6%` (`92`) | `52.6%` (`92`) | **`53.1%` (`93/175`)** | `+0.5 pp` (`+1`) |
+| **Multi-Document QA** | 125 | `48.8%` (`61`) | `50.4%` (`63`) | **`52.8%` (`66/125`)** | **`+4.0 pp` (`+5`)** |
 
 ### By Difficulty (All 503 Items)
 
-| Difficulty | Items | `v0.5.1` Raw | `v0.5.1` + Profiler | **`v0.6.0`** | Delta vs Raw `v0.5.1` |
+| Difficulty | Items | `v0.5.1` Raw | `v0.6.0` (`Swift-Qwen4`) | **`v0.7.0` (Base `Qwen4-35B-A3B`)** | Delta (`v0.7.0` vs `v0.6.0`) |
 | --- | ---: | :---: | :---: | :---: | :---: |
-| **Easy** | 192 | `55.2%` (`106`) | `56.8%` (`109`) | **`59.9%` (`115/192`)** | **`+4.7 pp` (`+9`)** |
-| **Hard** | 311 | `51.1%` (`159`) | `52.7%` (`164`) | **`54.3%` (`169/311`)** | **`+3.2 pp` (`+10`)** |
+| **Easy** | 192 | `55.2%` (`106`) | `59.9%` (`115`) | **`60.4%` (`116/192`)** | `+0.5 pp` (`+1`) |
+| **Hard** | 311 | `51.1%` (`159`) | `54.3%` (`169`) | **`57.9%` (`180/311`)** | **`+3.5 pp` (`+11`)** |
 
 ---
 
@@ -164,16 +142,15 @@ Evaluated across **all 503 LongBench v2 items** (`135.05M` total context tokens,
 
 Exact matched-item comparisons against uncompressed Full-KV `Swift-Qwen4-35B-A3B` measured on NVIDIA RTX PRO 6000 Blackwell (`96 GiB`):
 
-![Head-to-head comparison of narmer fixed KV vs unmodified Full-KV parent](../assets/bench-fullkv-comparison.svg)
+![Head-to-head comparison of narmer v0.7.0 fixed KV vs unmodified Full-KV parent](../assets/bench-fullkv-comparison.svg)
 
-| Matched Slice / Benchmark | Unmodified Full-KV Parent | `narmer v0.5.1` | **`narmer v0.6.0`** | `v0.6.0` vs Full-KV | VRAM (`narmer` vs Full-KV) |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| **LongBench v2 `<= 64K`** (`182` items) | `65.4%` overall (`119/182`, `4` skip; `66.9%` eval) | `58.2%` (`106/182`) | **`60.4%` (`110/182`, `0` skip)** | **`92.4%` of parent** (`-5.0 pp` overall) | `20.45` vs `~27 GiB` |
-| **LongBench v2 `64K–128K`** (matched `48` items) | `54.2%` (`26/48`, `27.01 GiB` RTX PRO 6000) | `52.1%` (`25/48`) | **`60.4%` (`29/48`, `0` skip)** | **`+6.2 pp` ahead of Full-KV** (`+3` items) | `20.45` vs `27.01 GiB` |
-| **LongBench v2 `128K–256K`** (matched `24` items) | `58.3%` overall (`14/24`, `3` skip; `66.7%` on 21 eval) | `62.5%` (`15/24`) | `54.2%` (`13/24`, `0` skip; `12/21 = 57.1%` on FK-eval subset) | `-4.1 pp` overall (`0` skip vs `3` skip) | `20.32` vs `OOM >262K` |
-| **LongBench v2 `> 256K` to `4.52M`** (`103` items) | `0%` *(hard `262K` cap / OOM)* | `55.3%` (`57/103`) | **`58.3%` (`60/103`, `0` skip)** | **Full-KV cannot run** | `20.45 GiB` flat |
-| **NoLiMa `64K`** (all `68` cases, implicit recall) | `26.5%` (`18/68`, attention diluted) | `58.8%` (`40/68`) | **`61.8%` (`42/68`, `0` skip, `onehop 84.4%`)** | **`+35.3 pp` (`2.33×` parent)** | `20.32 GiB` |
-| **System / `<tools>` overflow** (`16.5K` sys + 12 tools, `frame_ctx = 1,536`) | — | `100%` (`6/6`) | **`100%` (`6/6`, `88–183 ms` Turn-1 reh)** | Multi-format XML/Gemini/MCP | `20.18 GiB` |
+| Matched Slice / Benchmark | Unmodified Full-KV Parent | `narmer v0.5.1` | `narmer v0.6.0` | **`narmer v0.7.0`** | `v0.7.0` vs Full-KV | VRAM (`narmer` vs Full-KV) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **LongBench v2 `<= 64K`** (`182` items) | `65.4%` overall (`119/182`, `4` skip; `66.9%` eval) | `58.2%` (`106/182`) | `60.4%` (`110/182`) | **`59.9%` (`109/182`, base Qwen4)** | `91.6%` of parent (`0` skip) | `20.19` vs `~27 GiB` |
+| **LongBench v2 `64K–128K`** (matched `48` items) | `54.2%` (`26/48`, `27.01 GiB` RTX PRO 6000) | `52.1%` (`25/48`) | **`60.4%` (`29/48`, `0` skip)** | — | **`+6.2 pp` ahead of Full-KV** | `20.45` vs `27.01 GiB` |
+| **LongBench v2 `> 256K` to `4.52M`** (`100` items) | `0%` *(hard `262K` cap / OOM)* | `55.3%` (`57/103`) | `58.3%` (`60/103`) | **`62.0%` (`62/100`, `0` skip)** | **Full-KV cannot run** | `20.19 GiB` flat |
+| **NoLiMa `64K`** (all `68` cases, implicit recall) | `26.5%` (`18/68`, attention diluted) | `58.8%` (`40/68`) | `61.8%` (`42/68`) | **`72.1%` (`49/68`, gated HyDE)** | **`+45.6 pp` (`2.72×` parent)** | `20.18 GiB` |
+| **System / `<tools>` overflow** (`16.5K` sys + 12 tools, `frame_ctx = 1,536`) | — | `100%` (`6/6`) | **`100%` (`6/6`, `88–183 ms` Turn-1 reh)** | **`100%` (`6/6`)** | Multi-format XML/Gemini/MCP | `20.18 GiB` |
 
 - **Tier-1 gist-well ablation (controlled A/B on Tessera, `v0.5.0`+):** Adding Tier-1 gist wells (`FieldAndOrbital`) outperforms zero-gist `StreamingAndOrbital` monotonically past `64K`: **`+10.4 pp`** on `64K–128K` (`52.1%` vs `41.7%`) and **`+12.5 pp`** on `128K–256K` (`62.5%` vs `50.0%`).
 

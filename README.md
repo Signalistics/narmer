@@ -33,6 +33,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, how `narme
 
 ## Headline Results (`v0.6.0` – `v0.7.0`)
 
+![Narmer v0.7.0 Full 503/503 LongBench v2 and Confidence-Gated Dense-Only HyDE NoLiMa 64K](assets/bench-v070-overview.svg)
+
 End-to-end benchmarks with unmodified base `Qwen4-35B-A3B` (`EXLR8 K4`, `10,240` fixed frame, `31.2 MiB` global KV, `0` skipped items) and dense `Qwen3.8-27B` (`EXLR8 2.35 bpw`, `10.78 GiB` VRAM) across AMD R9700 (`gfx1201`), NVIDIA GB10 (`sm_121`), and NVIDIA RTX PRO 6000 Blackwell (`sm_120`):
 
 | Benchmark | Unmodified Full-KV Parent | **`narmer` (`v0.6.0`–`v0.7.0`)** | Delta / Parity | VRAM (`narmer`) |

@@ -1,59 +1,54 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="380" viewBox="0 0 960 380" role="img">
-  <defs>
-    <style>
-      .t-sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
-      .t-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-    </style>
-  </defs>
+  <defs><style>.t-sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; } .t-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }</style></defs>
   <rect x="0.5" y="0.5" width="959" height="379" rx="12" fill="#0d1117" stroke="#30363d" />
-  <text x="28" y="34" class="t-sans" fill="#f0f6fc" font-size="16" font-weight="700">LongBench v2 Accuracy by Domain — Full 503/503 &amp; Stratified dev96</text>
-  <text x="28" y="53" class="t-sans" fill="#8b949e" font-size="12">Zero regressions across all 6 domains from v0.5.1 → v0.6.0 (503/503), with further gains through v0.6.3 (dev96)</text>
+  <text x="28" y="34" class="t-sans" fill="#f0f6fc" font-size="16" font-weight="700">LongBench v2 Accuracy by Domain — Full 503/503 &amp; Stratified dev96 (v0.7.0)</text>
+  <text x="28" y="53" class="t-sans" fill="#8b949e" font-size="12">Zero domain regressions from v0.5.1 raw (52.7%) → v0.7.0 (58.8%, 296/503) on unmodified base Qwen4-35B-A3B</text>
   <rect x="24" y="70" width="448" height="286" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="40" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">Full 503/503: v0.5.1 Raw (52.7%) → v0.6.0 (56.5%)</text>
-  <text x="40" y="131" class="t-sans" fill="#f0f6fc" font-size="11.5">Code Repo (50)</text>
+  <text x="40" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">Full 503/503: v0.5.1 Raw (52.7%) → v0.7.0 (58.8%)</text>
+  <text x="40" y="131" class="t-sans" fill="#f0f6fc" font-size="11.5">Structured Data (33)</text>
   <rect x="178" y="120" width="195" height="8" rx="2.5" fill="#21262d" />
-  <rect x="178" y="120" width="132.6" height="8" rx="2.5" fill="#6e7681" />
+  <rect x="178" y="120" width="94.6" height="8" rx="2.5" fill="#6e7681" />
   <rect x="178" y="131" width="195" height="10" rx="2.5" fill="#21262d" />
-  <rect x="178" y="131" width="136.5" height="10" rx="2.5" fill="#818cf8" />
-  <text x="381" y="128" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">70.0%</text>
-  <text x="381" y="140" class="t-mono" fill="#34d399" font-size="9.5">+2.0 pp</text>
-  <text x="40" y="169" class="t-sans" fill="#f0f6fc" font-size="11.5">Long Dialogue (39)</text>
+  <rect x="178" y="131" width="135.9" height="10" rx="2.5" fill="#34d399" />
+  <text x="381" y="128" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">69.7%</text>
+  <text x="381" y="140" class="t-mono" fill="#34d399" font-size="9.5">+21.2 pp</text>
+  <text x="40" y="169" class="t-sans" fill="#f0f6fc" font-size="11.5">Code Repo (50)</text>
   <rect x="178" y="158" width="195" height="8" rx="2.5" fill="#21262d" />
-  <rect x="178" y="158" width="80.0" height="8" rx="2.5" fill="#6e7681" />
+  <rect x="178" y="158" width="132.6" height="8" rx="2.5" fill="#6e7681" />
   <rect x="178" y="169" width="195" height="10" rx="2.5" fill="#21262d" />
-  <rect x="178" y="169" width="130.1" height="10" rx="2.5" fill="#818cf8" />
-  <text x="381" y="166" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">66.7%</text>
-  <text x="381" y="178" class="t-mono" fill="#34d399" font-size="9.5">+25.6 pp</text>
+  <rect x="178" y="169" width="132.6" height="10" rx="2.5" fill="#34d399" />
+  <text x="381" y="166" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">68.0%</text>
+  <text x="381" y="178" class="t-mono" fill="#8b949e" font-size="9.5">±0.0 pp</text>
   <text x="40" y="207" class="t-sans" fill="#f0f6fc" font-size="11.5">Long ICL (81)</text>
   <rect x="178" y="196" width="195" height="8" rx="2.5" fill="#21262d" />
   <rect x="178" y="196" width="110.8" height="8" rx="2.5" fill="#6e7681" />
   <rect x="178" y="207" width="195" height="10" rx="2.5" fill="#21262d" />
-  <rect x="178" y="207" width="118.0" height="10" rx="2.5" fill="#818cf8" />
-  <text x="381" y="204" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">60.5%</text>
-  <text x="381" y="216" class="t-mono" fill="#34d399" font-size="9.5">+3.7 pp</text>
-  <text x="40" y="245" class="t-sans" fill="#f0f6fc" font-size="11.5">Structured Data (33)</text>
+  <rect x="178" y="207" width="132.4" height="10" rx="2.5" fill="#34d399" />
+  <text x="381" y="204" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">67.9%</text>
+  <text x="381" y="216" class="t-mono" fill="#34d399" font-size="9.5">+11.1 pp</text>
+  <text x="40" y="245" class="t-sans" fill="#f0f6fc" font-size="11.5">Long Dialogue (39)</text>
   <rect x="178" y="234" width="195" height="8" rx="2.5" fill="#21262d" />
-  <rect x="178" y="234" width="94.6" height="8" rx="2.5" fill="#6e7681" />
+  <rect x="178" y="234" width="80.0" height="8" rx="2.5" fill="#6e7681" />
   <rect x="178" y="245" width="195" height="10" rx="2.5" fill="#21262d" />
-  <rect x="178" y="245" width="112.3" height="10" rx="2.5" fill="#818cf8" />
-  <text x="381" y="242" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">57.6%</text>
-  <text x="381" y="254" class="t-mono" fill="#34d399" font-size="9.5">+9.1 pp</text>
+  <rect x="178" y="245" width="125.0" height="10" rx="2.5" fill="#38bdf8" />
+  <text x="381" y="242" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">64.1%</text>
+  <text x="381" y="254" class="t-mono" fill="#34d399" font-size="9.5">+23.1 pp</text>
   <text x="40" y="283" class="t-sans" fill="#f0f6fc" font-size="11.5">Single-Doc QA (175)</text>
   <rect x="178" y="272" width="195" height="8" rx="2.5" fill="#21262d" />
   <rect x="178" y="272" width="102.6" height="8" rx="2.5" fill="#6e7681" />
   <rect x="178" y="283" width="195" height="10" rx="2.5" fill="#21262d" />
-  <rect x="178" y="283" width="102.6" height="10" rx="2.5" fill="#818cf8" />
-  <text x="381" y="280" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">52.6%</text>
-  <text x="381" y="292" class="t-mono" fill="#8b949e" font-size="9.5">±0.0 pp</text>
+  <rect x="178" y="283" width="103.5" height="10" rx="2.5" fill="#38bdf8" />
+  <text x="381" y="280" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">53.1%</text>
+  <text x="381" y="292" class="t-mono" fill="#34d399" font-size="9.5">+0.5 pp</text>
   <text x="40" y="321" class="t-sans" fill="#f0f6fc" font-size="11.5">Multi-Doc QA (125)</text>
   <rect x="178" y="310" width="195" height="8" rx="2.5" fill="#21262d" />
   <rect x="178" y="310" width="95.2" height="8" rx="2.5" fill="#6e7681" />
   <rect x="178" y="321" width="195" height="10" rx="2.5" fill="#21262d" />
-  <rect x="178" y="321" width="98.3" height="10" rx="2.5" fill="#818cf8" />
-  <text x="381" y="318" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">50.4%</text>
-  <text x="381" y="330" class="t-mono" fill="#34d399" font-size="9.5">+1.6 pp</text>
+  <rect x="178" y="321" width="103.0" height="10" rx="2.5" fill="#38bdf8" />
+  <text x="381" y="318" class="t-mono" fill="#f0f6fc" font-size="10.5" font-weight="700">52.8%</text>
+  <text x="381" y="330" class="t-mono" fill="#34d399" font-size="9.5">+4.0 pp</text>
   <rect x="488" y="70" width="448" height="286" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="504" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">Stratified dev96 (≤512K): v0.6.3 Breakdown (65.6%)</text>
+  <text x="504" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">Stratified dev96 (≤512K): v0.7.0 Breakdown (65.6%)</text>
   <text x="504" y="132" class="t-sans" fill="#f0f6fc" font-size="11.5">Structured Data (10)</text>
   <rect x="646" y="123" width="200" height="14" rx="3.5" fill="#21262d" />
   <rect x="646" y="123" width="160.0" height="14" rx="3.5" fill="#34d399" />
