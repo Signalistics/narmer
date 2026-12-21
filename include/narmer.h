@@ -134,6 +134,14 @@ typedef struct NmTurnPrep {
     bool is_long_document;
 } NmTurnPrep;
 
+typedef struct NmRecallConfidence {
+    size_t stem_terms;
+    size_t oov_stem_terms;
+    size_t rare_matched_stem_terms;
+    float peak_dense_cos;
+    bool needs_query_expansion;
+} NmRecallConfidence;
+
 typedef struct NmStats {
     uint64_t true_len;
     uint64_t turns;
@@ -245,6 +253,14 @@ NmStatus nm_session_begin_turn_with_embedding(
     NmRehydrateCallback cb,
     void* user_ctx,
     NmTurnPrep* out
+);
+
+NmStatus nm_session_recall_confidence(
+    const NmSession* session,
+    const char* query_text_utf8,
+    const float* query_embedding,
+    size_t embedding_dim,
+    NmRecallConfidence* out
 );
 
 NmStatus nm_session_clear_rehydrate_cache(NmSession* session);

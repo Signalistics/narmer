@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="410" viewBox="0 0 980 410" role="img">
+  <defs><style>.t-sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; } .t-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }</style></defs>
+  <rect x="0.5" y="0.5" width="979" height="409" rx="12" fill="#0d1117" stroke="#30363d" />
+  <text x="28" y="34" class="t-sans" fill="#f0f6fc" font-size="16" font-weight="700">Narmer v0.7.0 — Full 503/503 LongBench v2 &amp; Confidence-Gated Dense-Only HyDE</text>
+  <text x="28" y="53" class="t-sans" fill="#8b949e" font-size="12">Unmodified base Qwen4-35B-A3B-exlr8-k4 · Fixed 10K / 4K KV frame (20.2 GiB VRAM) · 0 skipped items · 100% domain-agnostic prompt</text>
+  <rect x="24" y="70" width="510" height="314" rx="8" fill="#161b22" stroke="#30363d" />
+  <text x="40" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">Full 503/503 LongBench v2 by Band (56.5% → 58.8%, +12 items)</text>
+  <rect x="40" y="104" width="10" height="10" rx="2" fill="#6e7681" />
+  <text x="55" y="113" class="t-sans" fill="#8b949e" font-size="11">v0.6.0 (284/503)</text>
+  <rect x="175" y="104" width="10" height="10" rx="2" fill="#38bdf8" />
+  <text x="190" y="113" class="t-sans" fill="#8b949e" font-size="11">v0.7.0 (296/503, 0 band regressions)</text>
+  <line x1="68" y1="304.4" x2="518" y2="304.4" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="60" y="308.4" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">45%</text>
+  <line x1="68" y1="272.9" x2="518" y2="272.9" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="60" y="276.9" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">50%</text>
+  <line x1="68" y1="241.3" x2="518" y2="241.3" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="60" y="245.3" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">55%</text>
+  <line x1="68" y1="209.8" x2="518" y2="209.8" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="60" y="213.8" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">60%</text>
+  <line x1="68" y1="178.2" x2="518" y2="178.2" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="60" y="182.2" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">65%</text>
+  <line x1="68" y1="146.6" x2="518" y2="146.6" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="60" y="150.6" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">70%</text>
+  <rect x="81.5" y="214.2" width="22" height="121.8" rx="3" fill="#6e7681" opacity="0.85" />
+  <rect x="107.5" y="210.4" width="22" height="125.6" rx="3" fill="#38bdf8" />
+  <text x="118.5" y="205.4" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">59.9%</text>
+  <text x="105.5" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">≤64K</text>
+  <text x="105.5" y="366" text-anchor="middle" class="t-mono" fill="#8b949e" font-size="9.5">n=182</text>
+  <rect x="156.5" y="262.1" width="22" height="73.9" rx="3" fill="#6e7681" opacity="0.85" />
+  <rect x="182.5" y="256.5" width="22" height="79.5" rx="3" fill="#38bdf8" />
+  <text x="193.5" y="251.5" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">52.6%</text>
+  <text x="180.5" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">64–128K</text>
+  <text x="180.5" y="366" text-anchor="middle" class="t-mono" fill="#8b949e" font-size="9.5">n=116</text>
+  <rect x="231.5" y="221.7" width="22" height="114.3" rx="3" fill="#6e7681" opacity="0.85" />
+  <rect x="257.5" y="203.4" width="22" height="132.6" rx="3" fill="#38bdf8" />
+  <text x="268.5" y="198.4" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">61.0%</text>
+  <text x="255.5" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">128–256K</text>
+  <text x="255.5" y="366" text-anchor="middle" class="t-mono" fill="#8b949e" font-size="9.5">n=105</text>
+  <rect x="306.5" y="259.6" width="22" height="76.4" rx="3" fill="#6e7681" opacity="0.85" />
+  <rect x="332.5" y="180.7" width="22" height="155.3" rx="3" fill="#34d399" />
+  <text x="343.5" y="175.7" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">64.6%</text>
+  <text x="330.5" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">256–512K</text>
+  <text x="330.5" y="366" text-anchor="middle" class="t-mono" fill="#8b949e" font-size="9.5">n=48</text>
+  <rect x="381.5" y="224.3" width="22" height="111.7" rx="3" fill="#6e7681" opacity="0.85" />
+  <rect x="407.5" y="212.3" width="22" height="123.7" rx="3" fill="#38bdf8" />
+  <text x="418.5" y="207.3" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">59.6%</text>
+  <text x="405.5" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">>512K</text>
+  <text x="405.5" y="366" text-anchor="middle" class="t-mono" fill="#8b949e" font-size="9.5">n=52</text>
+  <rect x="456.5" y="231.8" width="22" height="104.2" rx="3" fill="#6e7681" opacity="0.85" />
+  <rect x="482.5" y="217.3" width="22" height="118.7" rx="3" fill="#34d399" />
+  <text x="493.5" y="212.3" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="10" font-weight="700">58.8%</text>
+  <text x="480.5" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10.5" font-weight="650">ALL 503</text>
+  <text x="480.5" y="366" text-anchor="middle" class="t-mono" fill="#8b949e" font-size="9.5">n=503</text>
+  <rect x="550" y="70" width="406" height="314" rx="8" fill="#161b22" stroke="#30363d" />
+  <text x="566" y="94" class="t-sans" fill="#f0f6fc" font-size="13" font-weight="650">NoLiMa 64K Implicit Multi-Hop (68 Cases)</text>
+  <text x="566" y="112" class="t-sans" fill="#8b949e" font-size="11">Zero-regression gate (0/64 LB losses) · 2.72×–2.78× Full-KV</text>
+  <line x1="594" y1="336.0" x2="938" y2="336.0" stroke="#21262d" stroke-dasharray="0" />
+  <text x="586" y="340.0" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">0%</text>
+  <line x1="594" y1="288.5" x2="938" y2="288.5" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="586" y="292.5" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">20%</text>
+  <line x1="594" y1="240.9" x2="938" y2="240.9" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="586" y="244.9" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">40%</text>
+  <line x1="594" y1="193.4" x2="938" y2="193.4" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="586" y="197.4" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">60%</text>
+  <line x1="594" y1="145.9" x2="938" y2="145.9" stroke="#21262d" stroke-dasharray="3 3" />
+  <text x="586" y="149.9" text-anchor="end" class="t-mono" fill="#8b949e" font-size="10">80%</text>
+  <rect x="612.0" y="273.0" width="50" height="63.0" rx="4" fill="#6e7681" />
+  <text x="637.0" y="267.0" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="11" font-weight="700">26.5%</text>
+  <text x="637.0" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10" font-weight="650">Full-KV Parent</text>
+  <text x="637.0" y="366" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9">18/68 · attention diluted</text>
+  <rect x="698.0" y="189.1" width="50" height="146.9" rx="4" fill="#818cf8" />
+  <text x="723.0" y="183.1" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="11" font-weight="700">61.8%</text>
+  <text x="723.0" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10" font-weight="650">narmer v0.6.3</text>
+  <text x="723.0" y="366" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9">42/68 · 2.33× Full-KV</text>
+  <rect x="784.0" y="164.7" width="50" height="171.3" rx="4" fill="#34d399" />
+  <text x="809.0" y="158.7" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="11" font-weight="700">72.1%</text>
+  <text x="809.0" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10" font-weight="650">v0.7.0 Gated HyDE</text>
+  <text x="809.0" y="366" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9">49/68 (+7/-0) · 0 LB reg.</text>
+  <rect x="870.0" y="161.3" width="50" height="174.7" rx="4" fill="#38bdf8" />
+  <text x="895.0" y="155.3" text-anchor="middle" class="t-mono" fill="#f0f6fc" font-size="11" font-weight="700">73.5%</text>
+  <text x="895.0" y="352" text-anchor="middle" class="t-sans" fill="#f0f6fc" font-size="10" font-weight="650">v0.7.0 Dense HyDE</text>
+  <text x="895.0" y="366" text-anchor="middle" class="t-sans" fill="#8b949e" font-size="9">50/68 (+8) · Hard 8/10</text>
+</svg>

@@ -345,6 +345,32 @@ impl NarmerSession {
         self.begin_user_turn_with_embedding(user_text, None, rehydrator)
     }
 
+    /// Assesses lexical and dense recall confidence for `user_text` without mutating session
+    /// state. Returns `needs_query_expansion = true` when the query stem has out-of-vocabulary
+    /// term(s) and weak semantic/lexical grounding (`peak_dense_cos < 0.55` when dense embeddings
+    /// are supplied).
+    pub fn recall_confidence(
+        &self,
+        user_text: &str,
+        query_embeddings: &[(&[f32], f32)],
+    ) -> crate::orbital::RecallConfidence {
+        let cfg = self.field.config();
+        if !cfg.mode.uses_orbital() {
+            return crate::orbital::RecallConfidence::default();
+        }
+        let query_text = split_long_document(user_text, cfg.long_doc_min_tokens)
+            .map(|(_, t)| t)
+            .unwrap_or(user_text);
+        let live_span = (cfg.window_cap + cfg.bridge_cap) as u64;
+        let window_floor = self.field.true_len().saturating_sub(live_span);
+        crate::orbital::assess_recall_confidence(
+            &self.orbital,
+            query_text,
+            query_embeddings,
+            window_floor,
+        )
+    }
+
     /// Hybrid variant of [`Self::begin_user_turn`] that fuses an optional dense query embedding
     /// with BM25 and entity-graph recall via Reciprocal Rank Fusion.
     pub fn begin_user_turn_with_embedding(

@@ -19,8 +19,9 @@ pub use field::{
 pub use frame::{FramePlan, compute_frame_plan};
 pub use orbital::{
     DEFAULT_SYSTEM_SECTION_CHARS, DenseScorer, FrequencySketch, OrbitalRecord, OrbitalStore,
-    ParsedToolSchema, RecordMeta, RecordPayload, RecordRole, RehydrateJob, StatementUnit,
-    SystemOverflowSplit, format_rehydrate_block, format_tool_directory, parse_system_overflow,
+    ParsedToolSchema, RecallConfidence, RecordMeta, RecordPayload, RecordRole, RehydrateJob,
+    StatementUnit, SystemOverflowSplit, assess_recall_confidence, format_rehydrate_block,
+    format_tool_directory, parse_system_overflow,
 };
 pub use rope::RopeTable;
 pub use session::{

@@ -1,6 +1,6 @@
 # Narmer Benchmarks
 
-Comprehensive benchmark ledger across `narmer` releases (`v0.1.0` through `v0.6.3`), covering stratified 4-band LongBench v2 (`dev96`, `v0.6.0 → v0.6.3`), cross-model MoE + dense verification (`Qwen4-35B-A3B` and `Qwen3.8-27B`), full `503/503` LongBench v2 evaluation, head-to-head Full-KV parent parity, implicit long-context reasoning (`NoLiMa`), multi-GPU hardware verification (AMD ROCm/HIP and NVIDIA CUDA Blackwell), speculative multi-slot scaling, and core/GPU kernel microbenchmarks.
+Comprehensive benchmark ledger across `narmer` releases (`v0.1.0` through `v0.7.0`), covering full `503/503` LongBench v2 qualification (`v0.5.1 → v0.7.0`), held-out generalization verification (`407` unseen items vs `dev96`), confidence-gated dense-only HyDE on implicit long-context reasoning (`NoLiMa 64K`), cross-model MoE + dense verification (`Qwen4-35B-A3B` and `Qwen3.8-27B`), head-to-head Full-KV parent parity, multi-GPU hardware verification (AMD ROCm/HIP and NVIDIA CUDA Blackwell), speculative multi-slot scaling, and core/GPU kernel microbenchmarks.
 
 ---
 
@@ -21,7 +21,7 @@ Unless noted otherwise, real-world long-context benchmarks use:
 
 ---
 
-## Release Progression (`v0.1.0` → `v0.6.3`)
+## Release Progression (`v0.1.0` → `v0.7.0`)
 
 | Version | Date | Key Milestones | Measured Highlights |
 | --- | --- | --- | --- |
@@ -36,6 +36,39 @@ Unless noted otherwise, real-world long-context benchmarks use:
 | **`v0.6.1`** | 2026-12-20 | Zero-copy 4-bit K-Walsh topic hash in GPU ingest, `1.93×` faster zero-alloc CPU recall, dialogue answer-label resolution, trailing 2-letter table codes, inline `(1)/(2)/(3)` clause splitting | Stratified 4-band `dev96` (`<=512K`, unmodified base `Qwen4-35B-A3B`) **`59.4%` (`57/96`, `+6.25 pp` vs `v0.6.0`)**; CPU recall **`1.073 ms`** (`1.93×` faster); zero regressions across all 4 bands and 6 domains |
 | **`v0.6.2`** | 2026-12-20 | Zero-copy 4-bit **Value-vector (`v`)** orthogonal Walsh hash in GPU ingest, rare stem concept & proper-noun lift, exact opaque-code `window_floor` overshoot fix, `NarmerConfig::validate()` active `gist_cap` + host `frame_ctx` guard | Stratified 4-band `dev96` **`62.5%` (`60/96`, `+9.38 pp` vs `v0.6.0`, `+3.13 pp` vs `v0.6.1`)**; `128K–256K` **`75.0%`**, `256K–512K` **`75.0%`** (`+16.7 pp`), `Structured Data` **`80.0%`**; `72/72` workspace tests + `9/9` ROCm parity |
 | **`v0.6.3`** | 2026-12-20 | Gentler `0.38` MMR `min_gain` floor for slots `7–8` before `0.47` slot-9+ pruning, top-10 Rank-1 boundary continuity lift, zero-alloc PDF/HTML Unicode artifact sanitization on packed recalled text | Stratified 4-band `dev96` **`65.6%` (`63/96`, `+12.50 pp` / `+23.5%` rel vs `v0.6.0`)**; `<=64K` **`62.5%` (`+6.3 pp` vs `v0.6.2`)**, `64K–128K` **`59.4%`**, `128K–512K` **`75.0%`**; `NoLiMa 64K` **`61.8%`** (`Qwen4-35B-A3B`) / **`60.3%`** (`Qwen3.8-27B` @ `10.03 GiB`); dense `Qwen3.8-27B` `dev96` **`55.2%`** (`Code 87.5%`, `10.78 GiB`); `74/74` workspace + `9/9` ROCm parity |
+| **`v0.7.0`** | 2026-12-21 | `RecallConfidence` / `assess_recall_confidence` (`narmer-core` + C99 FFI `nm_session_recall_confidence`) gating optional host-side dense-only HyDE (`oov >= 1`, `rare < 2`, `peak_dense_cos < 0.55`); full `503/503` LongBench v2 base-model qualification | Full `503/503` LongBench v2 **`58.85%` (`296/503`, `+2.39 pp` / `+12` vs `v0.6.0`, `0` band regressions, `>1M` `66.7%`)**; held-out `407` unseen items **`57.25%` (`+0.98 pp`)**; confidence-gated dense-only HyDE `NoLiMa 64K` **`72.1%` (`49/68`, `+7/-0`, `+10.3 pp`, `2.72×` Full-KV)** / unconditional **`73.5%` (`50/68`)** with **`0/64` LongBench regressions**; `75/75` workspace + `9/9` ROCm parity |
+
+---
+
+## `v0.7.0` Highlights: Full `503/503` LongBench v2 & Confidence-Gated Dense-Only HyDE
+
+![Narmer v0.7.0 Full 503/503 LongBench v2 and NoLiMa 64K Confidence-Gated Dense-Only HyDE](../assets/bench-v070-overview.svg)
+
+### Full `503/503` LongBench v2 (`v0.7.0` / `v0.6.3` Base `Qwen4-35B-A3B` vs `v0.6.0` `Swift-Qwen4`)
+
+Evaluated fresh from a single binary across all **503 LongBench v2 items** (`135.05M` tokens, max `4,523,227` tokens, `0` skipped, flat `20.19 GiB` VRAM, `985.8 ms` avg rehydrate, `75.7 tok/s` R9700, `96/96` bit-exact determinism on `dev96`):
+
+| Slice / Band | Items | `v0.6.0` (`Swift-Qwen4`) | **`v0.7.0` (Base `Qwen4-35B-A3B`)** | Delta | Avg Rehydrate |
+| --- | ---: | :---: | :---: | :---: | ---: |
+| **`<= 64K`** (`StreamingAndOrbital`) | 182 | `59.3%` (`108/182`) | **`59.9%` (`109/182`)** | `+0.5 pp` (`+1`) | `911.6 ms` |
+| **`64K–128K`** (`FieldAndOrbital`) | 116 | `51.7%` (`60/116`) | **`52.6%` (`61/116`)** | `+0.9 pp` (`+1`) | `966.5 ms` |
+| **`128K–256K`** (`FieldAndOrbital`) | 105 | `58.1%` (`61/105`) | **`61.0%` (`64/105`)** | **`+2.9 pp` (`+3`)** | `1,029.5 ms` |
+| **`256K–512K`** (`FieldAndOrbital`) | 48 | `52.1%` (`25/48`) | **`64.6%` (`31/48`)** | **`+12.5 pp` (`+6`)** | `1,054.7 ms` |
+| **`> 512K`** (to `4.52M`, `FieldAndOrbital`) | 52 | `57.7%` (`30/52`) | **`59.6%` (`31/52`)** | **`+1.9 pp` (`+1`)** | `1,137.2 ms` |
+| **Ultra-long `> 1M` / `> 2M` / `> 3M`** | `33 / 14 / 8` | `60.6%` / `50.0%` / `62.5%` | **`66.7%` (`22/33`) / `57.1%` (`8/14`) / `62.5%` (`5/8`)** | **`+6.1` / `+7.1` / `±0.0 pp`** | — |
+| **Held-out `407` unseen items (outside `dev96`)** | 407 | `56.27%` (`229/407`) | **`57.25%` (`233/407`)** | **`+0.98 pp` (`+4`)** | — |
+| **Full `503/503` Total** | **503** | **`56.46%` (`284/503`)** | **`58.85%` (`296/503`)** | **`+2.39 pp` (`+12`)** | **`985.8 ms`** |
+
+By domain (`v0.7.0` vs `v0.6.0` across all 503 items): **Long Structured Data** `69.7%` (`23/33`, `+12.1 pp`), **Code Repository** `68.0%` (`34/50`), **Long In-context Learning** `67.9%` (`55/81`, `+7.4 pp`), **Long Dialogue** `64.1%` (`25/39`), **Single-Document QA** `53.1%` (`93/175`, `+0.6 pp`), **Multi-Document QA** `52.8%` (`66/125`, `+2.4 pp`). Hard questions rose **`+3.5 pp`** (`169/311 → 180/311 = 57.9%`).
+
+### Confidence-Gated Dense-Only HyDE (`NoLiMa 64K` & LongBench v2 Zero-Regression Gate)
+
+Using `NarmerSession::recall_confidence` (`oov_stem_terms >= 1`, `rare_matched_stem_terms < 2`, `peak_dense_cos < 0.55`) to gate a domain-agnostic single-sentence hypothetical passage embedded into dense vector space only (`weight 0.85` alongside raw query `1.0`, zero BM25 keyword pollution):
+
+| Benchmark (`Qwen4-35B-A3B`) | `v0.6.3` Baseline | Unconditional Dense HyDE | **`v0.7.0` Confidence-Gated Dense HyDE** | Delta (`v0.7.0` vs `v0.6.3`) |
+| --- | :---: | :---: | :---: | :---: |
+| **`NoLiMa 64K`** (`68` cases, implicit multi-hop) | `61.8%` (`42/68`) | `73.5%` (`50/68`, `+8`) | **`72.1%` (`49/68`, `fired=45/68`)** | **`+10.3 pp` (`+7 / -0`, `2.72×` Full-KV)** |
+| **LongBench v2 `<= 64K`** (`64` items: `32` `dev96` + `32` unseen) | `57.8%` (`37/64`) | `53.1%` (`34/64`, `+3 / -6`) | **`57.8%` (`37/64`, `fired=14/64`)** | **`±0.0 pp` (`+0 / -0`, zero regressions)** |
 
 ---
 

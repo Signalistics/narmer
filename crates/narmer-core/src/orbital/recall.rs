@@ -31,6 +31,121 @@ pub trait DenseScorer {
     fn score_batch(&mut self, queries: &[&[f32]], doc_count: usize) -> io::Result<Vec<f32>>;
 }
 
+/// Lexical and dense semantic recall confidence diagnostics for a user query.
+///
+/// Host engines can inspect `needs_query_expansion` before invoking orbital recall to decide
+/// whether to run an optional dense-only hypothetical passage expansion (HyDE) on a scratch slot
+/// when the query is both lexically under-grounded (OOV stem term) and semantically distant from
+/// the corpus (`peak_dense_cos < 0.55`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecallConfidence {
+    /// Total substantive content words (`len >= 4`, non-stopword) extracted from the query stem.
+    pub stem_terms: usize,
+    /// Number of substantive query-stem words completely absent (`df == 0`) from eligible records.
+    pub oov_stem_terms: usize,
+    /// Number of rare query-stem words (`df > 0`, `df/N <= 0.08`) matched in eligible records.
+    pub rare_matched_stem_terms: usize,
+    /// Peak raw dense cosine similarity across eligible records (`0.0` if dense embeddings unused).
+    pub peak_dense_cos: f32,
+    /// True when the query has out-of-vocabulary stem term(s), fewer than two rare lexical
+    /// anchors (`df/N <= 0.08`) in eligible records, and weak semantic similarity
+    /// (`peak_dense_cos < 0.55` when dense embeddings are provided).
+    pub needs_query_expansion: bool,
+}
+
+/// Evaluates lexical and dense recall confidence for `query_text` against `store` without
+/// mutating session state. Runs in `< 0.1 ms` on CPU using the inverted index and embedding slab.
+pub fn assess_recall_confidence(
+    store: &OrbitalStore,
+    query_text: &str,
+    query_embeddings: &[(&[f32], f32)],
+    window_floor: u64,
+) -> RecallConfidence {
+    let n_docs = store.len();
+    if n_docs < 20 {
+        return RecallConfidence::default();
+    }
+    let stem = query_text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(query_text);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stem_terms = 0usize;
+    let mut oov_stem_terms = 0usize;
+    let mut rare_matched_stem_terms = 0usize;
+    let n_f = n_docs as f32;
+
+    for w in extract_content_words(stem) {
+        if w.len() < 4 || !seen.insert(w.clone()) {
+            continue;
+        }
+        stem_terms += 1;
+        match store.inverted_postings(&w) {
+            None => oov_stem_terms += 1,
+            Some(postings) => {
+                let mut elig_df = 0usize;
+                for &(rec_id, _) in postings {
+                    if let Some(m) = store.meta(rec_id)
+                        && is_recall_eligible(m, window_floor)
+                    {
+                        elig_df += 1;
+                    }
+                }
+                if elig_df == 0 {
+                    oov_stem_terms += 1;
+                } else if (elig_df as f32) / n_f <= 0.08 {
+                    rare_matched_stem_terms += 1;
+                }
+            }
+        }
+    }
+
+    let mut peak_dense_cos = 0.0_f32;
+    let has_dense = !query_embeddings.is_empty();
+    if has_dense {
+        let (slab_dim, emb_slab, emb_slot, is_uniform) = store.emb_slab_info();
+        if is_uniform
+            && slab_dim > 0
+            && let Some((q0, _)) = query_embeddings.first()
+            && q0.len() == slab_dim
+            && let Some(q_unit) = normalize_l2_vec(q0)
+        {
+            let num_slots = emb_slab.len() / slab_dim;
+            let mut scores = vec![0.0_f32; num_slots];
+            score_slab_batch_parallel(
+                &[q_unit.as_slice()],
+                emb_slab,
+                slab_dim,
+                num_slots,
+                &mut scores,
+            );
+            for (rec_id, meta) in store.metas().iter().enumerate() {
+                if !is_recall_eligible(meta, window_floor) {
+                    continue;
+                }
+                let slot = emb_slot[rec_id];
+                if slot != u32::MAX {
+                    let s = scores[slot as usize];
+                    if s > peak_dense_cos {
+                        peak_dense_cos = s;
+                    }
+                }
+            }
+        }
+    }
+
+    let needs_query_expansion =
+        oov_stem_terms >= 1 && rare_matched_stem_terms < 2 && (!has_dense || peak_dense_cos < 0.55);
+
+    RecallConfidence {
+        stem_terms,
+        oov_stem_terms,
+        rare_matched_stem_terms,
+        peak_dense_cos,
+        needs_query_expansion,
+    }
+}
+
 /// One selected record packaged for engine-side contextual KV rehydration.
 #[derive(Clone, Debug)]
 pub struct RehydrateJob {
@@ -4374,5 +4489,84 @@ mod tests {
             !picked.iter().any(|j| j.record_id == live_tail_id),
             "trailing chunk genuinely inside live_recent_span must remain excluded"
         );
+    }
+
+    #[test]
+    fn assess_recall_confidence_gates_on_oov_and_dense_similarity() {
+        let mut store = OrbitalStore::new(1024 * 1024, 4 * 1024 * 1024, None).unwrap();
+        for i in 0..30u64 {
+            let (stmt, emb) = if i == 5 {
+                (
+                    "The geothermal turbine reached forty megawatts during winter operations."
+                        .to_string(),
+                    [0.95_f32, 0.3122, 0.0, 0.0],
+                )
+            } else {
+                (
+                    format!("Routine station inspection record {i} logged nominal pressure."),
+                    [0.10_f32, 0.0, 0.995, 0.0],
+                )
+            };
+            store.insert_with_embedding(
+                RecordPayload {
+                    statement: stmt.clone(),
+                    turn_text: String::new(),
+                    prev_span: String::new(),
+                    key_sig: Vec::new(),
+                },
+                &extract_content_words(&stmt),
+                Vec::new(),
+                None,
+                (i + 1) * 100,
+                1,
+                1,
+                false,
+                Some(&emb),
+            );
+        }
+
+        // OOV query with weak dense similarity (< 0.55) -> needs expansion.
+        let weak_q = [0.30_f32, 0.0, 0.30, 0.9055];
+        let weak = assess_recall_confidence(
+            &store,
+            "Which facility uses basalt heat exchangers?",
+            &[(&weak_q, 1.0)],
+            10_000,
+        );
+        assert!(weak.oov_stem_terms >= 1);
+        assert!(weak.peak_dense_cos < 0.55);
+        assert!(weak.needs_query_expansion);
+
+        // OOV query but strong dense similarity (>= 0.55) -> no expansion needed.
+        let strong_q = [0.96_f32, 0.28, 0.0, 0.0];
+        let strong_dense = assess_recall_confidence(
+            &store,
+            "Which facility uses basalt heat exchangers?",
+            &[(&strong_q, 1.0)],
+            10_000,
+        );
+        assert!(strong_dense.peak_dense_cos >= 0.55);
+        assert!(!strong_dense.needs_query_expansion);
+
+        // Grounded query with zero OOV terms -> never expands even with weak embedding.
+        let grounded = assess_recall_confidence(
+            &store,
+            "Which geothermal turbine reached forty megawatts during winter operations?",
+            &[(&weak_q, 1.0)],
+            10_000,
+        );
+        assert_eq!(grounded.oov_stem_terms, 0);
+        assert!(!grounded.needs_query_expansion);
+
+        // Query with >= 2 rare lexical anchors matched -> suppresses expansion even with OOV + weak dense.
+        let multi_rare = assess_recall_confidence(
+            &store,
+            "Which geothermal turbine uses basalt heat exchangers?",
+            &[(&weak_q, 1.0)],
+            10_000,
+        );
+        assert!(multi_rare.oov_stem_terms >= 1);
+        assert!(multi_rare.rare_matched_stem_terms >= 2);
+        assert!(!multi_rare.needs_query_expansion);
     }
 }

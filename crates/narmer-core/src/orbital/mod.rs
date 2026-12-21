@@ -14,9 +14,10 @@ pub use gate::{
     passes_write_gate, split_long_document, split_statements,
 };
 pub use recall::{
-    DenseScorer, RehydrateJob, format_rehydrate_block, fuse_rerank_scores, pack_reranked_jobs,
-    select_candidates_for_rerank, select_candidates_with_context, select_candidates_with_scorer,
-    select_for_recall, select_for_recall_hybrid, select_for_recall_multi_query,
+    DenseScorer, RecallConfidence, RehydrateJob, assess_recall_confidence, format_rehydrate_block,
+    fuse_rerank_scores, pack_reranked_jobs, select_candidates_for_rerank,
+    select_candidates_with_context, select_candidates_with_scorer, select_for_recall,
+    select_for_recall_hybrid, select_for_recall_multi_query,
 };
 pub use store::{OrbitalRecord, OrbitalStore, RecordMeta, RecordPayload, RecordRole};
 pub use system::{

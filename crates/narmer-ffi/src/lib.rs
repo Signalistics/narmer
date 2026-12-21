@@ -255,6 +255,17 @@ pub struct NmTurnPrep {
     pub is_long_document: bool,
 }
 
+/// Diagnostic recall-confidence signal matching `NmRecallConfidence` in `include/narmer.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NmRecallConfidence {
+    pub stem_terms: usize,
+    pub oov_stem_terms: usize,
+    pub rare_matched_stem_terms: usize,
+    pub peak_dense_cos: f32,
+    pub needs_query_expansion: bool,
+}
+
 /// Session telemetry matching `NmStats` in `include/narmer.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -751,6 +762,55 @@ pub unsafe extern "C" fn nm_session_begin_turn_with_embedding(
         }
         Err(_) => NmStatus::ErrIo,
     }
+}
+
+/// Evaluates whether a query is lexically and semantically under-grounded against the current
+/// orbital store (e.g. indirect multi-hop queries whose key concepts do not appear verbatim in
+/// the corpus and have weak dense cosine similarity `< 0.55`).
+///
+/// Pass `query_embedding = NULL` / `embedding_dim = 0` when no dense embedding is available.
+///
+/// # Safety
+/// `session`, `query_text_utf8`, and `out` must be valid non-null pointers, and any non-null
+/// `query_embedding` must be valid for `embedding_dim` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_session_recall_confidence(
+    session: *const NmSession,
+    query_text_utf8: *const c_char,
+    query_embedding: *const f32,
+    embedding_dim: usize,
+    out: *mut NmRecallConfidence,
+) -> NmStatus {
+    if session.is_null() || query_text_utf8.is_null() || out.is_null() {
+        return NmStatus::ErrNull;
+    }
+    ffi_guard(|| {
+        let s = unsafe { &*session };
+        let Ok(text) = unsafe { CStr::from_ptr(query_text_utf8) }.to_str() else {
+            return NmStatus::ErrUtf8;
+        };
+        let mut q_embs: [(&[f32], f32); 1] = [(&[], 1.0)];
+        let q_slice: &[(&[f32], f32)] = if !query_embedding.is_null() && embedding_dim > 0 {
+            q_embs[0] = (
+                unsafe { slice::from_raw_parts(query_embedding, embedding_dim) },
+                1.0,
+            );
+            &q_embs[..1]
+        } else {
+            &[]
+        };
+        let c = s.inner.recall_confidence(text, q_slice);
+        unsafe {
+            *out = NmRecallConfidence {
+                stem_terms: c.stem_terms,
+                oov_stem_terms: c.oov_stem_terms,
+                rare_matched_stem_terms: c.rare_matched_stem_terms,
+                peak_dense_cos: c.peak_dense_cos,
+                needs_query_expansion: c.needs_query_expansion,
+            };
+        }
+        NmStatus::Ok
+    })
 }
 
 /// Clears the cross-turn rehydrated KV cache on `session`.

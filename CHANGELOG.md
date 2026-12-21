@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.0] - 2026-12-21
+
+### Added
+- `narmer-core` (`orbital/recall.rs`, `session.rs`): Added `RecallConfidence`, `assess_recall_confidence`, and `NarmerSession::recall_confidence` — a `< 0.1 ms` read-only lexical and dense confidence diagnostic (`stem_terms`, `oov_stem_terms`, `rare_matched_stem_terms`, `peak_dense_cos`, `needs_query_expansion`) that flags under-grounded queries (`oov_stem_terms >= 1`, `rare_matched_stem_terms < 2`, and `peak_dense_cos < 0.55` when dense embeddings are present) for optional host-side dense-only hypothetical passage expansion (HyDE) without polluting BM25 lexical recall or triggering on direct-match queries.
+- `narmer-ffi` & `include/narmer.h`: Exposed `NmRecallConfidence` and `nm_session_recall_confidence` across the panic-safe C99 ABI (verified clean with `-std=c99 -Wall -Wextra -Werror`).
+
+### Benchmarks (`v0.7.0` Full `503/503` LongBench v2 & Confidence-Gated Dense-Only HyDE Qualification)
+- **Full `503/503` LongBench v2 (`Qwen4-35B-A3B-exlr8-k4`, unmodified base model, `135.05M` tokens up to `4.52M`, `0` skipped, flat `20.19 GiB` VRAM, `985.8 ms` avg rehydrate, `75.7 tok/s` R9700):**
+  - **Total: `58.85%` (`296/503`)** — up **`+2.39 pp` (`+12` items)** over `v0.6.0` (`56.46%`, `284/503`) and **`+6.16 pp` (`+31` items)** over raw `v0.5.1` (`52.68%`, `265/503`), with **zero regressions across all 5 context length bands** (`<=64K` `59.9%`, `64K–128K` `52.6%`, `128K–256K` `61.0%`, **`256K–512K` `64.6%` (`+12.5 pp`)**, `>512K` `59.6%`; **`>1M` `66.7%` (`22/33`)**, **`>2M` `57.1%` (`8/14`)**, **`>3M` `62.5%` (`5/8`)**).
+  - **Held-out generalization (`407` unseen items outside `dev96`):** **`57.25%` (`233/407`)** vs `v0.6.0` `56.27%` (`229/407`, `+0.98 pp`), with `96/96` bit-exact determinism on `dev96` (`65.62%`, `63/96`).
+  - **Domains & difficulty:** `Structured Data` **`69.7%` (`+12.1 pp`)**, `Long In-context Learning` **`67.9%` (`+7.4 pp`)**, `Code` `68.0%`, `Long Dialogue` `64.1%`, `Single-Doc QA` `53.1%`, `Multi-Doc QA` `52.8%`; Hard items `57.9%` (`180/311`, `+3.5 pp`).
+- **Confidence-Gated Dense-Only HyDE (`NoLiMa 64K` + LongBench v2 Zero-Regression Verification, 100% domain-agnostic single-sentence prompt, dense-only `weight 0.85`, zero BM25 pollution):**
+  - **`NoLiMa 64K` (`68` cases, `Qwen4-35B-A3B`):** Confidence-gated **`72.1%` (`49/68`, `+7 / -0`, `+10.3 pp`, `2.72×` Full-KV `26.5%`)**; unconditional dense-only HyDE **`73.5%` (`50/68`, `+8`, `+11.8 pp`, `2.78×` Full-KV)**, `recall_hit 76.5%` (`52/68`), `pass | hit 96.2%` (`50/52`), `NoLiMa Hard 80.0%` (`8/10`), `twohop 65.4%` (`17/26`, `+23.1 pp`), `twohop2 62.5%` (`5/8`, `+25.0 pp`), `20.18 GiB` VRAM, `321.7 ms` avg rehydrate, `76.4 tok/s`.
+  - **LongBench v2 `<= 64K` zero-regression verification (`64` items: `32` `dev96` + `32` unseen):** Confidence-gated Dense-Only HyDE **`57.8%` (`37/64`, `+0 / -0` regressions)** vs `v0.6.3` baseline (`37/64`), firing on `14/64` under-grounded queries.
+- **Tessera Live Serving Companion Benchmarks (verified on dual AMD R9700 GPUs):**
+  - **2-level multi-turn rehydrated KV cache (L1 VRAM exact/prefix + L2 8-entry native-dtype BF16 LRU):** `6/6` pass on 20K+ multi-turn chat, cutting follow-up end-to-end latency **`2.1×`** (`1,403 ms → 668 ms` L2 / `667 ms` L1 `<1 ms` rehydration, bit-identical outputs).
+  - **Zero-KV-transfer lockstep `TP=2` Narmer:** Per-GPU VRAM reduced **`-40%`** (`20.1 GiB → 12.0 GiB` GPU 0 + `11.2 GiB` GPU 1, `local_kv_heads = 1/2`, zero cross-GPU K/V bytes moved on compaction), `100%` recall across 11 lockstep compactions, `70.0 tok/s` end-to-end.
+- **Verification:** **`75/75` `--release` workspace tests + `9/9` ROCm `gfx1201` `--release` GPU parity tests PASS**, `clippy --all-targets -- -D warnings` clean, C99 `-std=c99 -Wall -Wextra -Werror` header check clean.
+
 ## [0.6.3] - 2026-12-20
 
 ### Added
